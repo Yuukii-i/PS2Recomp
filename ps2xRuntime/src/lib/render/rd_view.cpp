@@ -35,6 +35,7 @@ void setFog(float, float, float, float);
 #else
 // FEAT-ENH1: no-op fallback for non-Vulkan builds
 void ps2xEnhanceApply(const RdEnhanceFrame &frame) { (void)frame; }
+bool ps2xEnhanceFgImages(RdEnhanceFgImages &out) { out = RdEnhanceFgImages{}; return false; } // FEAT-FSR1
 #endif
 
 // PROBE-PACE2
@@ -7620,7 +7621,7 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                 rdSetUniformInt(rdgfx::Uniform::Mode2d, mode2d);
             curVao = 0u;
         }
-        if (ps2xEnhanceOn() && !g_rdGpu.drawBatches.empty()) { RdEnhanceFrame f; f.vpScaleZ = g_rdGpu.vpScaleZ; f.vpOffsetZ = g_rdGpu.vpOffsetZ; std::memcpy(f.camera, g_rdGpu.camera, sizeof(f.camera)); f.cameraValid = g_rdGpu.cameraValid; ps2xEnhanceApply(f); } // FEAT-ENH1
+        if ((ps2xEnhanceOn() || ps2xEnhanceFgInputsOn()) && !g_rdGpu.drawBatches.empty()) { RdEnhanceFrame f; f.vpScaleZ = g_rdGpu.vpScaleZ; f.vpOffsetZ = g_rdGpu.vpOffsetZ; std::memcpy(f.camera, g_rdGpu.camera, sizeof(f.camera)); f.cameraValid = g_rdGpu.cameraValid; f.newComposition = usedNewComposition; ps2xEnhanceApply(f); } // FEAT-ENH1 FEAT-FSR1 FEAT-FSR2
         draw2dUntil(0u, true); // FEAT-RD8
         if (drawProfOn) // PROBE-FG5
             g_fg5Prof.other2DTicks += (fg5QpcNow() - fg5Tail2dT0);

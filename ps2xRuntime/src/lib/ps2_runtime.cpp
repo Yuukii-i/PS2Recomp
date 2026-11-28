@@ -8941,7 +8941,7 @@ void PS2Runtime::run()
 
         if (shouldPresent)
         {
-            if (ps2xEnhanceOn()) // FEAT-ENH3
+            if (ps2xEnhanceOn() || ps2xFramegenWanted()) // FEAT-ENH3 FEAT-FSR2
             {
                 ps2xEnhanceProfileTick(m_memory.getRDRAM()); // FEAT-ENH3
             }

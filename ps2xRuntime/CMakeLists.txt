@@ -439,6 +439,13 @@ if(PS2X_ENABLE_SDL3 AND NOT PS2X_IS_ANDROID AND NOT PS2X_IS_VITA) # SDL-PLAT
     target_sources(ps2_runtime PRIVATE src/lib/render/rd_gfx_vk.cpp) # RDG2
     target_link_libraries(ps2_runtime PRIVATE SDL3::SDL3-static) # SDL-PLAT
     target_compile_definitions(ps2_runtime PRIVATE PS2X_HAS_SDL3=1) # SDL-PLAT
+    target_sources(ps2_runtime PRIVATE src/lib/render/rd_fsr_vk.cpp) # FEAT-FSR2
+    # FEAT-FSR2: optional FidelityFX SDK 1.1.4; only rd_fsr_vk.cpp sees it, the DLL is loaded at runtime
+    set(PS2X_FFX_SDK "${CMAKE_CURRENT_SOURCE_DIR}/../../external/fsr/sdk" CACHE PATH "FidelityFX SDK for FSR frame generation")
+    if(WIN32 AND EXISTS "${PS2X_FFX_SDK}/ffx-api/include/ffx_api/ffx_api.h") # FEAT-FSR2
+        set_property(SOURCE src/lib/render/rd_fsr_vk.cpp APPEND PROPERTY INCLUDE_DIRECTORIES "${PS2X_FFX_SDK}/ffx-api/include")
+        set_property(SOURCE src/lib/render/rd_fsr_vk.cpp APPEND PROPERTY COMPILE_DEFINITIONS PS2X_HAS_FFX=1)
+    endif() # FEAT-FSR2
 endif() # SDL-PLAT
 
 if(PS2X_ENABLE_RUNTIME_LOGS)
@@ -643,12 +650,28 @@ if(PS2X_ENABLE_SDL3 AND NOT PS2X_IS_ANDROID AND NOT PS2X_IS_VITA) # RDG2
             COMMENT "Compiling fx_effects.frag -> fx_effects_ms.frag.spv" # FEAT-ENH4
             VERBATIM # FEAT-ENH4
         ) # FEAT-ENH4
-        add_custom_target(ps2x_rd_shaders DEPENDS "${PS2X_RD_VERT_SPV}" "${PS2X_RD_FRAG_SPV}" "${PS2X_FX_FULL_VERT_SPV}" "${PS2X_FX_COMPOSITE_FRAG_SPV}" "${PS2X_FX_DEBUG_FRAG_SPV}" "${PS2X_FX_DEBUG_MS_FRAG_SPV}" "${PS2X_FX_EFFECTS_FRAG_SPV}" "${PS2X_FX_EFFECTS_MS_FRAG_SPV}") # RDG2 FEAT-ENH1
+        set(PS2X_FX_MOTION_FRAG_SPV "${CMAKE_BINARY_DIR}/shaders/fx_motion.frag.spv") # FEAT-FSR1
+        add_custom_command( # FEAT-FSR1
+            OUTPUT "${PS2X_FX_MOTION_FRAG_SPV}" # FEAT-FSR1
+            COMMAND "${PS2X_RD_GLSLC}" -O --target-env=vulkan1.2 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/fx_motion.frag" -o "${PS2X_FX_MOTION_FRAG_SPV}" # FEAT-FSR1
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/fx_motion.frag" # FEAT-FSR1
+            COMMENT "Compiling fx_motion.frag -> fx_motion.frag.spv" # FEAT-FSR1
+            VERBATIM # FEAT-FSR1
+        ) # FEAT-FSR1
+        set(PS2X_FX_MOTION_MS_FRAG_SPV "${CMAKE_BINARY_DIR}/shaders/fx_motion_ms.frag.spv") # FEAT-FSR1
+        add_custom_command( # FEAT-FSR1
+            OUTPUT "${PS2X_FX_MOTION_MS_FRAG_SPV}" # FEAT-FSR1
+            COMMAND "${PS2X_RD_GLSLC}" -O --target-env=vulkan1.2 -DENH_MSAA "${CMAKE_CURRENT_SOURCE_DIR}/shaders/fx_motion.frag" -o "${PS2X_FX_MOTION_MS_FRAG_SPV}" # FEAT-FSR1
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/fx_motion.frag" # FEAT-FSR1
+            COMMENT "Compiling fx_motion.frag -> fx_motion_ms.frag.spv" # FEAT-FSR1
+            VERBATIM # FEAT-FSR1
+        ) # FEAT-FSR1
+        add_custom_target(ps2x_rd_shaders DEPENDS "${PS2X_RD_VERT_SPV}" "${PS2X_RD_FRAG_SPV}" "${PS2X_FX_FULL_VERT_SPV}" "${PS2X_FX_COMPOSITE_FRAG_SPV}" "${PS2X_FX_DEBUG_FRAG_SPV}" "${PS2X_FX_DEBUG_MS_FRAG_SPV}" "${PS2X_FX_EFFECTS_FRAG_SPV}" "${PS2X_FX_EFFECTS_MS_FRAG_SPV}" "${PS2X_FX_MOTION_FRAG_SPV}" "${PS2X_FX_MOTION_MS_FRAG_SPV}") # RDG2 FEAT-ENH1
         add_dependencies(ps2_runtime ps2x_rd_shaders) # RDG2
         add_custom_command( # RDG2
             TARGET ps2EntryRunner POST_BUILD # RDG2
             COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:ps2EntryRunner>/shaders" # RDG2
-            COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${PS2X_RD_VERT_SPV}" "${PS2X_RD_FRAG_SPV}" "${PS2X_FX_FULL_VERT_SPV}" "${PS2X_FX_COMPOSITE_FRAG_SPV}" "${PS2X_FX_DEBUG_FRAG_SPV}" "${PS2X_FX_DEBUG_MS_FRAG_SPV}" "${PS2X_FX_EFFECTS_FRAG_SPV}" "${PS2X_FX_EFFECTS_MS_FRAG_SPV}" "$<TARGET_FILE_DIR:ps2EntryRunner>/shaders/" # RDG2 FEAT-ENH1
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${PS2X_RD_VERT_SPV}" "${PS2X_RD_FRAG_SPV}" "${PS2X_FX_FULL_VERT_SPV}" "${PS2X_FX_COMPOSITE_FRAG_SPV}" "${PS2X_FX_DEBUG_FRAG_SPV}" "${PS2X_FX_DEBUG_MS_FRAG_SPV}" "${PS2X_FX_EFFECTS_FRAG_SPV}" "${PS2X_FX_EFFECTS_MS_FRAG_SPV}" "${PS2X_FX_MOTION_FRAG_SPV}" "${PS2X_FX_MOTION_MS_FRAG_SPV}" "$<TARGET_FILE_DIR:ps2EntryRunner>/shaders/" # RDG2 FEAT-ENH1
             VERBATIM # RDG2
         ) # RDG2
     else() # RDG2
@@ -665,6 +688,15 @@ if(PS2X_ENABLE_DEBUG_UI AND NOT PS2X_IS_VITA AND NOT PS2X_IS_ANDROID)
 endif()
 
 ps2x_stage_ffmpeg_runtime_dlls(ps2EntryRunner)
+
+# FEAT-FSR2
+if(PS2X_ENABLE_SDL3 AND WIN32 AND EXISTS "${PS2X_FFX_SDK}/PrebuiltSignedDLL/amd_fidelityfx_vk.dll")
+    add_custom_command(
+        TARGET ps2EntryRunner POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${PS2X_FFX_SDK}/PrebuiltSignedDLL/amd_fidelityfx_vk.dll" "$<TARGET_FILE_DIR:ps2EntryRunner>/"
+        VERBATIM
+    )
+endif()
 
 if(PS2X_IS_VITA)
     set(VITA_MKSFOEX_FLAGS "${VITA_MKSFOEX_FLAGS} -d PARENTAL_LEVEL=1") 

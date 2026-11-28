@@ -90,6 +90,47 @@ struct EnhState
 
 EnhState s_enh;
 
+// FEAT-FSR1: camera motion vectors and single-sample depth for frame generation
+struct EnhMotionPush // matches shaders/fx_motion.frag
+{
+    float prevFromCur[16]; // column-major: (pixel x, pixel y, depth, 1) -> previous pixel, homogeneous
+    float sky[3][4];       // columns: (pixel x, pixel y, 1) -> previous pixel; sky[0][3]: 1 if moved
+};
+static_assert(sizeof(EnhMotionPush) <= 128, "push constants must fit in 128 bytes");
+
+struct EnhMotion // FEAT-FSR1: lives as long as the render targets, independent of the Enhanced resources
+{
+    bool ready = false;
+    bool failed = false;
+    uint32_t w = 0;
+    uint32_t h = 0;
+    VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
+    VkImage motionImage = VK_NULL_HANDLE;
+    VkDeviceMemory motionMem = VK_NULL_HANDLE;
+    VkImageView motionView = VK_NULL_HANDLE;
+    VkImage depthImage = VK_NULL_HANDLE;
+    VkDeviceMemory depthMem = VK_NULL_HANDLE;
+    VkImageView depthView = VK_NULL_HANDLE;
+    VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED; // both images
+    VkDescriptorSetLayout setLayout = VK_NULL_HANDLE; // same bindings as EnhState::setLayout
+    VkPipelineLayout pipeLayout = VK_NULL_HANDLE;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    VkDescriptorPool descPool = VK_NULL_HANDLE;
+    VkDescriptorSet genSet = VK_NULL_HANDLE;  // 1: scene depth
+    VkDescriptorSet viewSet = VK_NULL_HANDLE; // 0: motion, 1: scene depth (debug view)
+    uint64_t validFrame = 0; // host frame that last wrote the images
+    bool hasPrev = false;
+    bool historyValid = false; // FEAT-FSR2: the last motion written relates to a previous frame
+    uint64_t prevFrame = 0;
+    double prevClip[4][4] = {};
+    VkViewport prevVp{};
+    uint32_t statFrames = 0;
+    uint32_t statMoved = 0;
+    std::chrono::steady_clock::time_point statStart{};
+};
+
+EnhMotion s_motion; // FEAT-FSR1
+
 bool enhVerifyOn() // PROBE-ENH1
 {
     static const bool s_on = []() {
@@ -134,8 +175,36 @@ void enhDestroyEffects()
     fx = EnhFx{};
 }
 
+// FEAT-FSR1: same caller guarantee as enhanceDestroyTargets().
+void enhDestroyMotion()
+{
+    EnhMotion &m = s_motion;
+    if (m.pipeline != VK_NULL_HANDLE)
+        vkDestroyPipeline(s_vk.device, m.pipeline, nullptr);
+    if (m.pipeLayout != VK_NULL_HANDLE)
+        vkDestroyPipelineLayout(s_vk.device, m.pipeLayout, nullptr);
+    if (m.descPool != VK_NULL_HANDLE)
+        vkDestroyDescriptorPool(s_vk.device, m.descPool, nullptr);
+    if (m.setLayout != VK_NULL_HANDLE)
+        vkDestroyDescriptorSetLayout(s_vk.device, m.setLayout, nullptr);
+    if (m.motionView != VK_NULL_HANDLE)
+        vkDestroyImageView(s_vk.device, m.motionView, nullptr);
+    if (m.motionImage != VK_NULL_HANDLE)
+        vkDestroyImage(s_vk.device, m.motionImage, nullptr);
+    if (m.motionMem != VK_NULL_HANDLE)
+        vkFreeMemory(s_vk.device, m.motionMem, nullptr);
+    if (m.depthView != VK_NULL_HANDLE)
+        vkDestroyImageView(s_vk.device, m.depthView, nullptr);
+    if (m.depthImage != VK_NULL_HANDLE)
+        vkDestroyImage(s_vk.device, m.depthImage, nullptr);
+    if (m.depthMem != VK_NULL_HANDLE)
+        vkFreeMemory(s_vk.device, m.depthMem, nullptr);
+    m = EnhMotion{};
+}
+
 // Caller guarantees the GPU is not using any of these (device idle, or never submitted).
-void enhanceDestroyTargets()
+// The Enhanced post stage only. // FEAT-FSR1
+void enhDestroyPostTargets()
 {
     if (s_vk.device == VK_NULL_HANDLE)
         return;
@@ -183,8 +252,18 @@ void enhanceDestroyTargets()
     s_enh.h = 0;
 }
 
+// Same caller guarantee. Everything tied to the render targets. // FEAT-FSR1
+void enhanceDestroyTargets()
+{
+    if (s_vk.device == VK_NULL_HANDLE)
+        return;
+    enhDestroyMotion();
+    enhDestroyPostTargets();
+}
+
 bool enhCreatePipeline(VkShaderModule vert, VkShaderModule frag, VkPipelineLayout layout,
-                       VkFormat depthFmt, VkPipeline &outPipeline) // FEAT-ENH2
+                       VkFormat depthFmt, VkPipeline &outPipeline, // FEAT-ENH2
+                       const VkFormat *targetFmts = nullptr, uint32_t targetCount = 0) // FEAT-FSR1: own single-sample targets
 {
     VkPipelineShaderStageCreateInfo stages[2]{};
     stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -217,7 +296,7 @@ bool enhCreatePipeline(VkShaderModule vert, VkShaderModule frag, VkPipelineLayou
 
     VkPipelineMultisampleStateCreateInfo ms{};
     ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
-    ms.rasterizationSamples = s_vk.msaaSamples;
+    ms.rasterizationSamples = targetFmts ? VK_SAMPLE_COUNT_1_BIT : s_vk.msaaSamples; // FEAT-FSR1
 
     VkPipelineDepthStencilStateCreateInfo ds{};
     ds.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
@@ -232,8 +311,9 @@ bool enhCreatePipeline(VkShaderModule vert, VkShaderModule frag, VkPipelineLayou
 
     VkPipelineColorBlendStateCreateInfo cb{};
     cb.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
-    cb.attachmentCount = 1;
-    cb.pAttachments = &cbAtt;
+    const VkPipelineColorBlendAttachmentState cbAtts[2] = {cbAtt, cbAtt}; // FEAT-FSR1
+    cb.attachmentCount = targetFmts ? targetCount : 1;
+    cb.pAttachments = cbAtts;
 
     VkDynamicState dynStates[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
     VkPipelineDynamicStateCreateInfo dyn{};
@@ -245,8 +325,8 @@ bool enhCreatePipeline(VkShaderModule vert, VkShaderModule frag, VkPipelineLayou
     VkFormat colorFmt = VK_FORMAT_R8G8B8A8_UNORM;
     VkPipelineRenderingCreateInfo rend{};
     rend.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
-    rend.colorAttachmentCount = 1;
-    rend.pColorAttachmentFormats = &colorFmt;
+    rend.colorAttachmentCount = targetFmts ? targetCount : 1; // FEAT-FSR1
+    rend.pColorAttachmentFormats = targetFmts ? targetFmts : &colorFmt;
     rend.depthAttachmentFormat = depthFmt; // FEAT-ENH2
 
     VkGraphicsPipelineCreateInfo pci{};
@@ -267,13 +347,14 @@ bool enhCreatePipeline(VkShaderModule vert, VkShaderModule frag, VkPipelineLayou
     return vkCreateGraphicsPipelines(s_vk.device, VK_NULL_HANDLE, 1, &pci, nullptr, &outPipeline) == VK_SUCCESS;
 }
 
-bool enhLoadPipeline(const char *fragName, VkPipelineLayout layout, VkFormat depthFmt, VkPipeline &outPipeline)
+bool enhLoadPipeline(const char *fragName, VkPipelineLayout layout, VkFormat depthFmt, VkPipeline &outPipeline,
+                     const VkFormat *targetFmts = nullptr, uint32_t targetCount = 0) // FEAT-FSR1
 {
     const std::filesystem::path shaderDir = getExeDir() / "shaders";
     const VkShaderModule vert = createShaderModuleFromFile(shaderDir / "fx_full.vert.spv");
     const VkShaderModule frag = createShaderModuleFromFile(shaderDir / fragName);
     const bool ok = vert != VK_NULL_HANDLE && frag != VK_NULL_HANDLE &&
-                    enhCreatePipeline(vert, frag, layout, depthFmt, outPipeline);
+                    enhCreatePipeline(vert, frag, layout, depthFmt, outPipeline, targetFmts, targetCount);
     if (vert != VK_NULL_HANDLE)
         vkDestroyShaderModule(s_vk.device, vert, nullptr);
     if (frag != VK_NULL_HANDLE)
@@ -361,11 +442,11 @@ bool enhEnsureResources()
 
     if (s_enh.ready)
         vkDeviceWaitIdle(s_vk.device); // only on a mismatch, never per frame
-    enhanceDestroyTargets();
+    enhDestroyPostTargets(); // FEAT-FSR1: may run mid-frame, after the motion pass was recorded
 
     const bool ok = enhCreateResources();
     if (!ok)
-        enhanceDestroyTargets();
+        enhDestroyPostTargets(); // FEAT-FSR1
     s_enh.w = s_vk.targetW;
     s_enh.h = s_vk.targetH;
     s_enh.samples = s_vk.msaaSamples;
@@ -692,6 +773,330 @@ void enhDrawWithDepth(VkPipeline pipeline, VkPipelineLayout layout, VkDescriptor
     enhAttachmentBarrier(); // colour written here is loaded by the next pass
 }
 
+// ---- FEAT-FSR1: motion vectors and depth for frame generation
+
+bool enhCreateMotion()
+{
+    EnhMotion &m = s_motion;
+    const VkFormat formats[2] = {VK_FORMAT_R16G16_SFLOAT, VK_FORMAT_R32_SFLOAT};
+    VkImageUsageFlags usage[2];
+    for (int i = 0; i < 2; ++i)
+    {
+        VkFormatProperties props{};
+        vkGetPhysicalDeviceFormatProperties(s_vk.physicalDevice, formats[i], &props);
+        usage[i] = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                   VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        if ((props.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) != 0)
+            usage[i] |= VK_IMAGE_USAGE_STORAGE_BIT;
+        else
+            ps2xSafeLog("[fg] format %d has no storage image support\n", static_cast<int>(formats[i]));
+    }
+    if (!createImageAndView(s_vk.targetW, s_vk.targetH, formats[0], VK_SAMPLE_COUNT_1_BIT, usage[0],
+                            VK_IMAGE_ASPECT_COLOR_BIT, m.motionImage, m.motionMem, m.motionView) ||
+        !createImageAndView(s_vk.targetW, s_vk.targetH, formats[1], VK_SAMPLE_COUNT_1_BIT, usage[1],
+                            VK_IMAGE_ASPECT_COLOR_BIT, m.depthImage, m.depthMem, m.depthView))
+        return false;
+
+    VkDescriptorSetLayoutBinding bindings[2]{};
+    bindings[0] = {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+    bindings[1] = {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+    VkDescriptorSetLayoutCreateInfo dslci{};
+    dslci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    dslci.bindingCount = 2;
+    dslci.pBindings = bindings;
+    if (vkCreateDescriptorSetLayout(s_vk.device, &dslci, nullptr, &m.setLayout) != VK_SUCCESS)
+        return false;
+
+    const VkPushConstantRange pcr{VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(EnhMotionPush)};
+    VkPipelineLayoutCreateInfo plci{};
+    plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    plci.setLayoutCount = 1;
+    plci.pSetLayouts = &m.setLayout;
+    plci.pushConstantRangeCount = 1;
+    plci.pPushConstantRanges = &pcr;
+    if (vkCreatePipelineLayout(s_vk.device, &plci, nullptr, &m.pipeLayout) != VK_SUCCESS)
+        return false;
+
+    const VkDescriptorPoolSize poolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4u};
+    VkDescriptorPoolCreateInfo dpci{};
+    dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    dpci.maxSets = 2;
+    dpci.poolSizeCount = 1;
+    dpci.pPoolSizes = &poolSize;
+    if (vkCreateDescriptorPool(s_vk.device, &dpci, nullptr, &m.descPool) != VK_SUCCESS)
+        return false;
+
+    const VkSampler sampler = getOrCreateSampler(SamplerKey{rdgfx::TextureFilter::Nearest, rdgfx::TextureFilter::Nearest,
+                                                            rdgfx::TextureWrap::Clamp, rdgfx::TextureWrap::Clamp});
+    if (sampler == VK_NULL_HANDLE)
+        return false;
+
+    const VkDescriptorSetLayout setLayouts[2] = {m.setLayout, m.setLayout};
+    VkDescriptorSet sets[2] = {};
+    VkDescriptorSetAllocateInfo dsai{};
+    dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    dsai.descriptorPool = m.descPool;
+    dsai.descriptorSetCount = 2;
+    dsai.pSetLayouts = setLayouts;
+    if (vkAllocateDescriptorSets(s_vk.device, &dsai, sets) != VK_SUCCESS)
+        return false;
+    m.genSet = sets[0];
+    m.viewSet = sets[1];
+
+    // The sets are written once and never updated, so frames in flight can share them.
+    const VkDescriptorImageInfo scene{sampler, s_vk.depthView, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
+    const VkDescriptorImageInfo motion{sampler, m.motionView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkWriteDescriptorSet writes[3]{};
+    for (VkWriteDescriptorSet &write : writes)
+    {
+        write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        write.descriptorCount = 1;
+        write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    }
+    writes[0].dstSet = m.genSet;
+    writes[0].dstBinding = 1;
+    writes[0].pImageInfo = &scene;
+    writes[1].dstSet = m.viewSet;
+    writes[1].dstBinding = 0;
+    writes[1].pImageInfo = &motion;
+    writes[2].dstSet = m.viewSet;
+    writes[2].dstBinding = 1;
+    writes[2].pImageInfo = &scene;
+    vkUpdateDescriptorSets(s_vk.device, 3, writes, 0, nullptr);
+
+    const bool ms = s_vk.msaaSamples > VK_SAMPLE_COUNT_1_BIT;
+    return enhLoadPipeline(ms ? "fx_motion_ms.frag.spv" : "fx_motion.frag.spv", m.pipeLayout,
+                           VK_FORMAT_UNDEFINED, m.pipeline, formats, 2);
+}
+
+bool enhEnsureMotion()
+{
+    const bool same = s_motion.w == s_vk.targetW && s_motion.h == s_vk.targetH && s_motion.samples == s_vk.msaaSamples;
+    if (same && (s_motion.ready || s_motion.failed))
+        return s_motion.ready;
+
+    if (s_motion.ready)
+        vkDeviceWaitIdle(s_vk.device); // only on a mismatch, never per frame
+    enhDestroyMotion();
+
+    const bool ok = enhCreateMotion();
+    if (!ok)
+    {
+        enhDestroyMotion(); // nothing of it has been submitted
+        ps2xSafeLog("[fg] input resource creation failed\n");
+    }
+    s_motion.w = s_vk.targetW;
+    s_motion.h = s_vk.targetH;
+    s_motion.samples = s_vk.msaaSamples;
+    s_motion.ready = ok;
+    s_motion.failed = !ok;
+    return ok;
+}
+
+template <int N>
+void enhMul(const double (&a)[N][N], const double (&b)[N][N], double (&out)[N][N]) // out must not alias a or b
+{
+    for (int r = 0; r < N; ++r)
+        for (int c = 0; c < N; ++c)
+        {
+            out[r][c] = 0.0;
+            for (int k = 0; k < N; ++k)
+                out[r][c] += a[r][k] * b[k][c];
+        }
+}
+
+// Combined in double here: the shader only maps pixel -> previous pixel, which is well conditioned.
+// False: no usable reprojection, the caller leaves the motion at zero.
+bool enhBuildMotionPush(const double (&cur)[4][4], const double (&inv)[4][4], const VkViewport &vp,
+                        const double (&prev)[4][4], const VkViewport &prevVp, EnhMotionPush &push)
+{
+    const double vx = vp.x, vy = vp.y, vw = vp.width, vh = vp.height;
+    const double px = prevVp.x, py = prevVp.y, pw = prevVp.width, ph = prevVp.height;
+
+    // Geometry: previous viewport * previous clip-from-world * world-from-NDC * NDC-from-pixel.
+    const double fromPix[4][4] = {{2.0 / vw, 0.0, 0.0, -2.0 * vx / vw - 1.0},
+                                  {0.0, 2.0 / vh, 0.0, -2.0 * vy / vh - 1.0},
+                                  {0.0, 0.0, 1.0, 0.0},
+                                  {0.0, 0.0, 0.0, 1.0}};
+    const double toPix[4][4] = {{0.5 * pw, 0.0, 0.0, px + 0.5 * pw},
+                                {0.0, 0.5 * ph, 0.0, py + 0.5 * ph},
+                                {0.0, 0.0, 1.0, 0.0},
+                                {0.0, 0.0, 0.0, 1.0}};
+    double a[4][4], b[4][4], full[4][4];
+    enhMul(toPix, prev, a);
+    enhMul(inv, fromPix, b);
+    enhMul(a, b, full);
+
+    // Sky: the point at infinity along the view ray (rows x, y, w; no translation), so only rotation moves it.
+    double m[3][3], p[3][3];
+    for (int r = 0; r < 3; ++r)
+        for (int c = 0; c < 3; ++c)
+        {
+            m[r][c] = cur[r == 2 ? 3 : r][c];
+            p[r][c] = prev[r == 2 ? 3 : r][c];
+        }
+    double mInv[3][3];
+    for (int r = 0; r < 3; ++r)
+        for (int c = 0; c < 3; ++c)
+            mInv[c][r] = m[(r + 1) % 3][(c + 1) % 3] * m[(r + 2) % 3][(c + 2) % 3] -
+                         m[(r + 1) % 3][(c + 2) % 3] * m[(r + 2) % 3][(c + 1) % 3];
+    const double det = m[0][0] * mInv[0][0] + m[0][1] * mInv[1][0] + m[0][2] * mInv[2][0];
+    if (!(std::fabs(det) > 0.0))
+        return false;
+    for (auto &row : mInv)
+        for (double &v : row)
+            v /= det;
+    const double fromPix3[3][3] = {{2.0 / vw, 0.0, -2.0 * vx / vw - 1.0},
+                                   {0.0, 2.0 / vh, -2.0 * vy / vh - 1.0},
+                                   {0.0, 0.0, 1.0}};
+    const double toPix3[3][3] = {{0.5 * pw, 0.0, px + 0.5 * pw},
+                                 {0.0, 0.5 * ph, py + 0.5 * ph},
+                                 {0.0, 0.0, 1.0}};
+    double s0[3][3], s1[3][3], sky[3][3];
+    enhMul(toPix3, p, s0);
+    enhMul(mInv, fromPix3, s1);
+    enhMul(s0, s1, sky);
+
+    for (int c = 0; c < 4; ++c)
+        for (int r = 0; r < 4; ++r)
+        {
+            push.prevFromCur[c * 4 + r] = static_cast<float>(full[r][c]);
+            if (!std::isfinite(push.prevFromCur[c * 4 + r]))
+                return false;
+        }
+    for (int c = 0; c < 3; ++c)
+        for (int r = 0; r < 3; ++r)
+        {
+            push.sky[c][r] = static_cast<float>(sky[r][c]);
+            if (!std::isfinite(push.sky[c][r]))
+                return false;
+        }
+    return true;
+}
+
+void enhMotionLog(bool moved)
+{
+    EnhMotion &m = s_motion;
+    const auto now = std::chrono::steady_clock::now();
+    if (m.statStart == std::chrono::steady_clock::time_point{})
+        m.statStart = now;
+    ++m.statFrames;
+    if (moved)
+        ++m.statMoved;
+    if (now - m.statStart < std::chrono::seconds(1))
+        return;
+    ps2xSafeLog("[fg] inputs frames=%u cameraMoved=%u\n", m.statFrames, m.statMoved);
+    m.statFrames = 0;
+    m.statMoved = 0;
+    m.statStart = now;
+}
+
+// True: both images hold this host frame's data and are in SHADER_READ_ONLY. False: nothing was recorded.
+// The picture is not touched: depth is only read, and returns to its attachment layout.
+bool enhGenerateMotion(const RdEnhanceFrame &frame)
+{
+    double cur[4][4];
+    double inv[4][4];
+    const VkViewport vp = s_vk.enh3dViewport;
+    if (!enhBuildMatrices(frame, cur, inv) || !(vp.width != 0.0f) || !(vp.height != 0.0f))
+    {
+        s_motion.hasPrev = false;
+        return false;
+    }
+    if (!enhEnsureMotion())
+        return false;
+
+    EnhMotion &m = s_motion;
+    // A gap (menus, loading, setting off) makes the stored camera meaningless.
+    const bool havePrev = m.hasPrev && s_vk.enhHostFrame - m.prevFrame <= 2u;
+    const bool moved = havePrev && (std::memcmp(m.prevClip, cur, sizeof(cur)) != 0 ||
+                                    m.prevVp.x != vp.x || m.prevVp.y != vp.y ||
+                                    m.prevVp.width != vp.width || m.prevVp.height != vp.height);
+    if (havePrev && !moved && m.validFrame == s_vk.enhHostFrame)
+        return true; // the same composition again in this host frame: keep what was written
+
+    EnhMotionPush push{};
+    m.historyValid = havePrev; // FEAT-FSR2
+    if (moved && enhBuildMotionPush(cur, inv, vp, m.prevClip, m.prevVp, push))
+        push.sky[0][3] = 1.0f;
+    else
+    {
+        push = EnhMotionPush{};
+        if (moved)
+            m.historyValid = false; // FEAT-FSR2: moved, but no usable reprojection
+    }
+
+    const int32_t savedAtInvert = s_vk.curAtInvert;
+    enhEndRendering();
+
+    const VkPipelineStageFlags2 depthStages = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                                              VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+    imageBarrier(s_vk.cmd, s_vk.depthImage, VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1,
+                 depthStages, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                 VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+                 s_vk.depthLayout, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+    s_vk.depthLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+
+    // Old contents are discarded. Wait for every earlier user, including those of previous frames.
+    const VkImage images[2] = {m.motionImage, m.depthImage};
+    for (VkImage image : images)
+        imageBarrier(s_vk.cmd, image, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                     VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
+                     VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                     VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+
+    VkRenderingAttachmentInfo atts[2]{};
+    for (int i = 0; i < 2; ++i)
+    {
+        atts[i].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+        atts[i].imageView = i == 0 ? m.motionView : m.depthView;
+        atts[i].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        atts[i].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; // every pixel is written
+        atts[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    }
+    VkRenderingInfo ri{};
+    ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+    ri.renderArea = {{0, 0}, {s_vk.targetW, s_vk.targetH}};
+    ri.layerCount = 1;
+    ri.colorAttachmentCount = 2;
+    ri.pColorAttachments = atts;
+
+    vkCmdBeginRendering(s_vk.cmd, &ri);
+    vkCmdBindPipeline(s_vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m.pipeline);
+    enhSetFullViewport();
+    vkCmdBindDescriptorSets(s_vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m.pipeLayout, 0, 1, &m.genSet, 0, nullptr);
+    vkCmdPushConstants(s_vk.cmd, m.pipeLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push), &push);
+    vkCmdDraw(s_vk.cmd, 3, 1, 0, 0);
+    vkCmdEndRendering(s_vk.cmd);
+
+    for (VkImage image : images)
+        imageBarrier(s_vk.cmd, image, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                     VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                     VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                     VK_ACCESS_2_SHADER_READ_BIT,
+                     VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    m.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+    imageBarrier(s_vk.cmd, s_vk.depthImage, VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1,
+                 VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0,
+                 depthStages,
+                 VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                 s_vk.depthLayout, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+    s_vk.depthLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    enhAttachmentBarrier(); // the pass ended above is loaded by the next one
+
+    invalidateCommandBufferState();
+    s_vk.curAtInvert = savedAtInvert;
+
+    std::memcpy(m.prevClip, cur, sizeof(cur));
+    m.prevVp = vp;
+    m.hasPrev = true;
+    m.prevFrame = s_vk.enhHostFrame;
+    m.validFrame = s_vk.enhHostFrame;
+    enhMotionLog(moved);
+    return true;
+}
+
 // ---- FEAT-ENH4: screen-space effects
 
 bool enhAnyEffect(const RdEnhanceSettings &s)
@@ -1010,16 +1415,17 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa)
     return true;
 }
 
-} // namespace
-
-void enhanceApply(const RdEnhanceFrame &frame)
+// The Enhanced post stage. Returns whether this host frame's motion and depth were written.
+bool enhStage(const RdEnhanceFrame &frame) // FEAT-FSR2: was the body of enhanceApply()
 {
-    if (!s_vk.initialized || !s_vk.frameActive || s_vk.cmd == VK_NULL_HANDLE)
-        return;
-    if (s_vk.firstPassInFrame)
-        return; // nothing rendered yet, the colour target has no content
+    // FEAT-FSR1: the inputs need only depth and the camera, so they also run with Enhanced off.
+    const int view = ps2xEnhanceDebugView(); // FEAT-ENH2
+    const bool motionValid = (ps2xEnhanceFgInputsOn() || view == 3) && enhGenerateMotion(frame);
+    if (!ps2xEnhanceOn() && !(view == 3 && motionValid))
+        return motionValid; // the picture stays as it is
+
     if (!enhEnsureResources())
-        return;
+        return motionValid;
 
     // Pass restarts reset this; later draws must see the value they would see with the stage off.
     const int32_t savedAtInvert = s_vk.curAtInvert;
@@ -1058,8 +1464,13 @@ void enhanceApply(const RdEnhanceFrame &frame)
     enhAttachmentBarrier();
 
     EnhDebugPush push; // FEAT-ENH2
-    const int view = ps2xEnhanceDebugView(); // FEAT-ENH2
-    if (view != 0 && enhBuildDebugPush(frame, view, push) && enhEnsureDebugPipeline()) // FEAT-ENH2
+    if (view == 3 && motionValid && enhEnsureDebugPipeline()) // FEAT-FSR1
+    {
+        push = EnhDebugPush{};
+        push.mode[0] = view;
+        enhDrawWithDepth(s_enh.dbgPipeline, s_enh.dbgPipeLayout, s_motion.viewSet, &push, useMsaa);
+    }
+    else if ((view == 1 || view == 2) && enhBuildDebugPush(frame, view, push) && enhEnsureDebugPipeline()) // FEAT-ENH2
     {
         enhDrawWithDepth(s_enh.dbgPipeline, s_enh.dbgPipeLayout, s_enh.sets[s_vk.curFrame], &push, useMsaa);
     }
@@ -1094,4 +1505,162 @@ void enhanceApply(const RdEnhanceFrame &frame)
     // Our binds replaced pipeline, descriptor set, viewport and scissor: force a rebind.
     invalidateCommandBufferState();
     s_vk.curAtInvert = savedAtInvert;
+    return motionValid;
+}
+
+} // namespace
+
+bool enhanceFgImages(RdEnhanceFgImages &out) // FEAT-FSR1
+{
+    out = RdEnhanceFgImages{};
+    if (!s_vk.initialized || !s_motion.ready)
+        return false;
+    out.motionImage = (void *)s_motion.motionImage;
+    out.motionView = (void *)s_motion.motionView;
+    out.depthImage = (void *)s_motion.depthImage;
+    out.depthView = (void *)s_motion.depthView;
+    out.width = s_motion.w;
+    out.height = s_motion.h;
+    out.motionLayout = static_cast<int32_t>(s_motion.layout);
+    out.depthLayout = static_cast<int32_t>(s_motion.layout);
+    out.valid = s_motion.validFrame != 0 && s_motion.validFrame == s_vk.enhHostFrame;
+    return out.valid;
+}
+
+namespace
+{
+// ---- FEAT-FSR2: hand the world frame to frame generation
+
+// Camera description derived from the clip-from-world matrix M (rows 0..3, column vectors):
+//   row 3 is k * forward (plus offset), so view depth d = clip.w / k with k = |row3.xyz|.
+//   row 2 = A * row3 + (0,0,0,B), so depth D = A + B / (k d): near is D = 0, far is D = 1.
+//   row 1 without its part along row 3 has length k * focalY; row 1 grows downwards on screen.
+void enhFsrCamera(const double (&m)[4][4], const double (&inv)[4][4], double viewportH, RdFsrWorldFrame &out)
+{
+    double k2 = 0.0, dot03 = 0.0, dot13 = 0.0, dot23 = 0.0;
+    for (int i = 0; i < 3; ++i)
+    {
+        k2 += m[3][i] * m[3][i];
+        dot03 += m[0][i] * m[3][i];
+        dot13 += m[1][i] * m[3][i];
+        dot23 += m[2][i] * m[3][i];
+    }
+    if (!(k2 > 0.0))
+        return;
+    const double k = std::sqrt(k2);
+
+    const double a = dot23 / k2;
+    const double b = m[2][3] - a * m[3][3];
+    const double nearZ = (a > 0.0 && b < 0.0) ? -b / (a * k) : 0.0;
+    if (std::isfinite(nearZ) && nearZ > 1e-3)
+    {
+        double farZ = (a > 1.0) ? b / ((1.0 - a) * k) : nearZ * 1e5; // a <= 1: far plane at infinity
+        if (!std::isfinite(farZ) || !(farZ > nearZ * 1.01))
+            farZ = nearZ * 1e5;
+        out.cameraNear = static_cast<float>(nearZ);
+        out.cameraFar = static_cast<float>(farZ);
+    } // else the struct's constants stay
+
+    double right[3], down[3], rightLen = 0.0, downLen = 0.0;
+    for (int i = 0; i < 3; ++i)
+    {
+        right[i] = m[0][i] - dot03 / k2 * m[3][i];
+        down[i] = m[1][i] - dot13 / k2 * m[3][i];
+        rightLen += right[i] * right[i];
+        downLen += down[i] * down[i];
+    }
+    rightLen = std::sqrt(rightLen);
+    downLen = std::sqrt(downLen);
+
+    // The projection covers the 3D viewport; the angle is for the whole render target.
+    const double focalY = downLen / k;
+    if (focalY > 0.0 && std::fabs(viewportH) >= 1.0)
+    {
+        const double fov = 2.0 * std::atan(static_cast<double>(s_vk.targetH) / std::fabs(viewportH) / focalY);
+        if (std::isfinite(fov) && fov > 0.1 && fov < 2.8)
+            out.cameraFovY = static_cast<float>(fov);
+    }
+
+    for (int i = 0; i < 3; ++i)
+    {
+        out.cameraForward[i] = static_cast<float>(m[3][i] / k);
+        out.cameraRight[i] = rightLen > 0.0 ? static_cast<float>(right[i] / rightLen) : 0.0f;
+        out.cameraUp[i] = downLen > 0.0 ? static_cast<float>(-down[i] / downLen) : 0.0f;
+        const double p = std::fabs(inv[3][2]) > 0.0 ? inv[i][2] / inv[3][2] : 0.0;
+        out.cameraPosition[i] = std::isfinite(p) ? static_cast<float>(p) : 0.0f;
+    }
+}
+
+// Called where the HUD is about to be drawn. Not calling ps2xFsrVkWorldFrame() leaves generation off
+// for this present.
+void enhFsrFrame(const RdEnhanceFrame &frame, bool motionValid)
+{
+    // A single redraw is tolerated (toggling generation stalls the GPU); more switch it off.
+    static uint32_t s_redraws = 0;
+    static std::string s_stage;
+    s_redraws = frame.newComposition ? 0u : s_redraws + 1u;
+    if (!motionValid)
+    {
+        ::ps2xFsrVkCount(kRdFsrSkipMotion);
+        return;
+    }
+    if (s_redraws > 1u)
+    {
+        ::ps2xFsrVkCount(kRdFsrSkipRedraw);
+        return;
+    }
+
+    RdFsrWorldFrame out;
+    double m[4][4];
+    double inv[4][4];
+    if (!enhanceFgImages(out.inputs))
+    {
+        ::ps2xFsrVkCount(kRdFsrSkipInputs);
+        return;
+    }
+    if (!enhBuildMatrices(frame, m, inv))
+    {
+        ::ps2xFsrVkCount(kRdFsrSkipMatrices);
+        return;
+    }
+    enhFsrCamera(m, inv, s_vk.enh3dViewport.height, out);
+
+    const std::string stage = ps2xEnhanceStageName();
+    out.reset = !s_motion.historyValid || stage != s_stage;
+    s_stage = stage;
+
+    const int32_t savedAtInvert = s_vk.curAtInvert;
+    enhEndRendering(); // resolves MSAA
+
+    const bool useMsaa = (s_vk.msaaSamples > VK_SAMPLE_COUNT_1_BIT && s_vk.resolveImage != VK_NULL_HANDLE);
+    const VkImage srcImage = useMsaa ? s_vk.resolveImage : s_vk.colorImage;
+    VkImageLayout &srcLayout = useMsaa ? s_vk.resolveLayout : s_vk.colorLayout;
+    enhColorToTransferSrc(srcImage, srcLayout);
+
+    out.cmd = (void *)s_vk.cmd;
+    out.colorImage = (void *)srcImage;
+    out.colorWidth = s_vk.targetW;
+    out.colorHeight = s_vk.targetH;
+    ::ps2xFsrVkWorldFrame(out);
+
+    enhColorToAttachment(srcImage, srcLayout);
+    enhAttachmentBarrier();
+    invalidateCommandBufferState();
+    s_vk.curAtInvert = savedAtInvert;
+}
+
+} // namespace
+
+void enhanceApply(const RdEnhanceFrame &frame)
+{
+    ::ps2xFsrVkCount(kRdFsrHook); // FEAT-FSR2
+    if (!s_vk.initialized || !s_vk.frameActive || s_vk.cmd == VK_NULL_HANDLE || s_vk.firstPassInFrame)
+    {
+        ::ps2xFsrVkCount(kRdFsrSkipNoRender); // FEAT-FSR2
+        return; // not recording, or nothing rendered yet: the colour target has no content
+    }
+
+    const bool motionValid = enhStage(frame);
+    if (::ps2xFsrVkActive()) // FEAT-FSR2
+        enhFsrFrame(frame, motionValid);
 }

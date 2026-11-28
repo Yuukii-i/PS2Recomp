@@ -58,6 +58,7 @@ extern void ps2xRdPublish(const RdVert *v, size_t n, const RdBatch *b, size_t nb
 extern void ps2xRdPublishLean(std::vector<RdVert> &verts, std::vector<uint32_t> &indices, std::vector<RdBatch> &batches, uint32_t skippedDraws, uint32_t maskedDraws, float vpScaleZ, float vpOffsetZ); // FEAT-RD14
 extern void ps2xRdPublishCamera(const float *camera); // FEAT-ENH2
 extern bool ps2xEnhanceOn(); // FEAT-ENH2
+extern bool ps2xEnhanceFgInputsOn(); // FEAT-FSR1
 extern std::atomic<uint32_t> g_rdKickSerial; // FEAT-RD5
 extern std::atomic<uint32_t> g_rdMergedSpan; // FEAT-RD17
 extern uint64_t ps2xRdLookupContentId(uint32_t serial); // FEAT-RD5
@@ -2814,7 +2815,7 @@ inline bool beginLeanDraw(const uint8_t *vu, SceneFrame &f, uint32_t vertCount, 
         f.bestVpVerts = vertCount;
         f.vpScaleZ = vps[2];
         f.vpOffsetZ = vpo[2];
-        if (enhDebugEnv() || ::ps2xEnhanceOn()) // FEAT-ENH2
+        if (enhDebugEnv() || ::ps2xEnhanceOn() || ::ps2xEnhanceFgInputsOn()) // FEAT-ENH2 FEAT-FSR1
         {
             std::memcpy(f.camera, vu + (998u << 4), sizeof(f.camera));
             f.cameraValid = true;

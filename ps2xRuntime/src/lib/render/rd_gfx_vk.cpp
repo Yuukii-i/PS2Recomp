@@ -507,6 +507,7 @@ struct RdVkState
     float enhFbSize[2] = {};
     float enhZBias = 0.0f;
     VkViewport enh3dViewport{};
+    uint64_t enhHostFrame = 0; // FEAT-FSR1
 
     // PROBE-RDG4P
     int probeDrawDepth = 0;
@@ -971,6 +972,7 @@ bool ensureTargets(uint32_t w, uint32_t h)
         return true;
 
     const auto t_dw0 = std::chrono::steady_clock::now(); // PROBE-V3B
+    ::ps2xFsrVkReleaseFrameContext(); // FEAT-FSR2: its inputs are about to be destroyed; no-op when off
     vkDeviceWaitIdle(s_vk.device);
     const auto t_dw1 = std::chrono::steady_clock::now(); // PROBE-V3B
     const double dwMs = std::chrono::duration<double, std::milli>(t_dw1 - t_dw0).count(); // PROBE-V3B
@@ -2232,7 +2234,8 @@ void beginFrame()
     s_vk.curFrame = frameIdx;
     s_vk.inRenderPass = false;
     s_vk.firstPassInFrame = true;
-    s_vk.enhTrack = ps2xEnhanceOn(); // FEAT-ENH2 FEAT-ENH4: effects need the 3D mapping too
+    s_vk.enhTrack = ps2xEnhanceOn() || ps2xEnhanceFgInputsOn(); // FEAT-ENH2 FEAT-ENH4 FEAT-FSR1: need the 3D mapping
+    ++s_vk.enhHostFrame; // FEAT-FSR1
     s_vk.enh3dCount = 0; // FEAT-ENH2
     invalidateCommandBufferState(); // PERF-RDG4R
     s_vk.cachedDescSet = VK_NULL_HANDLE;
@@ -2392,10 +2395,14 @@ void endFrame()
     ps2xSdlImGuiRecord(s_vk.cmd, s_vk.swapImage, ps2xSdlVkCurrentSwapView(), s_vk.swapW, s_vk.swapH); // FIX-R2
 #endif // DBG1
 
+    // FEAT-FSR2: the frame generation swapchain takes its images in SHADER_READ_ONLY, not PRESENT_SRC.
+    const bool fsrSwap = ::ps2xFsrVkActive();
     imageBarrier(s_vk.cmd, s_vk.swapImage, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
                  VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                 VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 0,
-                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+                 fsrSwap ? VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT,
+                 fsrSwap ? VK_ACCESS_2_SHADER_READ_BIT : 0,
+                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                 fsrSwap ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
 
     ps2xSdlVkEndRdFrame();
     s_vk.frameActive = false;
@@ -4108,6 +4115,13 @@ void ps2xEnhanceApply(const RdEnhanceFrame &frame)
 {
     if (rdgfx_vk::active())
         rdgfx_vk::enhanceApply(frame);
+}
+
+// FEAT-FSR1
+bool ps2xEnhanceFgImages(RdEnhanceFgImages &out)
+{
+    out = RdEnhanceFgImages{};
+    return rdgfx_vk::active() && rdgfx_vk::enhanceFgImages(out);
 }
 
 #endif // PS2X_HAS_SDL3

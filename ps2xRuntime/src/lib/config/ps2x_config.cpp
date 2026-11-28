@@ -214,6 +214,11 @@ void ps2xLoadConfig()
     if (!enhanced.empty())
         setEnvDefault("PS2X_ENHANCED", enhanced);
 
+    // FEAT-FSR2: frame generation config key
+    std::string framegen = lower(get("graphics.framegen"));
+    if (!framegen.empty())
+        setEnvDefault("PS2X_FRAMEGEN", framegen);
+
     // FIX-R8: hud_anchor config key
     std::string hudAnchor = lower(get("graphics.hud_anchor"));
     if (!hudAnchor.empty())
@@ -244,6 +249,11 @@ std::atomic<float> s_gfxAspectMax{21.0f / 9.0f}; // FIX-P1
 std::atomic<float> s_gfxHudSafeAspect{0.0f}; // FIX-P1
 std::atomic<bool> s_gfxEnhanced{false}; // FEAT-ENH1
 std::atomic<int> s_gfxEnhanceDebug{0}; // FEAT-ENH2
+std::atomic<bool> s_gfxFgInputs{false}; // FEAT-FSR1
+std::atomic<int> s_gfxFramegen{0}; // FEAT-FSR2: selected (saved) value
+bool s_gfxFramegenStartup = false; // FEAT-FSR2: written once in ps2xGfxInitLazy
+std::mutex s_gfxFramegenMutex; // FEAT-FSR2
+std::string s_gfxFramegenStatus = "off"; // FEAT-FSR2
 std::once_flag s_gfxInitOnce; // FIX-P1
 
 void ps2xGfxInitLazy() // FIX-P1
@@ -366,6 +376,14 @@ void ps2xGfxInitLazy() // FIX-P1
         const char *dbg = std::getenv("PS2X_ENH_DEBUG"); // FEAT-ENH2
         if (dbg && !std::strcmp(dbg, "depth")) s_gfxEnhanceDebug.store(1); // FEAT-ENH2
         else if (dbg && !std::strcmp(dbg, "grid")) s_gfxEnhanceDebug.store(2); // FEAT-ENH2
+        else if (dbg && !std::strcmp(dbg, "motion")) s_gfxEnhanceDebug.store(3); // FEAT-FSR1
+
+        const char *fgIn = std::getenv("PS2X_FG_INPUTS"); // FEAT-FSR1
+        s_gfxFgInputs.store(fgIn && std::strcmp(fgIn, "1") == 0); // FEAT-FSR1
+
+        const char *fg = std::getenv("PS2X_FRAMEGEN"); // FEAT-FSR2
+        s_gfxFramegenStartup = fg && lower(fg) == "fsr"; // FEAT-FSR2
+        s_gfxFramegen.store(s_gfxFramegenStartup ? 1 : 0); // FEAT-FSR2
     });
 }
 } // namespace
@@ -427,7 +445,49 @@ int ps2xEnhanceDebugView() // FEAT-ENH2
 void ps2xEnhanceSetDebugView(int view) // FEAT-ENH2
 {
     ps2xGfxInitLazy();
-    s_gfxEnhanceDebug.store((view == 1 || view == 2) ? view : 0);
+    s_gfxEnhanceDebug.store((view >= 1 && view <= 3) ? view : 0); // FEAT-FSR1
+}
+
+bool ps2xEnhanceFgInputsOn() // FEAT-FSR1
+{
+    ps2xGfxInitLazy();
+    return s_gfxFgInputs.load();
+}
+
+void ps2xEnhanceSetFgInputs(bool on) // FEAT-FSR1
+{
+    ps2xGfxInitLazy();
+    s_gfxFgInputs.store(on);
+}
+
+int ps2xFramegenSetting() // FEAT-FSR2
+{
+    ps2xGfxInitLazy();
+    return s_gfxFramegen.load();
+}
+
+void ps2xFramegenSetSetting(int mode) // FEAT-FSR2
+{
+    ps2xGfxInitLazy();
+    s_gfxFramegen.store(mode == 1 ? 1 : 0);
+}
+
+bool ps2xFramegenWanted() // FEAT-FSR2
+{
+    ps2xGfxInitLazy();
+    return s_gfxFramegenStartup;
+}
+
+void ps2xFramegenSetStatus(const char *status) // FEAT-FSR2
+{
+    std::lock_guard<std::mutex> lock(s_gfxFramegenMutex);
+    s_gfxFramegenStatus = status ? status : "";
+}
+
+std::string ps2xFramegenStatus() // FEAT-FSR2
+{
+    std::lock_guard<std::mutex> lock(s_gfxFramegenMutex);
+    return s_gfxFramegenStatus;
 }
 
 bool ps2xGfxSaveIni(int renderScalePct, int vsyncMode, int fullscreen) // FIX-P1
@@ -513,6 +573,7 @@ bool ps2xGfxSaveIni(int renderScalePct, int vsyncMode, int fullscreen) // FIX-P1
         {"hud_anchor", hudAnchorStr},
         {"render_scale", std::to_string(renderScalePct)},
         {"enhanced", ps2xEnhanceOn() ? "1" : "0"}, // FEAT-ENH1
+        {"framegen", ps2xFramegenSetting() == 1 ? "fsr" : "off"}, // FEAT-FSR2
         {"vsync", vsyncStr},
         {"fullscreen", (fullscreen != 0) ? "1" : "0"}
     };

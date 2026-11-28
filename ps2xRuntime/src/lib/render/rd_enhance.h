@@ -8,6 +8,7 @@ struct RdEnhanceFrame {
     float camera[16] = {};
     bool cameraValid = false;
     float gsToClip[16] = {};
+    bool newComposition = true; // FEAT-FSR2: false when the previous world composition is redrawn
 };
 
 // FEAT-ENH3
@@ -76,7 +77,7 @@ struct RdEnhanceSettings {
 
 bool ps2xEnhanceOn();
 void ps2xEnhanceSetOn(bool);
-int ps2xEnhanceDebugView(); // FEAT-ENH2: 0 none, 1 depth, 2 grid
+int ps2xEnhanceDebugView(); // FEAT-ENH2: 0 none, 1 depth, 2 grid, 3 motion (FEAT-FSR1)
 void ps2xEnhanceSetDebugView(int); // FEAT-ENH2
 void ps2xEnhanceApply(const RdEnhanceFrame &frame);
 
@@ -88,3 +89,57 @@ std::string ps2xEnhanceStageName();
 std::string ps2xEnhanceFilesInUse();
 bool ps2xEnhanceUnsaved();
 bool ps2xEnhanceSave(bool wholeLevel);
+
+// FEAT-FSR1: frame generation inputs (env PS2X_FG_INPUTS=1)
+bool ps2xEnhanceFgInputsOn();
+void ps2xEnhanceSetFgInputs(bool);
+
+// Motion: R16G16_SFLOAT, previous minus current position, in render-target pixels, y down.
+// Depth: R32_SFLOAT, the scene depth (0 near .. 1 cleared), sample 0 when multisampled.
+struct RdEnhanceFgImages {
+    void *motionImage = nullptr; // VkImage
+    void *motionView = nullptr;  // VkImageView
+    void *depthImage = nullptr;  // VkImage
+    void *depthView = nullptr;   // VkImageView
+    uint32_t width = 0, height = 0;
+    int32_t motionLayout = 0; // VkImageLayout
+    int32_t depthLayout = 0;  // VkImageLayout
+    bool valid = false;       // written during the current host frame
+};
+// Render thread only. Returns out.valid.
+bool ps2xEnhanceFgImages(RdEnhanceFgImages &out);
+
+// FEAT-FSR2: frame generation (graphics.framegen / env PS2X_FRAMEGEN = off|fsr)
+int ps2xFramegenSetting();            // 0 off, 1 fsr: the value "Save to ps2x.ini" writes
+void ps2xFramegenSetSetting(int);     // takes effect at the next start
+bool ps2xFramegenWanted();            // fsr was selected at startup
+void ps2xFramegenSetStatus(const char *);
+std::string ps2xFramegenStatus();
+
+// Handles are void* so this header stays free of Vulkan.
+struct RdFsrQueues { // order: game, async compute, present, image acquire
+    void *queue[4] = {};
+    uint32_t family[4] = {};
+};
+
+struct RdFsrWorldFrame {
+    void *cmd = nullptr;        // VkCommandBuffer, outside rendering
+    void *colorImage = nullptr; // VkImage, HUD-less, in TRANSFER_SRC_OPTIMAL
+    uint32_t colorWidth = 0, colorHeight = 0;
+    RdEnhanceFgImages inputs;
+    float cameraNear = 10.0f, cameraFar = 100000.0f, cameraFovY = 0.9f;
+    float cameraPosition[3] = {}, cameraUp[3] = {}, cameraRight[3] = {}, cameraForward[3] = {};
+    bool reset = false; // discontinuity: do not use history
+};
+
+// Implemented in rd_fsr_vk.cpp (SDL/Vulkan builds only); the calls that need Vulkan types are declared where used.
+bool ps2xFsrVkActive();
+void ps2xFsrVkReleaseFrameContext();
+void ps2xFsrVkWaitPresents();
+bool ps2xFsrVkWorldFrame(const RdFsrWorldFrame &);
+
+// Diagnostics: events of the renderer hook, and a marker for calls that may block (nullptr: left it).
+enum RdFsrEvent { kRdFsrHook, kRdFsrSkipNoRender, kRdFsrSkipMotion, kRdFsrSkipRedraw, kRdFsrSkipInputs,
+                  kRdFsrSkipMatrices, kRdFsrEventCount };
+void ps2xFsrVkCount(RdFsrEvent);
+void ps2xFsrVkMark(const char *step); // string literals only

@@ -2443,7 +2443,7 @@ namespace
             ps2xEnhanceSetOn(enhanced);
         }
         int debugView = ps2xEnhanceDebugView(); // FEAT-ENH2
-        if (ImGui::Combo("Enhanced debug view", &debugView, "None\0Depth\0Grid\0")) // FEAT-ENH2
+        if (ImGui::Combo("Enhanced debug view", &debugView, "None\0Depth\0Grid\0Motion\0")) // FEAT-ENH2 FEAT-FSR1
         {
             ps2xEnhanceSetDebugView(debugView);
         }
@@ -2455,6 +2455,14 @@ namespace
         {
             drawEnhanceProfileControls();
         }
+
+        int framegen = ps2xFramegenSetting(); // FEAT-FSR2
+        if (ImGui::Combo("Frame generation", &framegen, "Off\0FSR 3.1\0"))
+        {
+            ps2xFramegenSetSetting(framegen);
+        }
+        ImGui::Text("Frame generation: %s", ps2xFramegenStatus().c_str());
+        ImGui::TextDisabled("Save to ps2x.ini and restart to change. Needs renderer = new.");
 
         int curPresent = ps2xSdlGetPresentMode();
         const char *presentNames[] = { "On (FIFO)", "Mailbox", "Off (Immediate)", "Relaxed" };

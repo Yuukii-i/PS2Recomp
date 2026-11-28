@@ -14,6 +14,8 @@
 #include <SDL3/SDL_vulkan.h>
 #include <vulkan/vulkan.h>
 
+#include "../render/rd_enhance.h" // FEAT-FSR2
+
 #if defined(PS2X_HAS_IMGUI) // DBG1
 #include "imgui.h"
 #include "backends/imgui_impl_sdl3.h"
@@ -67,6 +69,16 @@ extern void ps2xDumpEeRam(); // PROBE-DR1
 extern void ps2xDevToggleMcChoice(); // FIX-DK
 extern void ps2xPadMarker();         // FIX-DK
 extern void ps2xSafeLog(const char *fmt, ...);
+// FEAT-FSR2: rd_fsr_vk.cpp
+bool ps2xFsrVkLoad();
+const char *ps2xFsrVkUnavailableReason();
+VkResult ps2xFsrVkCreateSwapchain(VkPhysicalDevice, VkDevice, const RdFsrQueues &, const VkSwapchainCreateInfoKHR *, VkSwapchainKHR *);
+void ps2xFsrVkDestroySwapchain(VkSwapchainKHR);
+void ps2xFsrVkShutdown();
+VkResult ps2xFsrVkGetImages(VkDevice, VkSwapchainKHR, uint32_t *, VkImage *);
+VkResult ps2xFsrVkAcquire(VkDevice, VkSwapchainKHR, uint64_t, VkSemaphore, VkFence, uint32_t *);
+VkResult ps2xFsrVkPresent(VkQueue, const VkPresentInfoKHR *);
+void ps2xFsrVkSetPacing(bool ok, float refreshHz);
 std::atomic<bool> g_ps2xF1Pressed{false}; // FIX-WS3
 extern int g_ps2xWsMode; // FIX-WS2
 extern bool g_an1;           // PROBE-AN1b
@@ -138,6 +150,11 @@ namespace
         uint32_t presentCount = 0;
         uint32_t shotIndex = 0;
 
+        bool fsrDevice = false;    // FEAT-FSR2: device has the queues and features
+        bool fsrSwapchain = false; // FEAT-FSR2: swapchain belongs to the frame generation context
+        bool fsrLogged = false;    // FEAT-FSR2
+        RdFsrQueues fsrQueues;     // FEAT-FSR2
+
         uint32_t rdImageIndex = 0; // RDG2
         bool rdSuboptimal = false; // RDG2
         bool rdFrameOpen = false; // RDG2
@@ -208,6 +225,11 @@ namespace
             shotEvery = 60;
             presentCount = 0;
             shotIndex = 0;
+
+            fsrDevice = false; // FEAT-FSR2
+            fsrSwapchain = false;
+            fsrLogged = false;
+            fsrQueues = RdFsrQueues{};
 
             rdImageIndex = 0;
             rdSuboptimal = false;
@@ -306,6 +328,7 @@ namespace
         {
             return true;
         }
+        ps2xFsrVkWaitPresents(); // FEAT-FSR2
         vkDeviceWaitIdle(g_sdl.device);
         DestroyStagingBuffer();
 
@@ -375,6 +398,7 @@ namespace
         {
             return true;
         }
+        ps2xFsrVkWaitPresents(); // FEAT-FSR2
         vkDeviceWaitIdle(g_sdl.device);
         DestroySrcImage();
 
@@ -425,6 +449,12 @@ namespace
 
     void DestroySwapchain()
     {
+        if (g_sdl.fsrSwapchain) // FEAT-FSR2: stop generation and drain its presents first
+        {
+            ps2xFsrVkReleaseFrameContext();
+            ps2xFsrVkWaitPresents();
+        }
+
         for (VkSemaphore sem : g_sdl.renderFinishedSemaphores)
         {
             if (sem != VK_NULL_HANDLE)
@@ -442,9 +472,13 @@ namespace
 
         if (g_sdl.swapchain != VK_NULL_HANDLE)
         {
-            vkDestroySwapchainKHR(g_sdl.device, g_sdl.swapchain, nullptr);
+            if (g_sdl.fsrSwapchain) // FEAT-FSR2
+                ps2xFsrVkDestroySwapchain(g_sdl.swapchain);
+            else
+                vkDestroySwapchainKHR(g_sdl.device, g_sdl.swapchain, nullptr);
             g_sdl.swapchain = VK_NULL_HANDLE;
         }
+        g_sdl.fsrSwapchain = false; // FEAT-FSR2
     }
 
     // FIX-P2: present mode state and helpers
@@ -615,7 +649,35 @@ namespace
         sci.clipped = VK_TRUE;
         sci.oldSwapchain = VK_NULL_HANDLE;
 
-        if (vkCreateSwapchainKHR(g_sdl.device, &sci, nullptr, &g_sdl.swapchain) != VK_SUCCESS)
+        if (g_sdl.fsrDevice) // FEAT-FSR2
+        {
+            if (ps2xFsrVkCreateSwapchain(g_sdl.physicalDevice, g_sdl.device, g_sdl.fsrQueues, &sci, &g_sdl.swapchain) == VK_SUCCESS)
+            {
+                g_sdl.fsrSwapchain = true;
+                float hz = 0.0f;
+                if (const SDL_DisplayMode *dm = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(g_sdl.window)))
+                    hz = dm->refresh_rate;
+                const bool vsynced = chosenMode == VK_PRESENT_MODE_FIFO_KHR || chosenMode == VK_PRESENT_MODE_FIFO_RELAXED_KHR;
+                if (!g_sdl.fsrLogged)
+                {
+                    g_sdl.fsrLogged = true;
+                    const RdFsrQueues &q = g_sdl.fsrQueues;
+                    ps2xSafeLog("[fsr] enabled queues=game:%u compute:%u present:%u acquire:%u (families) display=%.0fHz\n",
+                                q.family[0], q.family[1], q.family[2], q.family[3], hz);
+                    ps2xFramegenSetStatus("FSR frame generation on");
+                    ps2xEnhanceSetFgInputs(true);
+                }
+                ps2xFsrVkSetPacing(!vsynced || hz <= 0.0f || hz >= 100.0f, hz);
+            }
+            else
+            {
+                ps2xFsrVkShutdown();
+                g_sdl.fsrDevice = false;
+                ps2xSafeLog("[fsr] off: frame generation swapchain could not be created\n");
+                ps2xFramegenSetStatus("off: swapchain creation failed");
+            }
+        }
+        if (!g_sdl.fsrSwapchain && vkCreateSwapchainKHR(g_sdl.device, &sci, nullptr, &g_sdl.swapchain) != VK_SUCCESS)
         {
             err = "vkCreateSwapchainKHR failed";
             return false;
@@ -625,9 +687,16 @@ namespace
         g_sdl.swapchainExtent = extent;
 
         uint32_t actualCount = 0;
-        vkGetSwapchainImagesKHR(g_sdl.device, g_sdl.swapchain, &actualCount, nullptr);
+        const auto getImages = [](uint32_t *count, VkImage *images) // FEAT-FSR2
+        {
+            if (g_sdl.fsrSwapchain)
+                ps2xFsrVkGetImages(g_sdl.device, g_sdl.swapchain, count, images);
+            else
+                vkGetSwapchainImagesKHR(g_sdl.device, g_sdl.swapchain, count, images);
+        };
+        getImages(&actualCount, nullptr);
         g_sdl.swapchainImages.resize(actualCount);
-        vkGetSwapchainImagesKHR(g_sdl.device, g_sdl.swapchain, &actualCount, g_sdl.swapchainImages.data());
+        getImages(&actualCount, g_sdl.swapchainImages.data());
 
         // FIX-R1 / FIX-P2: log chosen present mode once (or when mode changes)
         if (!s_loggedPresentMode || s_lastLoggedMode != s_actualPresentMode)
@@ -680,6 +749,7 @@ namespace
             g_sdl.swapchainExtent = {0, 0};
             return true;
         }
+        ps2xFsrVkWaitPresents(); // FEAT-FSR2
         vkDeviceWaitIdle(g_sdl.device);
         DestroySwapchain();
         return CreateSwapchain(err);
@@ -729,6 +799,174 @@ namespace
             std::printf("[vkval] ... message limit (200) reached, counting remaining\n");
         }
         return VK_FALSE;
+    }
+
+    // FEAT-FSR2: three extra queues and the features the FidelityFX shaders and swapchain use.
+    // Returns false (nothing created) when this device cannot do it.
+    bool CreateFsrDevice(std::string &why)
+    {
+        uint32_t qfCount = 0;
+        vkGetPhysicalDeviceQueueFamilyProperties(g_sdl.physicalDevice, &qfCount, nullptr);
+        std::vector<VkQueueFamilyProperties> qfs(qfCount);
+        vkGetPhysicalDeviceQueueFamilyProperties(g_sdl.physicalDevice, &qfCount, qfs.data());
+        if (qfCount > 16 || g_sdl.queueFamily >= qfCount)
+        {
+            why = "unsupported queue family layout";
+            return false;
+        }
+
+        std::vector<uint32_t> used(qfCount, 0u);
+        uint32_t family[4] = {g_sdl.queueFamily, UINT32_MAX, UINT32_MAX, UINT32_MAX};
+        uint32_t index[4] = {0, 0, 0, 0};
+        used[g_sdl.queueFamily] = 1;
+        const auto take = [&](int slot, uint32_t f, VkQueueFlags need, VkQueueFlags avoid, bool present)
+        {
+            if (family[slot] != UINT32_MAX || used[f] >= qfs[f].queueCount)
+                return;
+            if ((qfs[f].queueFlags & need) != need || (qfs[f].queueFlags & avoid) != 0)
+                return;
+            if (present)
+            {
+                VkBool32 ok = VK_FALSE;
+                vkGetPhysicalDeviceSurfaceSupportKHR(g_sdl.physicalDevice, f, g_sdl.surface, &ok);
+                if (!ok)
+                    return;
+            }
+            family[slot] = f;
+            index[slot] = used[f]++;
+        };
+
+        // present: graphics+compute (composition then stays off the game queue); same family preferred
+        constexpr VkQueueFlags gc = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
+        take(2, g_sdl.queueFamily, gc, 0, true);
+        for (uint32_t f = 0; f < qfCount; ++f)
+            take(2, f, gc, 0, true);
+        for (uint32_t f = 0; f < qfCount; ++f)
+            take(1, f, VK_QUEUE_COMPUTE_BIT, VK_QUEUE_GRAPHICS_BIT, false);
+        for (uint32_t f = 0; f < qfCount; ++f)
+            take(1, f, VK_QUEUE_COMPUTE_BIT, 0, false);
+        // image acquire only passes semaphores on: prefer a family without graphics or compute
+        for (uint32_t f = 0; f < qfCount; ++f)
+            take(3, f, VK_QUEUE_TRANSFER_BIT, gc, false);
+        for (uint32_t f = 0; f < qfCount; ++f)
+            take(3, f, VK_QUEUE_COMPUTE_BIT, VK_QUEUE_GRAPHICS_BIT, false);
+        for (uint32_t f = 0; f < qfCount; ++f)
+            take(3, f, VK_QUEUE_GRAPHICS_BIT, 0, false);
+        if (family[1] == UINT32_MAX || family[2] == UINT32_MAX || family[3] == UINT32_MAX)
+        {
+            why = "not enough queues (needs a second graphics+compute+present queue, compute and acquire queues)";
+            return false;
+        }
+
+        VkPhysicalDeviceVulkan13Features have13{};
+        have13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+        VkPhysicalDeviceVulkan12Features have12{};
+        have12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+        have12.pNext = &have13;
+        VkPhysicalDeviceVulkan11Features have11{};
+        have11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
+        have11.pNext = &have12;
+        VkPhysicalDeviceFeatures2 have{};
+        have.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        have.pNext = &have11;
+        vkGetPhysicalDeviceFeatures2(g_sdl.physicalDevice, &have);
+        if (!have12.timelineSemaphore || !have12.descriptorBindingPartiallyBound)
+        {
+            why = "timeline semaphores or partially bound descriptors unsupported";
+            return false;
+        }
+
+        VkPhysicalDeviceVulkan13Features on13{};
+        on13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+        on13.dynamicRendering = VK_TRUE;
+        on13.synchronization2 = VK_TRUE;
+        on13.subgroupSizeControl = have13.subgroupSizeControl;
+        on13.computeFullSubgroups = have13.computeFullSubgroups;
+        on13.maintenance4 = have13.maintenance4;
+        on13.shaderDemoteToHelperInvocation = have13.shaderDemoteToHelperInvocation;
+        VkPhysicalDeviceVulkan12Features on12{};
+        on12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+        on12.pNext = &on13;
+        on12.timelineSemaphore = VK_TRUE;
+        on12.descriptorBindingPartiallyBound = VK_TRUE;
+        on12.shaderFloat16 = have12.shaderFloat16;
+        on12.shaderSubgroupExtendedTypes = have12.shaderSubgroupExtendedTypes;
+        on12.shaderStorageBufferArrayNonUniformIndexing = have12.shaderStorageBufferArrayNonUniformIndexing;
+        VkPhysicalDeviceVulkan11Features on11{};
+        on11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
+        on11.pNext = &on12;
+        on11.storageBuffer16BitAccess = have11.storageBuffer16BitAccess;
+        VkPhysicalDeviceFeatures2 on{};
+        on.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        on.pNext = &on11;
+        on.features.shaderImageGatherExtended = have.features.shaderImageGatherExtended;
+        on.features.shaderInt16 = have.features.shaderInt16;
+        on.features.shaderInt64 = have.features.shaderInt64;
+        on.features.shaderStorageImageExtendedFormats = have.features.shaderStorageImageExtendedFormats;
+        on.features.shaderStorageImageReadWithoutFormat = have.features.shaderStorageImageReadWithoutFormat;
+        on.features.shaderStorageImageWriteWithoutFormat = have.features.shaderStorageImageWriteWithoutFormat;
+        on.features.fragmentStoresAndAtomics = have.features.fragmentStoresAndAtomics;
+        on.features.independentBlend = have.features.independentBlend;
+
+        const float priorities[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+        std::vector<VkDeviceQueueCreateInfo> queueInfos;
+        for (uint32_t f = 0; f < qfCount; ++f)
+        {
+            if (used[f] == 0)
+                continue;
+            VkDeviceQueueCreateInfo qci{};
+            qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+            qci.queueFamilyIndex = f;
+            qci.queueCount = used[f];
+            qci.pQueuePriorities = priorities;
+            queueInfos.push_back(qci);
+        }
+
+        // The FidelityFX backend calls vkGetBufferMemoryRequirements2KHR by its extension name, which
+        // is null unless the extension is enabled even though the function is core. Its other suffixed
+        // calls are guarded (debug utils, HDR metadata) or only used by effects we do not create.
+        uint32_t extCount = 0;
+        vkEnumerateDeviceExtensionProperties(g_sdl.physicalDevice, nullptr, &extCount, nullptr);
+        std::vector<VkExtensionProperties> exts(extCount);
+        vkEnumerateDeviceExtensionProperties(g_sdl.physicalDevice, nullptr, &extCount, exts.data());
+        const auto offered = [&exts](const char *name)
+        {
+            for (const VkExtensionProperties &e : exts)
+                if (std::strcmp(e.extensionName, name) == 0)
+                    return true;
+            return false;
+        };
+        std::vector<const char *> deviceExts = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+        if (!offered(VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME))
+        {
+            why = "device lacks " VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME;
+            return false;
+        }
+        deviceExts.push_back(VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME);
+        if (offered(VK_KHR_DEDICATED_ALLOCATION_EXTENSION_NAME))
+            deviceExts.push_back(VK_KHR_DEDICATED_ALLOCATION_EXTENSION_NAME);
+
+        VkDeviceCreateInfo dci{};
+        dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        dci.pNext = &on;
+        dci.queueCreateInfoCount = static_cast<uint32_t>(queueInfos.size());
+        dci.pQueueCreateInfos = queueInfos.data();
+        dci.enabledExtensionCount = static_cast<uint32_t>(deviceExts.size());
+        dci.ppEnabledExtensionNames = deviceExts.data();
+        if (vkCreateDevice(g_sdl.physicalDevice, &dci, nullptr, &g_sdl.device) != VK_SUCCESS)
+        {
+            g_sdl.device = VK_NULL_HANDLE;
+            why = "vkCreateDevice with the extra queues failed";
+            return false;
+        }
+        for (int i = 0; i < 4; ++i)
+        {
+            VkQueue q = VK_NULL_HANDLE;
+            vkGetDeviceQueue(g_sdl.device, family[i], index[i], &q);
+            g_sdl.fsrQueues.queue[i] = q;
+            g_sdl.fsrQueues.family[i] = family[i];
+        }
+        return true;
     }
 
     bool InitVulkan(std::string &err)
@@ -928,7 +1166,21 @@ namespace
         dci.enabledExtensionCount = 1;
         dci.ppEnabledExtensionNames = deviceExts;
 
-        if (vkCreateDevice(g_sdl.physicalDevice, &dci, nullptr, &g_sdl.device) != VK_SUCCESS)
+        if (ps2xFramegenWanted()) // FEAT-FSR2
+        {
+            std::string why;
+            if (!ps2xFsrVkLoad())
+                why = ps2xFsrVkUnavailableReason();
+            else
+                g_sdl.fsrDevice = CreateFsrDevice(why);
+            if (!g_sdl.fsrDevice)
+            {
+                ps2xSafeLog("[fsr] off: %s\n", why.c_str());
+                ps2xFramegenSetStatus(("off: " + why).c_str());
+            }
+        }
+
+        if (!g_sdl.fsrDevice && vkCreateDevice(g_sdl.physicalDevice, &dci, nullptr, &g_sdl.device) != VK_SUCCESS)
         {
             err = "vkCreateDevice failed";
             return false;
@@ -1002,6 +1254,32 @@ namespace
         dep.imageMemoryBarrierCount = 1;
         dep.pImageMemoryBarriers = &barrier;
         vkCmdPipelineBarrier2(cmd, &dep);
+    }
+
+    // FEAT-FSR2: the swapchain calls that differ with frame generation.
+    VkResult AcquireSwapImage(VkSemaphore semaphore, uint32_t *imageIndex)
+    {
+        if (g_sdl.fsrSwapchain)
+            return ps2xFsrVkAcquire(g_sdl.device, g_sdl.swapchain, UINT64_MAX, semaphore, VK_NULL_HANDLE, imageIndex);
+        return vkAcquireNextImageKHR(g_sdl.device, g_sdl.swapchain, UINT64_MAX, semaphore, VK_NULL_HANDLE, imageIndex);
+    }
+
+    VkResult PresentSwapImage(const VkPresentInfoKHR *info)
+    {
+        if (g_sdl.fsrSwapchain)
+            return ps2xFsrVkPresent(g_sdl.queue, info);
+        return vkQueuePresentKHR(g_sdl.queue, info);
+    }
+
+    // The frame generation swapchain takes its images in SHADER_READ_ONLY, not PRESENT_SRC.
+    void PresentBarrier(VkCommandBuffer cmd, VkImage image, VkPipelineStageFlags2 srcStage, VkAccessFlags2 srcAccess,
+                        VkImageLayout oldLayout)
+    {
+        const bool fsr = g_sdl.fsrSwapchain;
+        ImageBarrier(cmd, image, srcStage, srcAccess,
+                     fsr ? VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT,
+                     fsr ? VK_ACCESS_2_SHADER_READ_BIT : 0,
+                     oldLayout, fsr ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
     }
 
     void WriteBmp24(const std::string &path, const uint8_t *rgba, uint32_t w, uint32_t h)
@@ -1390,16 +1668,12 @@ void ps2xSdlPresent()
     }
 
     const uint32_t frameIdx = g_sdl.frameInFlight;
+    ps2xFsrVkMark("frame fence wait"); // FEAT-FSR2
     vkWaitForFences(g_sdl.device, 1, &g_sdl.inFlightFences[frameIdx], VK_TRUE, UINT64_MAX);
+    ps2xFsrVkMark(nullptr); // FEAT-FSR2
 
     uint32_t imageIndex = 0;
-    VkResult acqRes = vkAcquireNextImageKHR(
-        g_sdl.device,
-        g_sdl.swapchain,
-        UINT64_MAX,
-        g_sdl.imageAvailableSemaphores[frameIdx],
-        VK_NULL_HANDLE,
-        &imageIndex);
+    VkResult acqRes = AcquireSwapImage(g_sdl.imageAvailableSemaphores[frameIdx], &imageIndex); // FEAT-FSR2
     if (acqRes == VK_ERROR_OUT_OF_DATE_KHR)
     {
         g_sdl.framebufferResized = true;
@@ -1459,15 +1733,13 @@ void ps2xSdlPresent()
                      VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         ps2xSdlImGuiRecord(cmd, swapImg, g_sdl.swapchainImageViews[imageIndex],
                           g_sdl.swapchainExtent.width, g_sdl.swapchainExtent.height);
-        ImageBarrier(cmd, swapImg,
-                     VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                     VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 0,
-                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+        PresentBarrier(cmd, swapImg, // FEAT-FSR2
+                       VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
 #else
-        ImageBarrier(cmd, swapImg,
-                     VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-                     VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 0,
-                     VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+        PresentBarrier(cmd, swapImg, // FEAT-FSR2
+                       VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                       VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
 #endif
     }
     else
@@ -1555,10 +1827,9 @@ void ps2xSdlPresent()
                           g_sdl.swapchainExtent.width, g_sdl.swapchainExtent.height);
 #endif // DBG1
 
-        ImageBarrier(cmd, swapImg,
-                     VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                     VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 0,
-                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+        PresentBarrier(cmd, swapImg, // FEAT-FSR2
+                       VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     }
 
     vkEndCommandBuffer(cmd);
@@ -1599,7 +1870,7 @@ void ps2xSdlPresent()
     presentInfo.pSwapchains = &g_sdl.swapchain;
     presentInfo.pImageIndices = &imageIndex;
 
-    VkResult presRes = vkQueuePresentKHR(g_sdl.queue, &presentInfo);
+    VkResult presRes = PresentSwapImage(&presentInfo); // FEAT-FSR2
     if (presRes == VK_ERROR_OUT_OF_DATE_KHR || presRes == VK_SUBOPTIMAL_KHR || acqRes == VK_SUBOPTIMAL_KHR)
     {
         g_sdl.framebufferResized = true;
@@ -1646,6 +1917,8 @@ void ps2xSdlShutdown()
 
     if (g_sdl.device != VK_NULL_HANDLE)
     {
+        ps2xFsrVkReleaseFrameContext(); // FEAT-FSR2
+        ps2xFsrVkWaitPresents();        // FEAT-FSR2
         vkDeviceWaitIdle(g_sdl.device);
 #if defined(PS2X_HAS_IMGUI) // DBG1
         ps2xSdlImGuiShutdown();
@@ -1653,6 +1926,7 @@ void ps2xSdlShutdown()
         DestroySrcImage();
         DestroyStagingBuffer();
         DestroySwapchain();
+        ps2xFsrVkShutdown(); // FEAT-FSR2: before the device goes
 
         for (VkFence fence : g_sdl.inFlightFences)
         {
@@ -1936,16 +2210,12 @@ bool ps2xSdlVkBeginRdFrame(VkCommandBuffer *cb, VkImage *swapImage, uint32_t *w,
     }
 
     const uint32_t curFrame = g_sdl.frameInFlight;
+    ps2xFsrVkMark("frame fence wait"); // FEAT-FSR2
     vkWaitForFences(g_sdl.device, 1, &g_sdl.inFlightFences[curFrame], VK_TRUE, UINT64_MAX);
+    ps2xFsrVkMark(nullptr); // FEAT-FSR2
 
     uint32_t imageIndex = 0;
-    VkResult acqRes = vkAcquireNextImageKHR(
-        g_sdl.device,
-        g_sdl.swapchain,
-        UINT64_MAX,
-        g_sdl.imageAvailableSemaphores[curFrame],
-        VK_NULL_HANDLE,
-        &imageIndex);
+    VkResult acqRes = AcquireSwapImage(g_sdl.imageAvailableSemaphores[curFrame], &imageIndex); // FEAT-FSR2
     if (acqRes == VK_ERROR_OUT_OF_DATE_KHR)
     {
         g_sdl.framebufferResized = true;
@@ -2035,7 +2305,7 @@ void ps2xSdlVkEndRdFrame()
     presentInfo.pSwapchains = &g_sdl.swapchain;
     presentInfo.pImageIndices = &imageIndex;
 
-    VkResult presRes = vkQueuePresentKHR(g_sdl.queue, &presentInfo);
+    VkResult presRes = PresentSwapImage(&presentInfo); // FEAT-FSR2
     if (presRes == VK_ERROR_OUT_OF_DATE_KHR || presRes == VK_SUBOPTIMAL_KHR || g_sdl.rdSuboptimal)
     {
         g_sdl.framebufferResized = true;
