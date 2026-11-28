@@ -2456,6 +2456,14 @@ namespace
             drawEnhanceProfileControls();
         }
 
+        int framegen = ps2xFramegenSetting(); // FEAT-FSR2
+        if (ImGui::Combo("Frame generation", &framegen, "Off\0FSR 3.1\0"))
+        {
+            ps2xFramegenSetSetting(framegen);
+        }
+        ImGui::Text("Frame generation: %s", ps2xFramegenStatus().c_str());
+        ImGui::TextDisabled("Save to ps2x.ini and restart to change. Needs renderer = new.");
+
         int curPresent = ps2xSdlGetPresentMode();
         const char *presentNames[] = { "On (FIFO)", "Mailbox", "Off (Immediate)", "Relaxed" };
         const char *previewPresent = (curPresent >= 0 && curPresent < 4) ? presentNames[curPresent] : "Unknown";

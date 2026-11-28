@@ -8,6 +8,7 @@ struct RdEnhanceFrame {
     float camera[16] = {};
     bool cameraValid = false;
     float gsToClip[16] = {};
+    bool newComposition = true; // FEAT-FSR2: false when the previous world composition is redrawn
 };
 
 // FEAT-ENH3
@@ -107,3 +108,38 @@ struct RdEnhanceFgImages {
 };
 // Render thread only. Returns out.valid.
 bool ps2xEnhanceFgImages(RdEnhanceFgImages &out);
+
+// FEAT-FSR2: frame generation (graphics.framegen / env PS2X_FRAMEGEN = off|fsr)
+int ps2xFramegenSetting();            // 0 off, 1 fsr: the value "Save to ps2x.ini" writes
+void ps2xFramegenSetSetting(int);     // takes effect at the next start
+bool ps2xFramegenWanted();            // fsr was selected at startup
+void ps2xFramegenSetStatus(const char *);
+std::string ps2xFramegenStatus();
+
+// Handles are void* so this header stays free of Vulkan.
+struct RdFsrQueues { // order: game, async compute, present, image acquire
+    void *queue[4] = {};
+    uint32_t family[4] = {};
+};
+
+struct RdFsrWorldFrame {
+    void *cmd = nullptr;        // VkCommandBuffer, outside rendering
+    void *colorImage = nullptr; // VkImage, HUD-less, in TRANSFER_SRC_OPTIMAL
+    uint32_t colorWidth = 0, colorHeight = 0;
+    RdEnhanceFgImages inputs;
+    float cameraNear = 10.0f, cameraFar = 100000.0f, cameraFovY = 0.9f;
+    float cameraPosition[3] = {}, cameraUp[3] = {}, cameraRight[3] = {}, cameraForward[3] = {};
+    bool reset = false; // discontinuity: do not use history
+};
+
+// Implemented in rd_fsr_vk.cpp (SDL/Vulkan builds only); the calls that need Vulkan types are declared where used.
+bool ps2xFsrVkActive();
+void ps2xFsrVkReleaseFrameContext();
+void ps2xFsrVkWaitPresents();
+bool ps2xFsrVkWorldFrame(const RdFsrWorldFrame &);
+
+// Diagnostics: events of the renderer hook, and a marker for calls that may block (nullptr: left it).
+enum RdFsrEvent { kRdFsrHook, kRdFsrSkipNoRender, kRdFsrSkipMotion, kRdFsrSkipRedraw, kRdFsrSkipInputs,
+                  kRdFsrSkipMatrices, kRdFsrEventCount };
+void ps2xFsrVkCount(RdFsrEvent);
+void ps2xFsrVkMark(const char *step); // string literals only

@@ -439,6 +439,13 @@ if(PS2X_ENABLE_SDL3 AND NOT PS2X_IS_ANDROID AND NOT PS2X_IS_VITA) # SDL-PLAT
     target_sources(ps2_runtime PRIVATE src/lib/render/rd_gfx_vk.cpp) # RDG2
     target_link_libraries(ps2_runtime PRIVATE SDL3::SDL3-static) # SDL-PLAT
     target_compile_definitions(ps2_runtime PRIVATE PS2X_HAS_SDL3=1) # SDL-PLAT
+    target_sources(ps2_runtime PRIVATE src/lib/render/rd_fsr_vk.cpp) # FEAT-FSR2
+    # FEAT-FSR2: optional FidelityFX SDK 1.1.4; only rd_fsr_vk.cpp sees it, the DLL is loaded at runtime
+    set(PS2X_FFX_SDK "${CMAKE_CURRENT_SOURCE_DIR}/../../external/fsr/sdk" CACHE PATH "FidelityFX SDK for FSR frame generation")
+    if(WIN32 AND EXISTS "${PS2X_FFX_SDK}/ffx-api/include/ffx_api/ffx_api.h") # FEAT-FSR2
+        set_property(SOURCE src/lib/render/rd_fsr_vk.cpp APPEND PROPERTY INCLUDE_DIRECTORIES "${PS2X_FFX_SDK}/ffx-api/include")
+        set_property(SOURCE src/lib/render/rd_fsr_vk.cpp APPEND PROPERTY COMPILE_DEFINITIONS PS2X_HAS_FFX=1)
+    endif() # FEAT-FSR2
 endif() # SDL-PLAT
 
 if(PS2X_ENABLE_RUNTIME_LOGS)
@@ -681,6 +688,15 @@ if(PS2X_ENABLE_DEBUG_UI AND NOT PS2X_IS_VITA AND NOT PS2X_IS_ANDROID)
 endif()
 
 ps2x_stage_ffmpeg_runtime_dlls(ps2EntryRunner)
+
+# FEAT-FSR2
+if(PS2X_ENABLE_SDL3 AND WIN32 AND EXISTS "${PS2X_FFX_SDK}/PrebuiltSignedDLL/amd_fidelityfx_vk.dll")
+    add_custom_command(
+        TARGET ps2EntryRunner POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${PS2X_FFX_SDK}/PrebuiltSignedDLL/amd_fidelityfx_vk.dll" "$<TARGET_FILE_DIR:ps2EntryRunner>/"
+        VERBATIM
+    )
+endif()
 
 if(PS2X_IS_VITA)
     set(VITA_MKSFOEX_FLAGS "${VITA_MKSFOEX_FLAGS} -d PARENTAL_LEVEL=1") 

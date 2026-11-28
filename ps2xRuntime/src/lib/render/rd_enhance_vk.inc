@@ -120,6 +120,7 @@ struct EnhMotion // FEAT-FSR1: lives as long as the render targets, independent 
     VkDescriptorSet viewSet = VK_NULL_HANDLE; // 0: motion, 1: scene depth (debug view)
     uint64_t validFrame = 0; // host frame that last wrote the images
     bool hasPrev = false;
+    bool historyValid = false; // FEAT-FSR2: the last motion written relates to a previous frame
     uint64_t prevFrame = 0;
     double prevClip[4][4] = {};
     VkViewport prevVp{};
@@ -1015,10 +1016,15 @@ bool enhGenerateMotion(const RdEnhanceFrame &frame)
         return true; // the same composition again in this host frame: keep what was written
 
     EnhMotionPush push{};
+    m.historyValid = havePrev; // FEAT-FSR2
     if (moved && enhBuildMotionPush(cur, inv, vp, m.prevClip, m.prevVp, push))
         push.sky[0][3] = 1.0f;
     else
+    {
         push = EnhMotionPush{};
+        if (moved)
+            m.historyValid = false; // FEAT-FSR2: moved, but no usable reprojection
+    }
 
     const int32_t savedAtInvert = s_vk.curAtInvert;
     enhEndRendering();
@@ -1409,23 +1415,17 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa)
     return true;
 }
 
-} // namespace
-
-void enhanceApply(const RdEnhanceFrame &frame)
+// The Enhanced post stage. Returns whether this host frame's motion and depth were written.
+bool enhStage(const RdEnhanceFrame &frame) // FEAT-FSR2: was the body of enhanceApply()
 {
-    if (!s_vk.initialized || !s_vk.frameActive || s_vk.cmd == VK_NULL_HANDLE)
-        return;
-    if (s_vk.firstPassInFrame)
-        return; // nothing rendered yet, the colour target has no content
-
     // FEAT-FSR1: the inputs need only depth and the camera, so they also run with Enhanced off.
     const int view = ps2xEnhanceDebugView(); // FEAT-ENH2
     const bool motionValid = (ps2xEnhanceFgInputsOn() || view == 3) && enhGenerateMotion(frame);
     if (!ps2xEnhanceOn() && !(view == 3 && motionValid))
-        return; // the picture stays as it is
+        return motionValid; // the picture stays as it is
 
     if (!enhEnsureResources())
-        return;
+        return motionValid;
 
     // Pass restarts reset this; later draws must see the value they would see with the stage off.
     const int32_t savedAtInvert = s_vk.curAtInvert;
@@ -1505,7 +1505,10 @@ void enhanceApply(const RdEnhanceFrame &frame)
     // Our binds replaced pipeline, descriptor set, viewport and scissor: force a rebind.
     invalidateCommandBufferState();
     s_vk.curAtInvert = savedAtInvert;
+    return motionValid;
 }
+
+} // namespace
 
 bool enhanceFgImages(RdEnhanceFgImages &out) // FEAT-FSR1
 {
@@ -1522,4 +1525,142 @@ bool enhanceFgImages(RdEnhanceFgImages &out) // FEAT-FSR1
     out.depthLayout = static_cast<int32_t>(s_motion.layout);
     out.valid = s_motion.validFrame != 0 && s_motion.validFrame == s_vk.enhHostFrame;
     return out.valid;
+}
+
+namespace
+{
+// ---- FEAT-FSR2: hand the world frame to frame generation
+
+// Camera description derived from the clip-from-world matrix M (rows 0..3, column vectors):
+//   row 3 is k * forward (plus offset), so view depth d = clip.w / k with k = |row3.xyz|.
+//   row 2 = A * row3 + (0,0,0,B), so depth D = A + B / (k d): near is D = 0, far is D = 1.
+//   row 1 without its part along row 3 has length k * focalY; row 1 grows downwards on screen.
+void enhFsrCamera(const double (&m)[4][4], const double (&inv)[4][4], double viewportH, RdFsrWorldFrame &out)
+{
+    double k2 = 0.0, dot03 = 0.0, dot13 = 0.0, dot23 = 0.0;
+    for (int i = 0; i < 3; ++i)
+    {
+        k2 += m[3][i] * m[3][i];
+        dot03 += m[0][i] * m[3][i];
+        dot13 += m[1][i] * m[3][i];
+        dot23 += m[2][i] * m[3][i];
+    }
+    if (!(k2 > 0.0))
+        return;
+    const double k = std::sqrt(k2);
+
+    const double a = dot23 / k2;
+    const double b = m[2][3] - a * m[3][3];
+    const double nearZ = (a > 0.0 && b < 0.0) ? -b / (a * k) : 0.0;
+    if (std::isfinite(nearZ) && nearZ > 1e-3)
+    {
+        double farZ = (a > 1.0) ? b / ((1.0 - a) * k) : nearZ * 1e5; // a <= 1: far plane at infinity
+        if (!std::isfinite(farZ) || !(farZ > nearZ * 1.01))
+            farZ = nearZ * 1e5;
+        out.cameraNear = static_cast<float>(nearZ);
+        out.cameraFar = static_cast<float>(farZ);
+    } // else the struct's constants stay
+
+    double right[3], down[3], rightLen = 0.0, downLen = 0.0;
+    for (int i = 0; i < 3; ++i)
+    {
+        right[i] = m[0][i] - dot03 / k2 * m[3][i];
+        down[i] = m[1][i] - dot13 / k2 * m[3][i];
+        rightLen += right[i] * right[i];
+        downLen += down[i] * down[i];
+    }
+    rightLen = std::sqrt(rightLen);
+    downLen = std::sqrt(downLen);
+
+    // The projection covers the 3D viewport; the angle is for the whole render target.
+    const double focalY = downLen / k;
+    if (focalY > 0.0 && std::fabs(viewportH) >= 1.0)
+    {
+        const double fov = 2.0 * std::atan(static_cast<double>(s_vk.targetH) / std::fabs(viewportH) / focalY);
+        if (std::isfinite(fov) && fov > 0.1 && fov < 2.8)
+            out.cameraFovY = static_cast<float>(fov);
+    }
+
+    for (int i = 0; i < 3; ++i)
+    {
+        out.cameraForward[i] = static_cast<float>(m[3][i] / k);
+        out.cameraRight[i] = rightLen > 0.0 ? static_cast<float>(right[i] / rightLen) : 0.0f;
+        out.cameraUp[i] = downLen > 0.0 ? static_cast<float>(-down[i] / downLen) : 0.0f;
+        const double p = std::fabs(inv[3][2]) > 0.0 ? inv[i][2] / inv[3][2] : 0.0;
+        out.cameraPosition[i] = std::isfinite(p) ? static_cast<float>(p) : 0.0f;
+    }
+}
+
+// Called where the HUD is about to be drawn. Not calling ps2xFsrVkWorldFrame() leaves generation off
+// for this present.
+void enhFsrFrame(const RdEnhanceFrame &frame, bool motionValid)
+{
+    // A single redraw is tolerated (toggling generation stalls the GPU); more switch it off.
+    static uint32_t s_redraws = 0;
+    static std::string s_stage;
+    s_redraws = frame.newComposition ? 0u : s_redraws + 1u;
+    if (!motionValid)
+    {
+        ::ps2xFsrVkCount(kRdFsrSkipMotion);
+        return;
+    }
+    if (s_redraws > 1u)
+    {
+        ::ps2xFsrVkCount(kRdFsrSkipRedraw);
+        return;
+    }
+
+    RdFsrWorldFrame out;
+    double m[4][4];
+    double inv[4][4];
+    if (!enhanceFgImages(out.inputs))
+    {
+        ::ps2xFsrVkCount(kRdFsrSkipInputs);
+        return;
+    }
+    if (!enhBuildMatrices(frame, m, inv))
+    {
+        ::ps2xFsrVkCount(kRdFsrSkipMatrices);
+        return;
+    }
+    enhFsrCamera(m, inv, s_vk.enh3dViewport.height, out);
+
+    const std::string stage = ps2xEnhanceStageName();
+    out.reset = !s_motion.historyValid || stage != s_stage;
+    s_stage = stage;
+
+    const int32_t savedAtInvert = s_vk.curAtInvert;
+    enhEndRendering(); // resolves MSAA
+
+    const bool useMsaa = (s_vk.msaaSamples > VK_SAMPLE_COUNT_1_BIT && s_vk.resolveImage != VK_NULL_HANDLE);
+    const VkImage srcImage = useMsaa ? s_vk.resolveImage : s_vk.colorImage;
+    VkImageLayout &srcLayout = useMsaa ? s_vk.resolveLayout : s_vk.colorLayout;
+    enhColorToTransferSrc(srcImage, srcLayout);
+
+    out.cmd = (void *)s_vk.cmd;
+    out.colorImage = (void *)srcImage;
+    out.colorWidth = s_vk.targetW;
+    out.colorHeight = s_vk.targetH;
+    ::ps2xFsrVkWorldFrame(out);
+
+    enhColorToAttachment(srcImage, srcLayout);
+    enhAttachmentBarrier();
+    invalidateCommandBufferState();
+    s_vk.curAtInvert = savedAtInvert;
+}
+
+} // namespace
+
+void enhanceApply(const RdEnhanceFrame &frame)
+{
+    ::ps2xFsrVkCount(kRdFsrHook); // FEAT-FSR2
+    if (!s_vk.initialized || !s_vk.frameActive || s_vk.cmd == VK_NULL_HANDLE || s_vk.firstPassInFrame)
+    {
+        ::ps2xFsrVkCount(kRdFsrSkipNoRender); // FEAT-FSR2
+        return; // not recording, or nothing rendered yet: the colour target has no content
+    }
+
+    const bool motionValid = enhStage(frame);
+    if (::ps2xFsrVkActive()) // FEAT-FSR2
+        enhFsrFrame(frame, motionValid);
 }
