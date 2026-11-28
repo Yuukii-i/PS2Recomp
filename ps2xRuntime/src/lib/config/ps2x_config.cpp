@@ -244,6 +244,7 @@ std::atomic<float> s_gfxAspectMax{21.0f / 9.0f}; // FIX-P1
 std::atomic<float> s_gfxHudSafeAspect{0.0f}; // FIX-P1
 std::atomic<bool> s_gfxEnhanced{false}; // FEAT-ENH1
 std::atomic<int> s_gfxEnhanceDebug{0}; // FEAT-ENH2
+std::atomic<bool> s_gfxFgInputs{false}; // FEAT-FSR1
 std::once_flag s_gfxInitOnce; // FIX-P1
 
 void ps2xGfxInitLazy() // FIX-P1
@@ -366,6 +367,10 @@ void ps2xGfxInitLazy() // FIX-P1
         const char *dbg = std::getenv("PS2X_ENH_DEBUG"); // FEAT-ENH2
         if (dbg && !std::strcmp(dbg, "depth")) s_gfxEnhanceDebug.store(1); // FEAT-ENH2
         else if (dbg && !std::strcmp(dbg, "grid")) s_gfxEnhanceDebug.store(2); // FEAT-ENH2
+        else if (dbg && !std::strcmp(dbg, "motion")) s_gfxEnhanceDebug.store(3); // FEAT-FSR1
+
+        const char *fgIn = std::getenv("PS2X_FG_INPUTS"); // FEAT-FSR1
+        s_gfxFgInputs.store(fgIn && std::strcmp(fgIn, "1") == 0); // FEAT-FSR1
     });
 }
 } // namespace
@@ -427,7 +432,19 @@ int ps2xEnhanceDebugView() // FEAT-ENH2
 void ps2xEnhanceSetDebugView(int view) // FEAT-ENH2
 {
     ps2xGfxInitLazy();
-    s_gfxEnhanceDebug.store((view == 1 || view == 2) ? view : 0);
+    s_gfxEnhanceDebug.store((view >= 1 && view <= 3) ? view : 0); // FEAT-FSR1
+}
+
+bool ps2xEnhanceFgInputsOn() // FEAT-FSR1
+{
+    ps2xGfxInitLazy();
+    return s_gfxFgInputs.load();
+}
+
+void ps2xEnhanceSetFgInputs(bool on) // FEAT-FSR1
+{
+    ps2xGfxInitLazy();
+    s_gfxFgInputs.store(on);
 }
 
 bool ps2xGfxSaveIni(int renderScalePct, int vsyncMode, int fullscreen) // FIX-P1

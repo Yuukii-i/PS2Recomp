@@ -507,6 +507,7 @@ struct RdVkState
     float enhFbSize[2] = {};
     float enhZBias = 0.0f;
     VkViewport enh3dViewport{};
+    uint64_t enhHostFrame = 0; // FEAT-FSR1
 
     // PROBE-RDG4P
     int probeDrawDepth = 0;
@@ -2232,7 +2233,8 @@ void beginFrame()
     s_vk.curFrame = frameIdx;
     s_vk.inRenderPass = false;
     s_vk.firstPassInFrame = true;
-    s_vk.enhTrack = ps2xEnhanceOn(); // FEAT-ENH2 FEAT-ENH4: effects need the 3D mapping too
+    s_vk.enhTrack = ps2xEnhanceOn() || ps2xEnhanceFgInputsOn(); // FEAT-ENH2 FEAT-ENH4 FEAT-FSR1: need the 3D mapping
+    ++s_vk.enhHostFrame; // FEAT-FSR1
     s_vk.enh3dCount = 0; // FEAT-ENH2
     invalidateCommandBufferState(); // PERF-RDG4R
     s_vk.cachedDescSet = VK_NULL_HANDLE;
@@ -4108,6 +4110,13 @@ void ps2xEnhanceApply(const RdEnhanceFrame &frame)
 {
     if (rdgfx_vk::active())
         rdgfx_vk::enhanceApply(frame);
+}
+
+// FEAT-FSR1
+bool ps2xEnhanceFgImages(RdEnhanceFgImages &out)
+{
+    out = RdEnhanceFgImages{};
+    return rdgfx_vk::active() && rdgfx_vk::enhanceFgImages(out);
 }
 
 #endif // PS2X_HAS_SDL3

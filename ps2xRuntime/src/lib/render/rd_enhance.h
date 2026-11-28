@@ -76,7 +76,7 @@ struct RdEnhanceSettings {
 
 bool ps2xEnhanceOn();
 void ps2xEnhanceSetOn(bool);
-int ps2xEnhanceDebugView(); // FEAT-ENH2: 0 none, 1 depth, 2 grid
+int ps2xEnhanceDebugView(); // FEAT-ENH2: 0 none, 1 depth, 2 grid, 3 motion (FEAT-FSR1)
 void ps2xEnhanceSetDebugView(int); // FEAT-ENH2
 void ps2xEnhanceApply(const RdEnhanceFrame &frame);
 
@@ -88,3 +88,22 @@ std::string ps2xEnhanceStageName();
 std::string ps2xEnhanceFilesInUse();
 bool ps2xEnhanceUnsaved();
 bool ps2xEnhanceSave(bool wholeLevel);
+
+// FEAT-FSR1: frame generation inputs (env PS2X_FG_INPUTS=1)
+bool ps2xEnhanceFgInputsOn();
+void ps2xEnhanceSetFgInputs(bool);
+
+// Motion: R16G16_SFLOAT, previous minus current position, in render-target pixels, y down.
+// Depth: R32_SFLOAT, the scene depth (0 near .. 1 cleared), sample 0 when multisampled.
+struct RdEnhanceFgImages {
+    void *motionImage = nullptr; // VkImage
+    void *motionView = nullptr;  // VkImageView
+    void *depthImage = nullptr;  // VkImage
+    void *depthView = nullptr;   // VkImageView
+    uint32_t width = 0, height = 0;
+    int32_t motionLayout = 0; // VkImageLayout
+    int32_t depthLayout = 0;  // VkImageLayout
+    bool valid = false;       // written during the current host frame
+};
+// Render thread only. Returns out.valid.
+bool ps2xEnhanceFgImages(RdEnhanceFgImages &out);
