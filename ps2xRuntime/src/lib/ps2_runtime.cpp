@@ -6,6 +6,7 @@ extern bool g_ps2Ft2On; extern "C" void ps2_ft2_ev(uint32_t type, uint64_t arg);
 #include <io.h>
 #endif
 #include "render/rd_enhance.h" // FEAT-ENH3
+#include "render/rd_scenery.h" // FEAT-SCN1
 #include "ps2_runtime.h"
 void ps2xAn1DumpAll(); // PROBE-AN1c
 extern void ps2xEeGfxDecompInstall(PS2Runtime &); // DECOMP-BM
@@ -8944,6 +8945,7 @@ void PS2Runtime::run()
             if (ps2xEnhanceOn() || ps2xFramegenWanted()) // FEAT-ENH3 FEAT-FSR2
             {
                 ps2xEnhanceProfileTick(m_memory.getRDRAM()); // FEAT-ENH3
+                ps2xSceneryTick(m_memory.getRDRAM()); // FEAT-SCN1
             }
             // PERF-MB: delivered-frame cadence ([ft] line every 5 s). A locked 60 means p99 well under 16.7 ms and no interval over 20 ms.
             if (currentPresentSeq != s_lastPresentedSeq)
@@ -10118,6 +10120,7 @@ void PS2Runtime::run()
         CloseWindow();
     }
 
+    ps2xSceneryShutdown(); // FEAT-SCN1
     RUNTIME_LOG("[run] exiting loop");
 }
 

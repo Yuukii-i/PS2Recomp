@@ -1,0 +1,164 @@
+// FEAT-SCN1
+#include "rd_scenery.h"
+#include "rd_enhance.h"
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <thread>
+
+extern void ps2xSafeLog(const char *fmt, ...);
+
+namespace {
+
+constexpr size_t kPs2RamSize = 32u * 1024u * 1024u;
+constexpr uint32_t kStageNameAddr = 0x649448u;
+
+std::mutex s_ctrlMutex;
+std::condition_variable s_cv;
+std::thread s_worker;
+bool s_started = false;
+bool s_stop = false;
+std::atomic<const uint8_t *> s_rdram{nullptr};
+
+std::mutex s_pubMutex;
+std::shared_ptr<const RdScenery> s_published;
+uint64_t s_generation = 0;
+
+void dropPublished() {
+    std::lock_guard<std::mutex> lock(s_pubMutex);
+    if (s_published) {
+        s_published.reset();
+        s_generation++;
+    }
+}
+
+std::string readStageName(const uint8_t *rdram) {
+    const char *raw = reinterpret_cast<const char *>(rdram + kStageNameAddr);
+    char buf[64]{};
+    size_t len = 0;
+    while (len < 63u && raw[len] != '\0') {
+        buf[len] = raw[len];
+        len++;
+    }
+    buf[len] = '\0';
+    return std::string(buf, len);
+}
+
+void workerLoop() {
+    std::string lastStage;
+    bool hasPending = false;
+    uint64_t pendingLayoutHash = 0;
+    uint64_t publishedLayoutHash = 0;
+    uint64_t publishedMatrixHash = 0;
+
+    for (;;) {
+        {
+            std::unique_lock<std::mutex> lock(s_ctrlMutex);
+            s_cv.wait_for(lock, std::chrono::milliseconds(1000), [] { return s_stop; });
+            if (s_stop) break;
+        }
+
+        const uint8_t *rdram = s_rdram.load(std::memory_order_acquire);
+        if (!rdram || !ps2xEnhanceOn()) {
+            hasPending = false;
+            publishedLayoutHash = 0;
+            publishedMatrixHash = 0;
+            dropPublished();
+            continue;
+        }
+
+        const std::string stage = readStageName(rdram);
+        if (stage != lastStage) {
+            lastStage = stage;
+            hasPending = false;
+            publishedLayoutHash = 0;
+            publishedMatrixHash = 0;
+            dropPublished();
+        }
+
+        if (stage.rfind("/stage/", 0) != 0) {
+            hasPending = false;
+            publishedLayoutHash = 0;
+            publishedMatrixHash = 0;
+            dropPublished();
+            continue;
+        }
+
+        auto decoded = std::make_shared<RdScenery>();
+        const auto t0 = std::chrono::steady_clock::now();
+        const bool ok = rdSceneryDecode(rdram, kPs2RamSize, *decoded);
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+
+        if (!ok) {
+            hasPending = false;
+            continue;
+        }
+
+        if (!hasPending || decoded->layoutHash != pendingLayoutHash) {
+            hasPending = true;
+            pendingLayoutHash = decoded->layoutHash;
+            continue;
+        }
+
+        const bool layoutChanged = (decoded->layoutHash != publishedLayoutHash);
+        const bool matrixChanged = (decoded->matrixHash != publishedMatrixHash);
+        bool needPublish = false;
+        {
+            std::lock_guard<std::mutex> lock(s_pubMutex);
+            needPublish = (!s_published || layoutChanged || matrixChanged);
+            if (needPublish) {
+                const bool isNewLayout = (!s_published || layoutChanged);
+                s_published = decoded;
+                s_generation++;
+                publishedLayoutHash = decoded->layoutHash;
+                publishedMatrixHash = decoded->matrixHash;
+                if (isNewLayout) {
+                    ps2xSafeLog("[scenery] stage=%s pieces=%zu triangles=%zu ms=%.1f\n",
+                                stage.c_str(), decoded->pieces.size(), decoded->triangleCount(), ms);
+                }
+            }
+        }
+    }
+}
+
+} // namespace
+
+void ps2xSceneryTick(const uint8_t *rdram) {
+    if (!rdram) return;
+    s_rdram.store(rdram, std::memory_order_release);
+    if (!ps2xEnhanceOn()) return;
+
+    std::lock_guard<std::mutex> lock(s_ctrlMutex);
+    if (!s_started && !s_stop) {
+        s_started = true;
+        s_worker = std::thread(workerLoop);
+    }
+}
+
+std::shared_ptr<const RdScenery> ps2xSceneryCurrent(uint64_t &generation) {
+    std::lock_guard<std::mutex> lock(s_pubMutex);
+    generation = s_generation;
+    return s_published;
+}
+
+void ps2xSceneryShutdown() {
+    std::thread toJoin;
+    {
+        std::lock_guard<std::mutex> lock(s_ctrlMutex);
+        s_stop = true;
+        s_rdram.store(nullptr, std::memory_order_release);
+        s_cv.notify_all();
+        if (s_worker.joinable()) {
+            toJoin = std::move(s_worker);
+        }
+        s_started = false;
+    }
+    if (toJoin.joinable()) {
+        toJoin.join();
+    }
+    dropPublished();
+}
