@@ -44,8 +44,15 @@ struct EnhFxUniforms // FEAT-ENH4: std140, matches shaders/fx_effects.frag
     float tint[4];
     float sunFromWorld[16]; // FEAT-SCN4: column-major
     float scenery[4];       // FEAT-SCN4: x=available (0/1), y=texel size in map UV
+    float charFromWorld[16]; // FEAT-SCN10: column-major
+    float charScenery[4];    // FEAT-SCN10 FIX-SCN16: x=avail, y=texelUv, z=halfExtent, w=depthSpan
+    float farFromWorld[16];  // FIX-SCN14: column-major
+    float farScenery[4];     // FIX-SCN14: x=avail, y=texelUv, z=halfExtent, w=depthSpan
+    float charFarFromWorld[16]; // FIX-SCN16: column-major
+    float charFarScenery[4];    // FIX-SCN16: x=avail, y=texelUv, z=halfExtent, w=depthSpan
+    float enhExtra[4];          // FIX-SCN16: x=shadowBias, y=debugView6 (0/1)
 };
-static_assert(sizeof(EnhFxUniforms) == (3 * 16 + 16 * 4) * sizeof(float), "std140 layout"); // FEAT-ENH4 FEAT-SCN4
+static_assert(sizeof(EnhFxUniforms) == (6 * 16 + 20 * 4) * sizeof(float), "std140 layout"); // FEAT-ENH4 FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16
 
 constexpr uint32_t kEnhLevels = 4; // FEAT-ENH4: 1/2, 1/4, 1/8, 1/16
 
@@ -88,9 +95,71 @@ struct EnhState
     std::vector<EnhVerifySlot> verify; // PROBE-ENH1
     uint64_t appliedFrames = 0; // PROBE-ENH1
     EnhFx fx; // FEAT-ENH4
+    struct FxGapStats // FIX-SCN17
+    {
+        uint32_t comp3d = 0;
+        uint32_t fx = 0;
+        uint32_t nocam = 0;
+        uint32_t noshadowmap = 0;
+        uint32_t other = 0;
+        std::chrono::steady_clock::time_point lastLog{};
+        bool hasLastLog = false;
+    } fxGap;
+    struct FlashSample // FIX-SCN19: 3-composition ring for 1-frame flash detection
+    {
+        uint32_t totalCasterTris = 0;
+        uint32_t largestCasterTris = 0;
+        float largestCasterBbox = 0.0f;
+        float maxBubbleRad = 0.0f;
+        bool camOk = false;
+        float camPos[3]{};
+        float camFwd[3]{};
+        uint32_t distinctCams = 0;
+        uint64_t camTop1Sum = 0;
+        uint64_t camTop2Sum = 0;
+        uint32_t validMask = 0; // bit0=near, bit1=far, bit2=char, bit3=charFar
+        int64_t nearSnapX = 0;
+        int64_t nearSnapY = 0;
+        uint64_t sceneryGen = 0;
+    } flashRing[3];
+    uint32_t flashCount = 0;
+    uint32_t flashSecCount = 0;
+    uint32_t flashLogInSec = 0;
+    std::chrono::steady_clock::time_point flashSecStart{};
+    bool hasFlashSecStart = false;
 };
 
 EnhState s_enh;
+
+enum EnhFxGapOutcome // FIX-SCN17
+{
+    kFxGapFx = 0,
+    kFxGapNoCam = 1,
+    kFxGapNoShadowMap = 2,
+    kFxGapOther = 3
+};
+
+void enhFxGapRecord(EnhFxGapOutcome outcome) // FIX-SCN17
+{
+    s_enh.fxGap.comp3d++;
+    switch (outcome)
+    {
+    case kFxGapFx: s_enh.fxGap.fx++; break;
+    case kFxGapNoCam: s_enh.fxGap.nocam++; break;
+    case kFxGapNoShadowMap: s_enh.fxGap.noshadowmap++; break;
+    default: s_enh.fxGap.other++; break;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (!s_enh.fxGap.hasLastLog ||
+        std::chrono::duration_cast<std::chrono::seconds>(now - s_enh.fxGap.lastLog).count() >= 1)
+    {
+        s_enh.fxGap.lastLog = now;
+        s_enh.fxGap.hasLastLog = true;
+        ps2xSafeLog("[fxgap] comp3d=%u fx=%u nocam=%u noshadowmap=%u other=%u\n",
+                    s_enh.fxGap.comp3d, s_enh.fxGap.fx, s_enh.fxGap.nocam,
+                    s_enh.fxGap.noshadowmap, s_enh.fxGap.other);
+    }
+}
 
 // FEAT-FSR1: camera motion vectors and single-sample depth for frame generation
 struct EnhMotionPush // matches shaders/fx_motion.frag
@@ -689,6 +758,119 @@ bool enhBuildMatrices(const RdEnhanceFrame &frame, double (&clipFromWorld)[4][4]
     return enhInvert4(clipFromWorld, inv);
 }
 
+void enhFlashTick(const RdEnhanceFrame &frame) // FIX-SCN19 FIX-SCN20
+{
+    EnhState::FlashSample &cur = s_enh.flashRing[s_enh.flashCount % 3u];
+    cur = EnhState::FlashSample{};
+    const RdFlashInputs fi = ps2xSceneryGetFlashInputs();
+    cur.totalCasterTris = fi.totalCasterTris;
+    cur.largestCasterTris = fi.largestCasterTris;
+    cur.largestCasterBbox = fi.largestCasterBbox;
+    cur.maxBubbleRad = fi.maxBubbleRadius;
+    cur.distinctCams = fi.distinctCams;
+    cur.camTop1Sum = fi.camTop1Sum;
+    cur.camTop2Sum = fi.camTop2Sum;
+
+    double m[4][4], inv[4][4];
+    if (enhBuildMatrices(frame, m, inv) && std::fabs(inv[3][2]) > 0.0)
+    {
+        cur.camPos[0] = static_cast<float>(inv[0][2] / inv[3][2]);
+        cur.camPos[1] = static_cast<float>(inv[1][2] / inv[3][2]);
+        cur.camPos[2] = static_cast<float>(inv[2][2] / inv[3][2]);
+        float fx = frame.camera[0 * 4 + 3], fy = frame.camera[1 * 4 + 3], fz = frame.camera[2 * 4 + 3];
+        const float fl = std::sqrt(fx * fx + fy * fy + fz * fz);
+        if (fl > 1e-6f && std::isfinite(cur.camPos[0]) && std::isfinite(cur.camPos[1]) && std::isfinite(cur.camPos[2]))
+        {
+            cur.camFwd[0] = fx / fl;
+            cur.camFwd[1] = fy / fl;
+            cur.camFwd[2] = fz / fl;
+            cur.camOk = true;
+        }
+    }
+
+    bool nv = false, fv = false, cv = false, cfv = false;
+    sceneryGetFlashMapInfo(nv, fv, cv, cfv, cur.nearSnapX, cur.nearSnapY, cur.sceneryGen);
+    cur.validMask = (nv ? 1u : 0u) | (fv ? 2u : 0u) | (cv ? 4u : 0u) | (cfv ? 8u : 0u);
+
+    const auto now = std::chrono::steady_clock::now();
+    if (!s_enh.hasFlashSecStart)
+    {
+        s_enh.flashSecStart = now;
+        s_enh.hasFlashSecStart = true;
+    }
+    else if (std::chrono::duration_cast<std::chrono::seconds>(now - s_enh.flashSecStart).count() >= 1)
+    {
+        if (s_enh.flashSecCount > 0u)
+            ps2xSafeLog("[flash-sum] flashes=%u/s\n", s_enh.flashSecCount);
+        s_enh.flashSecStart = now;
+        s_enh.flashSecCount = 0u;
+        s_enh.flashLogInSec = 0u;
+    }
+
+    s_enh.flashCount++;
+    if (s_enh.flashCount < 3u)
+        return;
+
+    const EnhState::FlashSample &a = s_enh.flashRing[(s_enh.flashCount - 3u) % 3u];
+    const EnhState::FlashSample &b = s_enh.flashRing[(s_enh.flashCount - 2u) % 3u];
+    const EnhState::FlashSample &c = s_enh.flashRing[(s_enh.flashCount - 1u) % 3u];
+
+    const bool trigCasters =
+        ((b.totalCasterTris > a.totalCasterTris + 500u && b.totalCasterTris > c.totalCasterTris + 500u &&
+          static_cast<double>(b.totalCasterTris) > 1.3 * static_cast<double>(a.totalCasterTris) &&
+          static_cast<double>(b.totalCasterTris) > 1.3 * static_cast<double>(c.totalCasterTris)) ||
+         (b.largestCasterBbox > 1.0f && b.largestCasterBbox > 2.0f * a.largestCasterBbox &&
+          b.largestCasterBbox > 2.0f * c.largestCasterBbox));
+
+    bool trigCam = false;
+    if (a.camOk && b.camOk && c.camOk)
+    {
+        const float acdx = a.camPos[0] - c.camPos[0], acdy = a.camPos[1] - c.camPos[1], acdz = a.camPos[2] - c.camPos[2];
+        const float acDistSq = acdx * acdx + acdy * acdy + acdz * acdz;
+        const float acDot = a.camFwd[0] * c.camFwd[0] + a.camFwd[1] * c.camFwd[1] + a.camFwd[2] * c.camFwd[2];
+        if (acDistSq < 50.0f * 50.0f && acDot > 0.9f)
+        {
+            const float avgP[3] = {0.5f * (a.camPos[0] + c.camPos[0]), 0.5f * (a.camPos[1] + c.camPos[1]), 0.5f * (a.camPos[2] + c.camPos[2])};
+            const float bdx = b.camPos[0] - avgP[0], bdy = b.camPos[1] - avgP[1], bdz = b.camPos[2] - avgP[2];
+            const float bDistSq = bdx * bdx + bdy * bdy + bdz * bdz;
+            float afx = a.camFwd[0] + c.camFwd[0], afy = a.camFwd[1] + c.camFwd[1], afz = a.camFwd[2] + c.camFwd[2];
+            const float afl = std::sqrt(afx * afx + afy * afy + afz * afz);
+            const float bDot = (afl > 1e-6f) ? ((b.camFwd[0] * afx + b.camFwd[1] * afy + b.camFwd[2] * afz) / afl) : 1.0f;
+            if (bDistSq > 25.0f * 25.0f || bDot < 0.85f)
+                trigCam = true;
+        }
+    }
+
+    const bool trigMaps = (a.validMask == c.validMask) && (b.validMask != a.validMask);
+    if (!trigCasters && !trigCam && !trigMaps)
+        return;
+
+    s_enh.flashSecCount++;
+    if (s_enh.flashLogInSec >= 20u)
+        return;
+    s_enh.flashLogInSec++;
+
+    const char *why = trigCasters ? (trigCam ? "casters+cam" : (trigMaps ? "casters+maps" : "casters"))
+                                  : (trigCam ? (trigMaps ? "cam+maps" : "camera") : "maps");
+    ps2xSafeLog(
+        "[flash] why=%s cast=(%u/%u/%.1f/r%.1f | %u/%u/%.1f/r%.1f | %u/%u/%.1f/r%.1f) "
+        "cam=((%.1f,%.1f,%.1f)/(%.2f,%.2f,%.2f)/%u:%llu/%llu | (%.1f,%.1f,%.1f)/(%.2f,%.2f,%.2f)/%u:%llu/%llu | (%.1f,%.1f,%.1f)/(%.2f,%.2f,%.2f)/%u:%llu/%llu) "
+        "maps=(0x%x/(%lld,%lld)/g%llu | 0x%x/(%lld,%lld)/g%llu | 0x%x/(%lld,%lld)/g%llu)\n",
+        why,
+        a.totalCasterTris, a.largestCasterTris, a.largestCasterBbox, a.maxBubbleRad,
+        b.totalCasterTris, b.largestCasterTris, b.largestCasterBbox, b.maxBubbleRad,
+        c.totalCasterTris, c.largestCasterTris, c.largestCasterBbox, c.maxBubbleRad,
+        a.camPos[0], a.camPos[1], a.camPos[2], a.camFwd[0], a.camFwd[1], a.camFwd[2], a.distinctCams,
+        static_cast<unsigned long long>(a.camTop1Sum), static_cast<unsigned long long>(a.camTop2Sum),
+        b.camPos[0], b.camPos[1], b.camPos[2], b.camFwd[0], b.camFwd[1], b.camFwd[2], b.distinctCams,
+        static_cast<unsigned long long>(b.camTop1Sum), static_cast<unsigned long long>(b.camTop2Sum),
+        c.camPos[0], c.camPos[1], c.camPos[2], c.camFwd[0], c.camFwd[1], c.camFwd[2], c.distinctCams,
+        static_cast<unsigned long long>(c.camTop1Sum), static_cast<unsigned long long>(c.camTop2Sum),
+        a.validMask, static_cast<long long>(a.nearSnapX), static_cast<long long>(a.nearSnapY), static_cast<unsigned long long>(a.sceneryGen),
+        b.validMask, static_cast<long long>(b.nearSnapX), static_cast<long long>(b.nearSnapY), static_cast<unsigned long long>(b.sceneryGen),
+        c.validMask, static_cast<long long>(c.nearSnapX), static_cast<long long>(c.nearSnapY), static_cast<unsigned long long>(c.sceneryGen));
+}
+
 // False: no usable camera or 3D draw, the caller draws the plain composite.
 bool enhBuildDebugPush(const RdEnhanceFrame &frame, int view, EnhDebugPush &push)
 {
@@ -1224,18 +1406,24 @@ bool enhCreateEffects()
             return false;
     }
 
-    // 0: colour copy, 1: depth, 2..5: downsampled colour, 6: settings, 7: sun shadow map
+    // 0: colour copy, 1: depth, 2..5: downsampled colour, 6: settings, 7: near sun map, 8: char map, 9: far sun map, 10: far char map
     constexpr uint32_t kImages = 2 + kEnhLevels;
     constexpr uint32_t kUboBinding = kImages; // 6
     constexpr uint32_t kSunBinding = kImages + 1; // 7 FEAT-SCN4
-    VkDescriptorSetLayoutBinding bindings[kImages + 2]{}; // FEAT-SCN4
+    constexpr uint32_t kCharBinding = kImages + 2; // 8 FEAT-SCN10
+    constexpr uint32_t kFarBinding = kImages + 3; // 9 FIX-SCN14
+    constexpr uint32_t kCharFarBinding = kImages + 4; // 10 FIX-SCN16
+    VkDescriptorSetLayoutBinding bindings[kImages + 5]{}; // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16
     for (uint32_t i = 0; i < kImages; ++i)
         bindings[i] = {i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
     bindings[kUboBinding] = {kUboBinding, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
     bindings[kSunBinding] = {kSunBinding, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}; // FEAT-SCN4
+    bindings[kCharBinding] = {kCharBinding, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}; // FEAT-SCN10
+    bindings[kFarBinding] = {kFarBinding, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}; // FIX-SCN14
+    bindings[kCharFarBinding] = {kCharFarBinding, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}; // FIX-SCN16
     VkDescriptorSetLayoutCreateInfo dslci{};
     dslci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-    dslci.bindingCount = kImages + 2; // FEAT-SCN4
+    dslci.bindingCount = kImages + 5; // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16
     dslci.pBindings = bindings;
     if (vkCreateDescriptorSetLayout(s_vk.device, &dslci, nullptr, &fx.setLayout) != VK_SUCCESS)
         return false;
@@ -1248,7 +1436,7 @@ bool enhCreateEffects()
         return false;
 
     const VkDescriptorPoolSize poolSizes[2] = {
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, (kImages + 1u) * s_vk.framesInFlight}, // FEAT-SCN4
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, (kImages + 4u) * s_vk.framesInFlight}, // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, s_vk.framesInFlight}};
     VkDescriptorPoolCreateInfo dpci{};
     dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
@@ -1287,10 +1475,13 @@ bool enhCreateEffects()
         for (uint32_t i = 0; i < kEnhLevels; ++i)
             images[2 + i] = {linear, fx.levelView[i], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         const VkDescriptorImageInfo sunImg{scenerySunSampler(), scenerySunView(), VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL}; // FEAT-SCN4
+        const VkDescriptorImageInfo charImg{scenerySunSampler(), sceneryCharView(), VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL}; // FEAT-SCN10
+        const VkDescriptorImageInfo farImg{scenerySunSampler(), sceneryFarView(), VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL}; // FIX-SCN14
+        const VkDescriptorImageInfo charFarImg{scenerySunSampler(), sceneryCharFarView(), VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL}; // FIX-SCN16
         const VkDescriptorBufferInfo ubo{fx.ubos[f].buffer, 0, sizeof(EnhFxUniforms)};
 
-        VkWriteDescriptorSet writes[kImages + 2]{}; // FEAT-SCN4
-        for (uint32_t i = 0; i <= kImages + 1; ++i) // FEAT-SCN4
+        VkWriteDescriptorSet writes[kImages + 5]{}; // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16
+        for (uint32_t i = 0; i <= kImages + 4; ++i) // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16
         {
             writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             writes[i].dstSet = fx.sets[f];
@@ -1306,13 +1497,28 @@ bool enhCreateEffects()
                 writes[i].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
                 writes[i].pBufferInfo = &ubo;
             }
-            else // FEAT-SCN4
+            else if (i == kSunBinding) // FEAT-SCN4
             {
                 writes[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
                 writes[i].pImageInfo = &sunImg;
             }
+            else if (i == kCharBinding) // FEAT-SCN10
+            {
+                writes[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                writes[i].pImageInfo = &charImg;
+            }
+            else if (i == kFarBinding) // FIX-SCN14
+            {
+                writes[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                writes[i].pImageInfo = &farImg;
+            }
+            else // FIX-SCN16
+            {
+                writes[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                writes[i].pImageInfo = &charFarImg;
+            }
         }
-        vkUpdateDescriptorSets(s_vk.device, kImages + 2, writes, 0, nullptr); // FEAT-SCN4
+        vkUpdateDescriptorSets(s_vk.device, kImages + 5, writes, 0, nullptr); // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16
     }
 
     // No depth attachment: the depth image is sampled while this pipeline draws.
@@ -1399,20 +1605,37 @@ void enhUploadUniforms(const EnhFxUniforms &u)
 }
 
 // True: the effects were drawn. False: nothing was recorded, the caller draws the plain composite.
-bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa)
+bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome *outGap = nullptr)
 {
     static std::string s_loggedStage;
     const std::string stage = ps2xEnhanceStageName();
     const RdEnhanceSettings settings = ps2xEnhanceSettings();
-    if (stage.empty() || !enhAnyEffect(settings))
+    const int debugView = ps2xEnhanceDebugView(); // FIX-SCN16
+    if (stage.empty() || (!enhAnyEffect(settings) && debugView != 6)) // FIX-SCN16
     {
         s_loggedStage.clear();
+        if (outGap) *outGap = kFxGapOther; // FIX-SCN17
         return false;
     }
 
     EnhFxUniforms u;
-    if (!enhBuildFxUniforms(frame, settings, u) || !enhEnsureEffects())
+    if (!enhBuildFxUniforms(frame, settings, u))
+    {
+        if (outGap) // FIX-SCN17
+        {
+            double m[4][4], inv[4][4];
+            const bool camOk = enhBuildMatrices(frame, m, inv) && (std::fabs(inv[3][2]) > 0.0) &&
+                               std::isfinite(inv[0][2] / inv[3][2]) && std::isfinite(inv[1][2] / inv[3][2]) &&
+                               std::isfinite(inv[2][2] / inv[3][2]);
+            *outGap = camOk ? kFxGapOther : kFxGapNoCam;
+        }
         return false;
+    }
+    if (!enhEnsureEffects())
+    {
+        if (outGap) *outGap = kFxGapOther; // FIX-SCN17
+        return false;
+    }
 
     if (s_loggedStage != stage)
     {
@@ -1420,23 +1643,56 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa)
         ps2xSafeLog("[enh] effects on stage=%s\n", stage.c_str());
     }
 
-    if (u.shadow[0] > 0.0f && u.sunDir[3] > 0.5f) // FEAT-SCN4
-        sceneryUpdateSunMap(u.camPos, u.sunDir); // FEAT-SCN4
+    if ((u.shadow[0] > 0.0f || debugView == 6) && u.sunDir[3] > 0.5f) // FEAT-SCN4 FIX-SCN14 FIX-SCN16
+    {
+        const float camFwd[3] = {frame.camera[0 * 4 + 3], frame.camera[1 * 4 + 3], frame.camera[2 * 4 + 3]}; // FEAT-SCN10
+        sceneryUpdateSunMap(u.camPos, camFwd, u.sunDir); // FEAT-SCN4 FIX-SCN14
+        sceneryUpdateFarMap(u.camPos, u.sunDir); // FIX-SCN14
+        sceneryUpdateCharMap(u.camPos, camFwd, u.sunDir, frame.camera); // FEAT-SCN10
+    }
     scenerySunUniforms(u.sunFromWorld, u.scenery); // FEAT-SCN4
+    sceneryCharUniforms(u.charFromWorld, u.charScenery); // FEAT-SCN10
+    sceneryFarUniforms(u.farFromWorld, u.farScenery); // FIX-SCN14
+    sceneryCharFarUniforms(u.charFarFromWorld, u.charFarScenery); // FIX-SCN16
+    u.enhExtra[0] = ps2xSceneryShadowBias(); // FIX-SCN16
+    u.enhExtra[1] = (debugView == 6) ? 1.0f : 0.0f; // FIX-SCN16
 
     const VkDescriptorImageInfo sunImg{scenerySunSampler(), scenerySunView(), VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL}; // FEAT-SCN4
-    VkWriteDescriptorSet sunWrite{}; // FEAT-SCN4
-    sunWrite.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; // FEAT-SCN4
-    sunWrite.dstSet = s_enh.fx.sets[s_vk.curFrame]; // FEAT-SCN4
-    sunWrite.dstBinding = 7; // FEAT-SCN4
-    sunWrite.descriptorCount = 1; // FEAT-SCN4
-    sunWrite.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; // FEAT-SCN4
-    sunWrite.pImageInfo = &sunImg; // FEAT-SCN4
-    vkUpdateDescriptorSets(s_vk.device, 1, &sunWrite, 0, nullptr); // FEAT-SCN4
+    const VkDescriptorImageInfo charImg{scenerySunSampler(), sceneryCharView(), VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL}; // FEAT-SCN10
+    const VkDescriptorImageInfo farImg{scenerySunSampler(), sceneryFarView(), VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL}; // FIX-SCN14
+    const VkDescriptorImageInfo charFarImg{scenerySunSampler(), sceneryCharFarView(), VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL}; // FIX-SCN16
+    VkWriteDescriptorSet mapWrites[4]{}; // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16
+    mapWrites[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    mapWrites[0].dstSet = s_enh.fx.sets[s_vk.curFrame];
+    mapWrites[0].dstBinding = 7;
+    mapWrites[0].descriptorCount = 1;
+    mapWrites[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    mapWrites[0].pImageInfo = &sunImg;
+    mapWrites[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    mapWrites[1].dstSet = s_enh.fx.sets[s_vk.curFrame];
+    mapWrites[1].dstBinding = 8;
+    mapWrites[1].descriptorCount = 1;
+    mapWrites[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    mapWrites[1].pImageInfo = &charImg;
+    mapWrites[2].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    mapWrites[2].dstSet = s_enh.fx.sets[s_vk.curFrame];
+    mapWrites[2].dstBinding = 9;
+    mapWrites[2].descriptorCount = 1;
+    mapWrites[2].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    mapWrites[2].pImageInfo = &farImg;
+    mapWrites[3].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    mapWrites[3].dstSet = s_enh.fx.sets[s_vk.curFrame];
+    mapWrites[3].dstBinding = 10;
+    mapWrites[3].descriptorCount = 1;
+    mapWrites[3].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    mapWrites[3].pImageInfo = &charFarImg;
+    vkUpdateDescriptorSets(s_vk.device, 4, mapWrites, 0, nullptr); // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16
 
     enhBuildChain();
     enhUploadUniforms(u);
     enhDrawWithDepth(s_enh.fx.pipeline, s_enh.fx.pipeLayout, s_enh.fx.sets[s_vk.curFrame], nullptr, useMsaa);
+    if (outGap) // FIX-SCN17
+        *outGap = (u.scenery[0] > 0.5f || u.farScenery[0] > 0.5f) ? kFxGapFx : kFxGapNoShadowMap;
     return true;
 }
 
@@ -1450,7 +1706,10 @@ bool enhStage(const RdEnhanceFrame &frame) // FEAT-FSR2: was the body of enhance
         return motionValid; // the picture stays as it is
 
     if (!enhEnsureResources())
+    {
+        if (ps2xEnhanceOn()) enhFxGapRecord(kFxGapOther); // FIX-SCN17
         return motionValid;
+    }
 
     // Pass restarts reset this; later draws must see the value they would see with the stage off.
     const int32_t savedAtInvert = s_vk.curAtInvert;
@@ -1489,6 +1748,7 @@ bool enhStage(const RdEnhanceFrame &frame) // FEAT-FSR2: was the body of enhance
     enhAttachmentBarrier();
 
     EnhDebugPush push; // FEAT-ENH2
+    EnhFxGapOutcome fxGapOutcome = kFxGapOther; // FIX-SCN17
     if (view == 3 && motionValid && enhEnsureDebugPipeline()) // FEAT-FSR1
     {
         push = EnhDebugPush{};
@@ -1499,7 +1759,7 @@ bool enhStage(const RdEnhanceFrame &frame) // FEAT-FSR2: was the body of enhance
     {
         enhDrawWithDepth(s_enh.dbgPipeline, s_enh.dbgPipeLayout, s_enh.sets[s_vk.curFrame], &push, useMsaa);
     }
-    else if ((view == 0 || view == 4) && enhApplyEffects(frame, useMsaa)) // FEAT-ENH4 FEAT-SCN2
+    else if ((view == 0 || view == 4 || view == 5 || view == 6) && enhApplyEffects(frame, useMsaa, &fxGapOutcome)) // FEAT-ENH4 FEAT-SCN2 FEAT-SCN7 FIX-SCN16
     {
     }
     else
@@ -1513,6 +1773,11 @@ bool enhStage(const RdEnhanceFrame &frame) // FEAT-FSR2: was the body of enhance
                                 &s_enh.sets[s_vk.curFrame], 0, nullptr);
         vkCmdDraw(s_vk.cmd, 3, 1, 0, 0);
     }
+    if (ps2xEnhanceOn())
+    {
+        enhFxGapRecord(fxGapOutcome); // FIX-SCN17
+        enhFlashTick(frame); // FIX-SCN19
+    }
 
     if (view == 4) // FEAT-SCN2
     {
@@ -1525,6 +1790,15 @@ bool enhStage(const RdEnhanceFrame &frame) // FEAT-FSR2: was the body of enhance
                 for (int r = 0; r < 4; ++r)
                     colMajor[c * 4 + r] = static_cast<float>(clipFromWorld[r][c]);
             sceneryDrawLines(colMajor);
+        }
+    }
+    else if (view == 5) // FEAT-SCN7
+    {
+        double clipFromWorld[4][4];
+        double inv[4][4];
+        if (enhBuildMatrices(frame, clipFromWorld, inv))
+        {
+            sceneryDrawCastersDebug(frame.camera, clipFromWorld, inv, ps2xEnhanceSettings().sunDir);
         }
     }
 
@@ -1696,6 +1970,7 @@ void enhanceApply(const RdEnhanceFrame &frame)
     if (!s_vk.initialized || !s_vk.frameActive || s_vk.cmd == VK_NULL_HANDLE || s_vk.firstPassInFrame)
     {
         ::ps2xFsrVkCount(kRdFsrSkipNoRender); // FEAT-FSR2
+        if (ps2xEnhanceOn()) enhFxGapRecord(kFxGapOther); // FIX-SCN17
         return; // not recording, or nothing rendered yet: the colour target has no content
     }
 

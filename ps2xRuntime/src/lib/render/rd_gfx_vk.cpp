@@ -4113,10 +4113,21 @@ namespace { // FIX-SCN3
 bool sceneryEnsureBuffers(); // FEAT-SCN2
 void sceneryDrawLines(const float clipFromWorld[16]); // FEAT-SCN2
 bool sceneryEnsureSunResources(); // FEAT-SCN4
-bool sceneryUpdateSunMap(const float camPos[3], const float sunDir[3]); // FEAT-SCN4
+bool sceneryUpdateSunMap(const float camPos[3], const float camFwd[3], const float sunDir[3]); // FEAT-SCN4 FIX-SCN14
 void scenerySunUniforms(float sunFromWorld[16], float params[4]); // FEAT-SCN4
 VkImageView scenerySunView(); // FEAT-SCN4
+bool sceneryUpdateFarMap(const float camPos[3], const float sunDir[3]); // FIX-SCN14
+void sceneryFarUniforms(float farFromWorld[16], float params[4]); // FIX-SCN14
+VkImageView sceneryFarView(); // FIX-SCN14
 VkSampler scenerySunSampler(); // FEAT-SCN4
+void sceneryDrawCastersDebug(const float camera[16], const double clipFromWorld[4][4], const double invClip[4][4], const float sunDir[3]); // FEAT-SCN7
+bool sceneryUpdateCharMap(const float camPos[3], const float camFwd[3], const float sunDir[3], const float camera[16]); // FEAT-SCN10
+void sceneryCharUniforms(float charFromWorld[16], float params[4]); // FEAT-SCN10
+VkImageView sceneryCharView(); // FEAT-SCN10
+void sceneryCharFarUniforms(float charFarFromWorld[16], float params[4]); // FIX-SCN16
+VkImageView sceneryCharFarView(); // FIX-SCN16
+void sceneryGetFlashMapInfo(bool &nearValid, bool &farValid, bool &charValid, bool &charFarValid,
+                            int64_t &nearSnapX, int64_t &nearSnapY, uint64_t &sceneryGen); // FIX-SCN19
 } // namespace // FIX-SCN3
 #include "rd_enhance_vk.inc" // FEAT-ENH1
 #include "rd_scenery_vk.inc" // FEAT-SCN2

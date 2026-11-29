@@ -378,6 +378,8 @@ void ps2xGfxInitLazy() // FIX-P1
         else if (dbg && !std::strcmp(dbg, "grid")) s_gfxEnhanceDebug.store(2); // FEAT-ENH2
         else if (dbg && !std::strcmp(dbg, "motion")) s_gfxEnhanceDebug.store(3); // FEAT-FSR1
         else if (dbg && !std::strcmp(dbg, "scenery")) s_gfxEnhanceDebug.store(4); // FIX-SCN2
+        else if (dbg && !std::strcmp(dbg, "characters")) s_gfxEnhanceDebug.store(5); // FEAT-SCN7
+        else if (dbg && !std::strcmp(dbg, "shadows")) s_gfxEnhanceDebug.store(6); // FIX-SCN16
 
         const char *fgIn = std::getenv("PS2X_FG_INPUTS"); // FEAT-FSR1
         s_gfxFgInputs.store(fgIn && std::strcmp(fgIn, "1") == 0); // FEAT-FSR1
@@ -446,7 +448,7 @@ int ps2xEnhanceDebugView() // FEAT-ENH2
 void ps2xEnhanceSetDebugView(int view) // FEAT-ENH2
 {
     ps2xGfxInitLazy();
-    s_gfxEnhanceDebug.store((view >= 1 && view <= 4) ? view : 0); // FEAT-FSR1 FEAT-SCN2
+    s_gfxEnhanceDebug.store((view >= 1 && view <= 6) ? view : 0); // FEAT-FSR1 FEAT-SCN2 FEAT-SCN7 FIX-SCN16
 }
 
 bool ps2xEnhanceFgInputsOn() // FEAT-FSR1

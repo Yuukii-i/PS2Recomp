@@ -33,10 +33,20 @@ layout(std140, set = 0, binding = 6) uniform Settings {
     vec4 uGrade;    // strength, exposure, contrast, saturation
     vec4 uTint;
     mat4 uSunFromWorld; // FEAT-SCN4
-    vec4 uScenery;      // FEAT-SCN4: x=available (0/1), y=texel size in map UV
+    vec4 uScenery;      // FEAT-SCN4 FIX-SCN14: x=avail, y=texelUv, z=halfExtent, w=depthSpan
+    mat4 uCharFromWorld; // FEAT-SCN10
+    vec4 uCharScenery;   // FEAT-SCN10 FIX-SCN16: x=avail, y=texelUv, z=halfExtent, w=depthSpan
+    mat4 uFarFromWorld;  // FIX-SCN14
+    vec4 uFarScenery;    // FIX-SCN14: x=avail, y=texelUv, z=halfExtent, w=depthSpan
+    mat4 uCharFarFromWorld; // FIX-SCN16
+    vec4 uCharFarScenery;   // FIX-SCN16: x=avail, y=texelUv, z=halfExtent, w=depthSpan
+    vec4 uEnhExtra;         // FIX-SCN16: x=shadowBias, y=debugView6 (0/1)
 };
 
 layout(set = 0, binding = 7) uniform sampler2DShadow uSunMap; // FEAT-SCN4
+layout(set = 0, binding = 8) uniform sampler2DShadow uCharMap; // FEAT-SCN10
+layout(set = 0, binding = 9) uniform sampler2DShadow uFarMap; // FIX-SCN14
+layout(set = 0, binding = 10) uniform sampler2DShadow uCharFarMap; // FIX-SCN16
 
 layout(location = 0) out vec4 oColor;
 
@@ -212,23 +222,35 @@ float sunShadow(Surface s, vec3 n, float error)
     return clamp(1.0 - uShadow.x * hit * facing * trust, 0.0, 1.0);
 }
 
-float sceneryShadow(Surface s, vec3 n) // FEAT-SCN4
+float sampleSunMap(sampler2DShadow texMap, mat4 mat, vec4 info, Surface s, vec3 n, float ndl, float facing, float baseBias, float normalFloor, bool isFar) // FIX-SCN14 FIX-SCN16 FIX-SCN17 FIX-SCN18
 {
-    if (uScenery.x < 0.5 || uSunDir.w < 0.5)
-        return 1.0;
-    float facing = smoothstep(0.05, 0.35, dot(n, uSunDir.xyz));
-    if (facing <= 0.0)
-        return 1.0;
-
-    float worldTexel = 2000.0 * uScenery.y;
-    vec3 p = s.world + n * (1.5 * worldTexel);
-    vec4 sc = uSunFromWorld * vec4(p, 1.0);
+    float worldTexel = 2.0 * info.z * info.y;
+    vec3 p;
+    float biasWorld;
+    float pullWorld;
+    if (isFar) // FIX-SCN18: far maps use sun-dir receiver offset + raster depth bias, minimal noisy normal dependence
+    {
+        p = s.world + uSunDir.xyz * (1.75 * worldTexel) + n * (max(worldTexel, normalFloor) * 0.35);
+        biasWorld = max(baseBias, 0.5 * worldTexel) * max(uEnhExtra.x, 0.0);
+        pullWorld = max(6.0, 4.5 * worldTexel);
+    }
+    else
+    {
+        p = s.world + n * (max(worldTexel, normalFloor) * (1.5 + 3.0 * (1.0 - ndl)));
+        float tanSlope = clamp(sqrt(max(1.0 - ndl * ndl, 0.0)) / max(ndl, 1e-4), 1.0, 6.0); // FIX-SCN16
+        float minBias = baseBias * (1.0 + 2.0 * (1.0 - ndl));
+        biasWorld = max(minBias, worldTexel * tanSlope * 0.5) * max(uEnhExtra.x, 0.0); // FIX-SCN16
+        pullWorld = max(6.0, 3.0 * worldTexel / max(ndl, 0.15)); // FIX-SCN18
+    }
+    vec4 sc = mat * vec4(p, 1.0);
     vec2 uv = sc.xy * 0.5 + 0.5;
-    float depth = sc.z - 0.0005;
+    float depth = sc.z - biasWorld / info.w;
     if (uv.x <= 0.0 || uv.x >= 1.0 || uv.y <= 0.0 || uv.y >= 1.0 || depth <= 0.0 || depth >= 1.0)
         return 1.0;
 
-    float spacing = mix(0.5, 2.5, clamp(uShadow.z, 0.0, 1.0)) * uScenery.y;
+    float worldRadius = mix(0.5, 2.5, clamp(uShadow.z, 0.0, 1.0)) * 0.488;
+    float texels = clamp(worldRadius / max(worldTexel, 1e-4), 0.5, 2.0);
+    float spacing = texels * info.y;
     float lit = 0.0;
     float wSum = 0.0;
     for (int dy = -2; dy <= 2; ++dy)
@@ -237,12 +259,92 @@ float sceneryShadow(Surface s, vec3 n) // FEAT-SCN4
         for (int dx = -2; dx <= 2; ++dx)
         {
             float w = wy * float(3 - abs(dx));
-            lit += w * texture(uSunMap, vec3(uv + vec2(float(dx), float(dy)) * spacing, depth));
+            lit += w * texture(texMap, vec3(uv + vec2(float(dx), float(dy)) * spacing, depth));
             wSum += w;
         }
     }
-    float occlusion = 1.0 - (lit / wSum);
-    return clamp(1.0 - uShadow.x * occlusion * facing, 0.0, 1.0);
+    float occlusionNear = 1.0 - (lit / wSum);
+
+    // Far cast shadow check: pull receiver depth toward the sun (no facing fade). // FIX-SCN16 FIX-SCN18
+    float depthFar = (isFar ? depth : sc.z) - pullWorld / info.w;
+    float litFar = 1.0;
+    if (depthFar > 0.0 && depthFar < 1.0)
+    {
+        litFar = (texture(texMap, vec3(uv, depthFar)) +
+                  texture(texMap, vec3(uv + vec2(spacing, 0.0), depthFar)) +
+                  texture(texMap, vec3(uv - vec2(spacing, 0.0), depthFar)) +
+                  texture(texMap, vec3(uv + vec2(0.0, spacing), depthFar)) +
+                  texture(texMap, vec3(uv - vec2(0.0, spacing), depthFar))) * 0.2;
+    }
+    float occlusionFar = 1.0 - litFar;
+    float occlusion = max(facing * occlusionNear, occlusionFar);
+    return clamp(1.0 - uShadow.x * occlusion, 0.0, 1.0);
+}
+
+float sceneryShadowTint(Surface s, vec3 n, out vec3 outTint) // FIX-SCN16
+{
+    outTint = vec3(1.0);
+    if ((uScenery.x < 0.5 && uFarScenery.x < 0.5) || uSunDir.w < 0.5)
+        return 1.0;
+    float ndl = clamp(dot(n, uSunDir.xyz), 0.0, 1.0);
+    float facing = smoothstep(0.10, 0.45, ndl);
+
+    if (uScenery.x > 0.5)
+    {
+        vec2 uvNear = (uSunFromWorld * vec4(s.world, 1.0)).xy * 0.5 + 0.5;
+        float edge = max(abs(uvNear.x - 0.5), abs(uvNear.y - 0.5)) * 2.0;
+        if (edge < 1.0)
+        {
+            float visNear = sampleSunMap(uSunMap, uSunFromWorld, uScenery, s, n, ndl, facing, 0.6, 0.25, false);
+            vec3 cNear = vec3(1.0, 0.25, 0.25);
+            if (edge <= 0.8 || uFarScenery.x < 0.5)
+            {
+                outTint = cNear;
+                return visNear;
+            }
+            float visFar = sampleSunMap(uFarMap, uFarFromWorld, uFarScenery, s, n, ndl, facing, 0.6, 0.25, true);
+            float t = smoothstep(0.8, 1.0, edge);
+            outTint = mix(cNear, vec3(0.25, 1.0, 0.25), t);
+            return mix(visNear, visFar, t);
+        }
+    }
+    if (uFarScenery.x > 0.5)
+    {
+        outTint = vec3(0.25, 1.0, 0.25);
+        return sampleSunMap(uFarMap, uFarFromWorld, uFarScenery, s, n, ndl, facing, 0.6, 0.25, true);
+    }
+    return 1.0;
+}
+
+float sceneryShadow(Surface s, vec3 n) // FEAT-SCN4 FIX-SCN12 FIX-SCN13 FIX-SCN14
+{
+    vec3 unusedTint;
+    return sceneryShadowTint(s, n, unusedTint);
+}
+
+float charShadow(Surface s, vec3 n) // FEAT-SCN10 FIX-SCN12 FIX-SCN13 FIX-SCN16
+{
+    if ((uCharScenery.x < 0.5 && uCharFarScenery.x < 0.5) || uSunDir.w < 0.5)
+        return 1.0;
+    float ndl = clamp(dot(n, uSunDir.xyz), 0.0, 1.0);
+    float facing = smoothstep(0.10, 0.45, ndl);
+
+    if (uCharScenery.x > 0.5)
+    {
+        vec2 uvSharp = (uCharFromWorld * vec4(s.world, 1.0)).xy * 0.5 + 0.5;
+        float edge = max(abs(uvSharp.x - 0.5), abs(uvSharp.y - 0.5)) * 2.0;
+        if (edge < 1.0)
+        {
+            float visSharp = sampleSunMap(uCharMap, uCharFromWorld, uCharScenery, s, n, ndl, facing, 1.5, 0.8, false); // FIX-SCN17
+            if (edge <= 0.8 || uCharFarScenery.x < 0.5)
+                return visSharp;
+            float visFar = sampleSunMap(uCharFarMap, uCharFarFromWorld, uCharFarScenery, s, n, ndl, facing, 1.5, 0.8, true); // FIX-SCN17 FIX-SCN18
+            return mix(visSharp, visFar, smoothstep(0.8, 1.0, edge));
+        }
+    }
+    if (uCharFarScenery.x > 0.5)
+        return sampleSunMap(uCharFarMap, uCharFarFromWorld, uCharFarScenery, s, n, ndl, facing, 1.5, 0.8, true); // FIX-SCN17 FIX-SCN18
+    return 1.0;
 }
 
 float fogAmount(Surface s)
@@ -369,6 +471,23 @@ void main()
     }
 
     Surface s = surfaceAt(p);
+    if (uEnhExtra.y > 0.5) // FIX-SCN16: "Shadows" debug view (6)
+    {
+        if (s.sky)
+        {
+            oColor = vec4(0.0, 0.0, 0.0, 1.0);
+            return;
+        }
+        vec3 n = normalAt(s, p);
+        vec3 scTint;
+        float scVis = sceneryShadowTint(s, n, scTint);
+        float chVis = charShadow(s, n);
+        vec3 tint = (chVis < scVis) ? vec3(0.25, 0.5, 1.0) : scTint;
+        float vis = min(scVis, chVis);
+        oColor = vec4(tint * vis, 1.0);
+        return;
+    }
+
     vec3 color = source.rgb;
     float shade = 1.0;
 
@@ -379,7 +498,7 @@ void main()
         if (uAo.x > 0.0)
             shade *= ambientOcclusion(s, n, p, error);
         if (uShadow.x > 0.0)
-            shade *= (uScenery.x > 0.5) ? sceneryShadow(s, n) : sunShadow(s, n, error); // FEAT-SCN4
+            shade *= (uScenery.x > 0.5) ? min(sceneryShadow(s, n), charShadow(s, n)) : sunShadow(s, n, error); // FEAT-SCN4 FEAT-SCN10
         color *= shade;
     }
 

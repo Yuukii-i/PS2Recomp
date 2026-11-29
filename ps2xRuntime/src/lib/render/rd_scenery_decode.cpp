@@ -77,9 +77,42 @@ bool hasKageName(const uint8_t *rdram, size_t size, uint32_t namePtr) { // FIX-S
     return false;
 }
 
+bool matchTokenAt(const char *s, size_t len, size_t pos, const char *tok, size_t tokLen, bool requireBoundaryEnd) { // FIX-SCN19
+    if (pos + tokLen > len) return false;
+    for (size_t k = 0; k < tokLen; ++k) {
+        char c = s[pos + k];
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        if (c != tok[k]) return false;
+    }
+    if (!requireBoundaryEnd || pos + tokLen == len) return true;
+    const char next = s[pos + tokLen];
+    return !(next >= 'a' && next <= 'z') && !(next >= 'A' && next <= 'Z');
+}
+
+bool hasWaterName(const uint8_t *rdram, size_t size, uint32_t namePtr) { // FIX-SCN19
+    if (namePtr < kMinPtr || namePtr >= size) return false;
+    const size_t maxLen = std::min<size_t>(96u, size - namePtr);
+    const char *p = reinterpret_cast<const char *>(rdram + namePtr);
+    size_t len = 0;
+    while (len < maxLen && p[len] != '\0') ++len;
+    for (size_t i = 0; i < len; ++i) {
+        const bool atStart = (i == 0 || p[i - 1] == '_');
+        if (!atStart) continue;
+        if (matchTokenAt(p, len, i, "nami", 4u, true) ||
+            matchTokenAt(p, len, i, "suimen", 6u, false) ||
+            matchTokenAt(p, len, i, "mizugiwa", 8u, false) ||
+            matchTokenAt(p, len, i, "water", 5u, true) ||
+            matchTokenAt(p, len, i, "foam", 4u, true) ||
+            matchTokenAt(p, len, i, "awa", 3u, true)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void walkTree(const uint8_t *rdram, size_t size, uint32_t node, uint32_t depth,
               std::unordered_set<uint32_t> &seen, std::vector<BatchEntry> &batches,
-              bool &hasSkinned, uint32_t &matCount, uint32_t &kageMatCount) { // FEAT-SCN4 FIX-SCN6
+              bool &hasSkinned, uint32_t &matCount, uint32_t &kageMatCount, uint32_t &waterMatCount) { // FEAT-SCN4 FIX-SCN6 FIX-SCN19
     if (hasSkinned || depth > 12u || !validPtr(size, node) || seen.size() >= kMaxTreeNodes) return; // FEAT-SCN4
     if (!seen.insert(node).second) return;
 
@@ -104,6 +137,9 @@ void walkTree(const uint8_t *rdram, size_t size, uint32_t node, uint32_t depth,
         if (hasKageName(rdram, size, extra)) {
             kageMatCount++;
         }
+        if (hasWaterName(rdram, size, extra)) { // FIX-SCN19
+            waterMatCount++;
+        }
     }
 
     if (typ == 0x56u && data != 0 && validPtr(size, data)) {
@@ -126,7 +162,7 @@ void walkTree(const uint8_t *rdram, size_t size, uint32_t node, uint32_t depth,
     if (n > 0 && n < 5000u && validPtr(size, kids)) {
         for (uint32_t i = 0; i < n; ++i) {
             if (hasSkinned || seen.size() >= kMaxTreeNodes) break; // FEAT-SCN4
-            walkTree(rdram, size, kids + i * 16u, depth + 1u, seen, batches, hasSkinned, matCount, kageMatCount); // FEAT-SCN4 FIX-SCN6
+            walkTree(rdram, size, kids + i * 16u, depth + 1u, seen, batches, hasSkinned, matCount, kageMatCount, waterMatCount); // FEAT-SCN4 FIX-SCN6 FIX-SCN19
         }
     }
 }
@@ -358,6 +394,8 @@ size_t RdScenery::triangleCount() const {
 bool rdSceneryDecode(const uint8_t *rdram, size_t size, RdScenery &out) {
     out.pieces.clear();
     out.shadowModels.clear(); // FEAT-SCN5
+    out.actors.clear(); // FEAT-SCN8
+    out.excludedCastTriangles = 0; // FIX-SCN19
     out.layoutHash = 0;
     out.matrixHash = 0;
     if (!rdram || size < kRecordStart + 0x100u) return false;
@@ -410,9 +448,31 @@ bool rdSceneryDecode(const uint8_t *rdram, size_t size, RdScenery &out) {
         if (!lodOk) continue;
 
         uint8_t flag32 = 0;
+        float localCenter[3]{}; // FEAT-SCN8
         float radius = 0.0f;
-        if (!readU8(rdram, size, b + 0x32u, flag32) || flag32 != 1u) continue;
-        if (!readF32(rdram, size, b + 0xCCu, radius) || !std::isfinite(radius) || radius > 2000.0f) continue;
+        if (!readU8(rdram, size, b + 0x32u, flag32)) continue; // FEAT-SCN8
+        if (!readF32(rdram, size, b + 0xC0u, localCenter[0]) ||
+            !readF32(rdram, size, b + 0xC4u, localCenter[1]) ||
+            !readF32(rdram, size, b + 0xC8u, localCenter[2]) ||
+            !readF32(rdram, size, b + 0xCCu, radius)) {
+            continue;
+        }
+
+        batches.clear();
+        seenNodes.clear();
+        bool hasSkinned = false; // FEAT-SCN4
+        uint32_t matCount = 0; // FIX-SCN6
+        uint32_t kageMatCount = 0; // FIX-SCN6
+        uint32_t waterMatCount = 0; // FIX-SCN19
+        walkTree(rdram, size, firstModel + 16u, 0u, seenNodes, batches, hasSkinned, matCount, kageMatCount, waterMatCount); // FEAT-SCN4 FIX-SCN6 FIX-SCN19
+        if (hasSkinned) { // FEAT-SCN8: collect every valid skinned actor regardless of flag32/radius
+            if (std::isfinite(localCenter[0]) && std::isfinite(localCenter[1]) &&
+                std::isfinite(localCenter[2]) && std::isfinite(radius)) {
+                out.actors.push_back(RdSceneryActor{b, {localCenter[0], localCenter[1], localCenter[2]}, radius});
+            }
+            continue;
+        }
+        if (flag32 != 1u || !std::isfinite(radius) || radius > 2000.0f) continue; // FEAT-SCN8
 
         float W[4][4]{};
         bool matOk = true;
@@ -427,13 +487,6 @@ bool rdSceneryDecode(const uint8_t *rdram, size_t size, RdScenery &out) {
         }
         if (!matOk) continue;
 
-        batches.clear();
-        seenNodes.clear();
-        bool hasSkinned = false; // FEAT-SCN4
-        uint32_t matCount = 0; // FIX-SCN6
-        uint32_t kageMatCount = 0; // FIX-SCN6
-        walkTree(rdram, size, firstModel + 16u, 0u, seenNodes, batches, hasSkinned, matCount, kageMatCount); // FEAT-SCN4 FIX-SCN6
-        if (hasSkinned) continue; // FEAT-SCN4
         if (matCount > 0u && kageMatCount == matCount) { // FIX-SCN6: pure shadow overlay
             if (std::find(out.shadowModels.begin(), out.shadowModels.end(), firstModel) == out.shadowModels.end()) {
                 out.shadowModels.push_back(firstModel);
@@ -445,6 +498,7 @@ bool rdSceneryDecode(const uint8_t *rdram, size_t size, RdScenery &out) {
         RdSceneryPiece piece;
         piece.record = b;
         piece.radius = radius;
+        piece.noShadowCast = (matCount > 0u && waterMatCount == matCount); // FIX-SCN19
 
         for (const BatchEntry &be : batches) {
             dmaBuf.clear();
@@ -497,6 +551,9 @@ bool rdSceneryDecode(const uint8_t *rdram, size_t size, RdScenery &out) {
 
         if (!piece.indices.empty()) {
             const size_t triCount = piece.indices.size() / 3u;
+            if (piece.noShadowCast) { // FIX-SCN19
+                out.excludedCastTriangles += triCount;
+            }
             layoutH = fnv1aMix(layoutH, b);
             layoutH = fnv1aMix(layoutH, firstModel);
             layoutH = fnv1aMix(layoutH, triCount);
@@ -515,6 +572,9 @@ bool rdSceneryDecode(const uint8_t *rdram, size_t size, RdScenery &out) {
     if (out.pieces.empty()) return false;
     for (uint32_t m : out.shadowModels) { // FEAT-SCN5
         layoutH = fnv1aMix(layoutH, m);
+    }
+    for (const RdSceneryActor &a : out.actors) { // FEAT-SCN8
+        layoutH = fnv1aMix(layoutH, a.record);
     }
     out.layoutHash = layoutH;
     out.matrixHash = matrixH;

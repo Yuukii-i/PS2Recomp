@@ -2325,6 +2325,12 @@ namespace
             bool keepGameShadows = ps2xSceneryKeepGameShadows(); // FEAT-SCN5
             if (ImGui::Checkbox("Keep game's drawn shadows", &keepGameShadows)) // FEAT-SCN5
                 ps2xScenerySetKeepGameShadows(keepGameShadows); // FEAT-SCN5
+            bool charShadows = ps2xSceneryCharShadows(); // FEAT-SCN10
+            if (ImGui::Checkbox("Character shadows", &charShadows)) // FEAT-SCN10
+                ps2xScenerySetCharShadows(charShadows); // FEAT-SCN10
+            float shadowBias = ps2xSceneryShadowBias(); // FIX-SCN11
+            if (ImGui::SliderFloat("Shadow bias", &shadowBias, 0.25f, 6.0f, "%.2f")) // FIX-SCN11
+                ps2xScenerySetShadowBias(shadowBias); // FIX-SCN11
         }
         ImGui::PopID();
 
@@ -2447,7 +2453,7 @@ namespace
             ps2xEnhanceSetOn(enhanced);
         }
         int debugView = ps2xEnhanceDebugView(); // FEAT-ENH2
-        if (ImGui::Combo("Enhanced debug view", &debugView, "None\0Depth\0Grid\0Motion\0Scenery\0")) // FEAT-ENH2 FEAT-FSR1 FEAT-SCN2
+        if (ImGui::Combo("Enhanced debug view", &debugView, "None\0Depth\0Grid\0Motion\0Scenery\0Characters\0Shadows\0")) // FEAT-ENH2 FEAT-FSR1 FEAT-SCN2 FEAT-SCN7 FIX-SCN16
         {
             ps2xEnhanceSetDebugView(debugView);
         }

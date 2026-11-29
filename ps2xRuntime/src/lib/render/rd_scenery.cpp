@@ -3,8 +3,10 @@
 #include "rd_enhance.h"
 
 #include <algorithm> // FEAT-SCN5
+#include <array> // FEAT-SCN8
 #include <atomic>
 #include <chrono>
+#include <cmath> // FEAT-SCN8
 #include <condition_variable>
 #include <cstdlib> // FEAT-SCN5
 #include <cstring>
@@ -41,6 +43,38 @@ std::atomic<bool> s_keepGameShadows{[]() { // FEAT-SCN5
     return e && std::strcmp(e, "1") == 0;
 }()};
 
+std::mutex s_casterMutex; // FEAT-SCN7
+std::vector<RdCasterRange> s_casters; // FEAT-SCN7
+
+std::mutex s_bubbleMutex; // FEAT-SCN8
+std::vector<std::array<float, 4>> s_actorBubbles; // FEAT-SCN8
+
+std::mutex s_filterMutex; // FEAT-SCN9
+uint32_t s_filterRejected = 0u; // FEAT-SCN9
+double s_filterMs = 0.0; // FEAT-SCN9
+uint32_t s_emptyFrames = 0u; // FIX-SCN12
+uint32_t s_noFlagFrames = 0u; // FIX-SCN14
+uint32_t s_noCamFrames = 0u; // FIX-SCN14
+uint32_t s_heldFrames = 0u; // FIX-SCN14
+uint32_t s_invCount = 0u; // FIX-SCN14
+
+struct CamRingEntry { // FIX-SCN12 FIX-SCN13 FIX-SCN14
+    uint32_t hash = 0u;
+    float mat[16]{};
+    bool valid = false;
+};
+constexpr size_t kCamRingSize = 128u; // FIX-SCN14
+std::mutex s_camRingMutex; // FIX-SCN12
+CamRingEntry s_invCamRing[kCamRingSize]{}; // FIX-SCN14
+size_t s_invCamRingNext = 0u; // FIX-SCN14
+CamRingEntry s_leanCamRing[kCamRingSize]{}; // FIX-SCN14
+size_t s_leanCamRingNext = 0u; // FIX-SCN14
+
+void clearActorBubbles() { // FEAT-SCN8
+    std::lock_guard<std::mutex> lock(s_bubbleMutex);
+    s_actorBubbles.clear();
+}
+
 void clearShadowModels() { // FEAT-SCN5
     s_shadowModelCount.store(0u, std::memory_order_release);
 }
@@ -54,8 +88,67 @@ void publishShadowModels(const std::vector<uint32_t> &models) { // FEAT-SCN5
     s_shadowModelCount.store(n, std::memory_order_release);
 }
 
+std::shared_ptr<const RdScenerySpatialHash> s_spatialHash; // FEAT-SCN10
+std::atomic<bool> s_charShadows{[]() { // FEAT-SCN10
+    const char *e = std::getenv("PS2X_ENH_CHAR_SHADOWS");
+    return !(e && std::strcmp(e, "0") == 0);
+}()};
+std::atomic<float> s_shadowBias{[]() { // FIX-SCN11
+    const char *e = std::getenv("PS2X_ENH_SHADOW_BIAS");
+    if (e && *e) {
+        char *end = nullptr;
+        const float v = std::strtof(e, &end);
+        if (end != e && std::isfinite(v))
+            return std::clamp(v, 0.25f, 6.0f);
+    }
+    return 1.0f;
+}()};
+
+uint64_t packSpatialCell(int32_t ix, int32_t iy, int32_t iz) { // FEAT-SCN10
+    const uint64_t ux = static_cast<uint64_t>(ix + 1048576) & 0x1FFFFFull;
+    const uint64_t uy = static_cast<uint64_t>(iy + 1048576) & 0x1FFFFFull;
+    const uint64_t uz = static_cast<uint64_t>(iz + 1048576) & 0x1FFFFFull;
+    return (ux << 42u) | (uy << 21u) | uz;
+}
+
+std::shared_ptr<const RdScenerySpatialHash> buildSpatialHash(const RdScenery &scenery) { // FEAT-SCN10
+    auto sh = std::make_shared<RdScenerySpatialHash>();
+    size_t totalVerts = 0;
+    for (const RdSceneryPiece &p : scenery.pieces) {
+        totalVerts += p.positions.size() / 3u;
+    }
+    sh->coords.reserve(totalVerts * 3u);
+    sh->next.reserve(totalVerts);
+    sh->head.reserve(totalVerts);
+
+    uint32_t idx = 0;
+    for (const RdSceneryPiece &p : scenery.pieces) {
+        const size_t n = p.positions.size() / 3u;
+        for (size_t i = 0; i < n; ++i) {
+            const float x = p.positions[i * 3u + 0u];
+            const float y = p.positions[i * 3u + 1u];
+            const float z = p.positions[i * 3u + 2u];
+            sh->coords.push_back(x);
+            sh->coords.push_back(y);
+            sh->coords.push_back(z);
+            const int32_t ix = static_cast<int32_t>(std::floor(x / RdScenerySpatialHash::kCellSize));
+            const int32_t iy = static_cast<int32_t>(std::floor(y / RdScenerySpatialHash::kCellSize));
+            const int32_t iz = static_cast<int32_t>(std::floor(z / RdScenerySpatialHash::kCellSize));
+            const uint64_t key = packSpatialCell(ix, iy, iz);
+            auto it = sh->head.find(key);
+            const int32_t prev = (it != sh->head.end()) ? it->second : -1;
+            sh->next.push_back(prev);
+            sh->head[key] = static_cast<int32_t>(idx);
+            idx++;
+        }
+    }
+    return sh;
+}
+
 void dropPublishedLocked() {
     clearShadowModels(); // FEAT-SCN5
+    clearActorBubbles(); // FEAT-SCN8
+    s_spatialHash.reset(); // FEAT-SCN10
     if (s_published) {
         s_published.reset();
         s_publishedStage.clear();
@@ -146,6 +239,10 @@ void workerLoop() {
 
         const bool layoutChanged = (decoded->layoutHash != publishedLayoutHash);
         const bool matrixChanged = (decoded->matrixHash != publishedMatrixHash);
+        std::shared_ptr<const RdScenerySpatialHash> newSpatial; // FEAT-SCN10
+        if (!s_published || layoutChanged || matrixChanged) {
+            newSpatial = buildSpatialHash(*decoded);
+        }
         {
             std::lock_guard<std::mutex> lock(s_pubMutex);
             if (s_stageSeq.load(std::memory_order_acquire) != seqBefore || stage != s_liveStage) { // FEAT-SCN2
@@ -158,6 +255,7 @@ void workerLoop() {
             if (needPublish) {
                 const bool isNewLayout = (!s_published || layoutChanged);
                 s_published = decoded;
+                s_spatialHash = std::move(newSpatial); // FEAT-SCN10
                 s_publishedStage = stage;
                 s_generation++;
                 publishedLayoutHash = decoded->layoutHash;
@@ -179,6 +277,7 @@ void ps2xSceneryTick(const uint8_t *rdram) {
     if (!rdram) return;
     s_rdram.store(rdram, std::memory_order_release);
 
+    std::shared_ptr<const RdScenery> curPub; // FEAT-SCN8
     const std::string stage = readStageName(rdram); // FEAT-SCN2
     {
         std::lock_guard<std::mutex> lock(s_pubMutex);
@@ -189,6 +288,36 @@ void ps2xSceneryTick(const uint8_t *rdram) {
         if (s_published && stage != s_publishedStage) {
             dropPublishedLocked();
         }
+        curPub = s_published; // FEAT-SCN8
+    }
+
+    if (!curPub || !ps2xEnhanceOn()) { // FEAT-SCN8
+        clearActorBubbles();
+    } else {
+        static thread_local std::vector<std::array<float, 4>> t_bubbles;
+        t_bubbles.clear();
+        for (const RdSceneryActor &a : curPub->actors) {
+            if (a.record > kPs2RamSize || kPs2RamSize - a.record < 0x100u) continue;
+            float W[4][4]{};
+            std::memcpy(W, rdram + a.record + 0x50u, sizeof(W));
+            bool ok = std::isfinite(a.localCenter[0]) && std::isfinite(a.localCenter[1]) &&
+                      std::isfinite(a.localCenter[2]) && std::isfinite(a.radius);
+            for (int r = 0; r < 4 && ok; ++r)
+                for (int c = 0; c < 4 && ok; ++c)
+                    if (!std::isfinite(W[r][c])) ok = false;
+            if (!ok) continue;
+
+            const float lx = a.localCenter[0], ly = a.localCenter[1], lz = a.localCenter[2];
+            const float wx = W[0][0] * lx + W[1][0] * ly + W[2][0] * lz + W[3][0];
+            const float wy = W[0][1] * lx + W[1][1] * ly + W[2][1] * lz + W[3][1];
+            const float wz = W[0][2] * lx + W[1][2] * ly + W[2][2] * lz + W[3][2];
+            const float wr = a.radius * 2.0f + 5.0f; // FEAT-SCN9
+            if (std::isfinite(wx) && std::isfinite(wy) && std::isfinite(wz) && std::isfinite(wr) && wr > 0.0f) {
+                t_bubbles.push_back({wx, wy, wz, wr});
+            }
+        }
+        std::lock_guard<std::mutex> lock(s_bubbleMutex);
+        s_actorBubbles.swap(t_bubbles);
     }
 
     if (!ps2xEnhanceOn()) return;
@@ -241,4 +370,251 @@ bool ps2xSceneryKeepGameShadows() { // FEAT-SCN5
 
 void ps2xScenerySetKeepGameShadows(bool keep) { // FEAT-SCN5
     s_keepGameShadows.store(keep, std::memory_order_relaxed);
+}
+
+void ps2xScenerySetCasters(const RdCasterRange *ranges, size_t count, bool noFlag, bool noCam) { // FEAT-SCN7 FIX-SCN14
+    uint32_t totalTris = 0;
+    {
+        std::lock_guard<std::mutex> lock(s_casterMutex);
+        if (ranges && count > 0) {
+            s_casters.assign(ranges, ranges + count);
+            for (const RdCasterRange &r : s_casters) {
+                totalTris += r.count / 3u;
+            }
+        } else {
+            s_casters.clear();
+        }
+    }
+    if (ps2xEnhanceOn()) {
+        size_t bubbleCount = 0; // FIX-SCN12
+        {
+            std::lock_guard<std::mutex> lock(s_bubbleMutex);
+            bubbleCount = s_actorBubbles.size();
+        }
+        if (count == 0 && bubbleCount > 0) { // FIX-SCN12 FIX-SCN14
+            std::lock_guard<std::mutex> lock(s_filterMutex);
+            s_emptyFrames++;
+            if (noFlag) s_noFlagFrames++;
+            if (noCam) s_noCamFrames++;
+        }
+        static std::atomic<int64_t> s_lastCasterLogMs{0};
+        const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  std::chrono::steady_clock::now().time_since_epoch())
+                                  .count();
+        int64_t prevMs = s_lastCasterLogMs.load(std::memory_order_relaxed);
+        if (nowMs - prevMs >= 1000 && s_lastCasterLogMs.compare_exchange_strong(prevMs, nowMs)) {
+            uint32_t rej = 0u, empty = 0u, nf = 0u, nc = 0u, held = 0u, inv = 0u; // FIX-SCN14
+            double ms = 0.0; // FEAT-SCN9
+            {
+                std::lock_guard<std::mutex> lock(s_filterMutex);
+                rej = s_filterRejected;
+                empty = s_emptyFrames;
+                nf = s_noFlagFrames;
+                nc = s_noCamFrames;
+                held = s_heldFrames;
+                inv = s_invCount;
+                ms = s_filterMs;
+                s_filterRejected = 0u;
+                s_emptyFrames = 0u;
+                s_noFlagFrames = 0u;
+                s_noCamFrames = 0u;
+                s_heldFrames = 0u;
+                s_invCount = 0u;
+                s_filterMs = 0.0;
+            }
+            ps2xSafeLog("[caster] batches=%u tris=%u bubbles=%zu rejected=%u empty=%u noflag=%u nocam=%u held=%u inv=%u ms=%.2f\n",
+                        static_cast<unsigned>(count), totalTris, bubbleCount, rej, empty, nf, nc, held, inv, ms); // FIX-SCN14
+        }
+    }
+}
+
+void ps2xSceneryGetCasters(std::vector<RdCasterRange> &out) { // FEAT-SCN7
+    std::lock_guard<std::mutex> lock(s_casterMutex);
+    out = s_casters;
+}
+
+size_t ps2xSceneryActorBubbles(float (*xyzr)[4], size_t max) { // FEAT-SCN8
+    std::lock_guard<std::mutex> lock(s_bubbleMutex);
+    const size_t n = std::min(max, s_actorBubbles.size());
+    if (xyzr && n > 0) {
+        for (size_t i = 0; i < n; ++i) {
+            xyzr[i][0] = s_actorBubbles[i][0];
+            xyzr[i][1] = s_actorBubbles[i][1];
+            xyzr[i][2] = s_actorBubbles[i][2];
+            xyzr[i][3] = s_actorBubbles[i][3];
+        }
+    }
+    return n;
+}
+
+void ps2xSceneryNoteFilter(uint32_t rejected, double ms, uint32_t invCount) { // FEAT-SCN9 FIX-SCN14
+    std::lock_guard<std::mutex> lock(s_filterMutex);
+    s_filterRejected += rejected;
+    s_filterMs += ms;
+    s_invCount += invCount;
+}
+
+void ps2xSceneryNoteCharHeld() { // FIX-SCN14
+    std::lock_guard<std::mutex> lock(s_filterMutex);
+    s_heldFrames++;
+}
+
+bool RdScenerySpatialHash::containsNear(float x, float y, float z) const { // FEAT-SCN10 FIX-SCN12
+    if (head.empty()) return false;
+    const int32_t x0 = static_cast<int32_t>(std::floor((x - kMatchDist) / kCellSize));
+    const int32_t x1 = static_cast<int32_t>(std::floor((x + kMatchDist) / kCellSize));
+    const int32_t y0 = static_cast<int32_t>(std::floor((y - kMatchDist) / kCellSize));
+    const int32_t y1 = static_cast<int32_t>(std::floor((y + kMatchDist) / kCellSize));
+    const int32_t z0 = static_cast<int32_t>(std::floor((z - kMatchDist) / kCellSize));
+    const int32_t z1 = static_cast<int32_t>(std::floor((z + kMatchDist) / kCellSize));
+    for (int32_t ix = x0; ix <= x1; ++ix) {
+        for (int32_t iy = y0; iy <= y1; ++iy) {
+            for (int32_t iz = z0; iz <= z1; ++iz) {
+                const auto it = head.find(packSpatialCell(ix, iy, iz));
+                if (it == head.end()) continue;
+                int32_t cur = it->second;
+                while (cur >= 0) {
+                    const size_t base = static_cast<size_t>(cur) * 3u;
+                    const float vx = coords[base + 0u] - x;
+                    const float vy = coords[base + 1u] - y;
+                    const float vz = coords[base + 2u] - z;
+                    if (vx * vx + vy * vy + vz * vz <= kMatchDistSq) {
+                        return true;
+                    }
+                    cur = next[static_cast<size_t>(cur)];
+                }
+            }
+        }
+    }
+    return false;
+}
+
+std::shared_ptr<const RdScenerySpatialHash> ps2xScenerySpatialHash() { // FEAT-SCN10
+    std::lock_guard<std::mutex> lock(s_pubMutex);
+    return s_spatialHash;
+}
+
+bool ps2xSceneryCharShadows() { // FEAT-SCN10
+    return s_charShadows.load(std::memory_order_relaxed);
+}
+
+void ps2xScenerySetCharShadows(bool on) { // FEAT-SCN10
+    s_charShadows.store(on, std::memory_order_relaxed);
+}
+
+float ps2xSceneryShadowBias() { // FIX-SCN11
+    return s_shadowBias.load(std::memory_order_relaxed);
+}
+
+void ps2xScenerySetShadowBias(float bias) { // FIX-SCN11
+    if (std::isfinite(bias))
+        s_shadowBias.store(std::clamp(bias, 0.25f, 6.0f), std::memory_order_relaxed);
+}
+
+void ps2xSceneryRegisterCamera(uint32_t camHash, const float worldFromClip[16]) { // FIX-SCN12 FIX-SCN14
+    if (!worldFromClip) return;
+    std::lock_guard<std::mutex> lock(s_camRingMutex);
+    for (size_t i = 0; i < kCamRingSize; ++i) {
+        if (s_invCamRing[i].valid && s_invCamRing[i].hash == camHash) {
+            std::memcpy(s_invCamRing[i].mat, worldFromClip, 64u);
+            return;
+        }
+    }
+    CamRingEntry &e = s_invCamRing[s_invCamRingNext % kCamRingSize];
+    e.hash = camHash;
+    std::memcpy(e.mat, worldFromClip, 64u);
+    e.valid = true;
+    s_invCamRingNext++;
+}
+
+bool ps2xSceneryLookupCamera(uint32_t camHash, float outWorldFromClip[16]) { // FIX-SCN12 FIX-SCN14
+    if (!outWorldFromClip) return false;
+    std::lock_guard<std::mutex> lock(s_camRingMutex);
+    for (size_t i = 0; i < kCamRingSize; ++i) {
+        if (s_invCamRing[i].valid && s_invCamRing[i].hash == camHash) {
+            std::memcpy(outWorldFromClip, s_invCamRing[i].mat, 64u);
+            return true;
+        }
+    }
+    return false;
+}
+
+void ps2xSceneryRegisterLeanCamera(uint32_t camHash, const float camera[16]) { // FIX-SCN13 FIX-SCN14
+    if (!camera) return;
+    std::lock_guard<std::mutex> lock(s_camRingMutex);
+    for (size_t i = 0; i < kCamRingSize; ++i) {
+        if (s_leanCamRing[i].valid && s_leanCamRing[i].hash == camHash) {
+            std::memcpy(s_leanCamRing[i].mat, camera, 64u);
+            return;
+        }
+    }
+    CamRingEntry &e = s_leanCamRing[s_leanCamRingNext % kCamRingSize];
+    e.hash = camHash;
+    std::memcpy(e.mat, camera, 64u);
+    e.valid = true;
+    s_leanCamRingNext++;
+}
+
+bool ps2xSceneryLookupLeanCamera(uint32_t camHash, float outCamera[16]) { // FIX-SCN13 FIX-SCN14
+    if (!outCamera) return false;
+    std::lock_guard<std::mutex> lock(s_camRingMutex);
+    for (size_t i = 0; i < kCamRingSize; ++i) {
+        if (s_leanCamRing[i].valid && s_leanCamRing[i].hash == camHash) {
+            std::memcpy(outCamera, s_leanCamRing[i].mat, 64u);
+            return true;
+        }
+    }
+    return false;
+}
+
+void ps2xSceneryNoteCamFix(bool mismatched, bool unknown) { // FIX-SCN13
+    static std::mutex s_cfMutex;
+    static uint32_t s_frames = 0u;
+    static uint32_t s_mismatched = 0u;
+    static uint32_t s_unknown = 0u;
+    static std::atomic<int64_t> s_lastLogMs{0};
+
+    std::lock_guard<std::mutex> lock(s_cfMutex);
+    s_frames++;
+    if (mismatched) s_mismatched++;
+    if (unknown) s_unknown++;
+
+    const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now().time_since_epoch())
+                              .count();
+    int64_t prevMs = s_lastLogMs.load(std::memory_order_relaxed);
+    if (nowMs - prevMs >= 1000 && s_lastLogMs.compare_exchange_strong(prevMs, nowMs)) {
+        ps2xSafeLog("[camfix] frames=%u mismatched=%u unknown=%u\n", s_frames, s_mismatched, s_unknown);
+        s_frames = 0u;
+        s_mismatched = 0u;
+        s_unknown = 0u;
+    }
+} // FIX-SCN17
+
+namespace { // FIX-SCN19
+std::mutex s_flashMutex;
+RdFlashInputs s_flashInputs{};
+} // namespace
+
+void ps2xScenerySetFlashInputs(uint32_t totalCasterTris, uint32_t largestCasterTris, float largestCasterBbox,
+                               uint32_t distinctCams, uint64_t camTop1Sum, uint64_t camTop2Sum) { // FIX-SCN19
+    float maxRad = 0.0f;
+    {
+        std::lock_guard<std::mutex> lock(s_bubbleMutex);
+        for (const auto &b : s_actorBubbles)
+            if (b[3] > maxRad) maxRad = b[3];
+    }
+    std::lock_guard<std::mutex> lock(s_flashMutex);
+    s_flashInputs.totalCasterTris = totalCasterTris;
+    s_flashInputs.largestCasterTris = largestCasterTris;
+    s_flashInputs.largestCasterBbox = largestCasterBbox;
+    s_flashInputs.maxBubbleRadius = maxRad;
+    s_flashInputs.distinctCams = distinctCams;
+    s_flashInputs.camTop1Sum = camTop1Sum;
+    s_flashInputs.camTop2Sum = camTop2Sum;
+}
+
+RdFlashInputs ps2xSceneryGetFlashInputs() { // FIX-SCN19
+    std::lock_guard<std::mutex> lock(s_flashMutex);
+    return s_flashInputs;
 }

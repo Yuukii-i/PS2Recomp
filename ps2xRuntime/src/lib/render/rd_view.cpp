@@ -4,6 +4,7 @@
 #include "raylib.h"
 #include "rd_gfx.h" // RDG1
 #include "rd_enhance.h" // FEAT-ENH1
+#include "rd_scenery.h" // FEAT-SCN7
 #ifdef _WIN32
 extern "C" __declspec(dllimport) int __stdcall QueryPerformanceCounter(long long *lpPerformanceCount); // FIX-RD90
 extern "C" __declspec(dllimport) int __stdcall QueryPerformanceFrequency(long long *lpFrequency); // FIX-RD90
@@ -620,6 +621,8 @@ struct RdBatch // FEAT-RD2 // FEAT-RD14
     float vpO[2]; // FEAT-RD21
     uint32_t camHash; // PROBE-RD26
     uint32_t fogcol; // FIX-E1c
+    uint32_t caster; // FEAT-SCN7
+    float casterBbox; // FIX-SCN19
 };
 
 struct Rd2DBatch // FEAT-RD8
@@ -7621,7 +7624,202 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                 rdSetUniformInt(rdgfx::Uniform::Mode2d, mode2d);
             curVao = 0u;
         }
-        if ((ps2xEnhanceOn() || ps2xEnhanceFgInputsOn()) && !g_rdGpu.drawBatches.empty()) { RdEnhanceFrame f; f.vpScaleZ = g_rdGpu.vpScaleZ; f.vpOffsetZ = g_rdGpu.vpOffsetZ; std::memcpy(f.camera, g_rdGpu.camera, sizeof(f.camera)); f.cameraValid = g_rdGpu.cameraValid; f.newComposition = usedNewComposition; ps2xEnhanceApply(f); } // FEAT-ENH1 FEAT-FSR1 FEAT-FSR2
+        struct CamVote { uint32_t hash = 0; uint64_t sum = 0; size_t lastIdx = 0; }; // FIX-SCN21
+        static std::vector<CamVote> s_camVotes; // FIX-SCN13 FIX-SCN21
+        uint32_t chosenCamHash = 0u; // FIX-SCN21
+        bool hasChosenCam = false; // FIX-SCN21
+        uint64_t camMaxSum = 0u; // FIX-SCN21
+        uint32_t flashDistinctCams = 0u; // FIX-SCN19
+        uint64_t flashTop1Sum = 0u; // FIX-SCN19
+        uint64_t flashTop2Sum = 0u; // FIX-SCN19
+        if ((ps2xEnhanceOn() || ps2xEnhanceFgInputsOn()) && !g_rdGpu.drawBatches.empty()) // FIX-SCN21
+        {
+            s_camVotes.clear();
+            for (size_t bi = 0; bi < g_rdGpu.drawBatches.size(); ++bi)
+            {
+                const RdDrawBatch &db = g_rdGpu.drawBatches[bi];
+                if (db.batch.count == 0u)
+                    continue;
+                bool found = false;
+                for (CamVote &v : s_camVotes)
+                {
+                    if (v.hash == db.batch.camHash)
+                    {
+                        v.sum += db.batch.count;
+                        v.lastIdx = bi;
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found)
+                    s_camVotes.push_back(CamVote{db.batch.camHash, db.batch.count, bi});
+            }
+            flashDistinctCams = static_cast<uint32_t>(s_camVotes.size());
+            if (!s_camVotes.empty())
+            {
+                uint32_t oldBestHash = s_camVotes[0].hash;
+                uint64_t oldBestSum = s_camVotes[0].sum;
+                for (size_t i = 1; i < s_camVotes.size(); ++i)
+                {
+                    if (s_camVotes[i].sum > oldBestSum)
+                    {
+                        flashTop2Sum = oldBestSum;
+                        oldBestSum = s_camVotes[i].sum;
+                        oldBestHash = s_camVotes[i].hash;
+                    }
+                    else if (s_camVotes[i].sum > flashTop2Sum)
+                    {
+                        flashTop2Sum = s_camVotes[i].sum;
+                    }
+                }
+                flashTop1Sum = oldBestSum;
+                camMaxSum = oldBestSum;
+
+                // Major cameras = sum >= 50% of largest; pick the one whose LAST batch is latest in draw order.
+                size_t bestLastIdx = 0;
+                uint32_t majorCount = 0u;
+                for (const CamVote &v : s_camVotes)
+                {
+                    if (v.sum * 2ull >= camMaxSum)
+                    {
+                        if (majorCount == 0u || v.lastIdx > bestLastIdx)
+                        {
+                            bestLastIdx = v.lastIdx;
+                            chosenCamHash = v.hash;
+                            hasChosenCam = true;
+                        }
+                        majorCount++;
+                    }
+                }
+                if (ps2xEnhanceOn())
+                {
+                    static uint32_t s_tfComps = 0u, s_tfTwo = 0u, s_tfNotLast = 0u;
+                    static auto s_tfLastLog = std::chrono::steady_clock::now();
+                    static bool s_tfHasLog = false;
+                    s_tfComps++;
+                    if (majorCount >= 2u) s_tfTwo++;
+                    if (hasChosenCam && chosenCamHash != oldBestHash) s_tfNotLast++;
+                    const auto now = std::chrono::steady_clock::now();
+                    if (!s_tfHasLog || std::chrono::duration_cast<std::chrono::seconds>(now - s_tfLastLog).count() >= 1)
+                    {
+                        s_tfHasLog = true;
+                        s_tfLastLog = now;
+                        ps2xSafeLog("[twoframe] comps=%u two=%u notlast=%u\n", s_tfComps, s_tfTwo, s_tfNotLast);
+                    }
+                }
+            }
+        }
+        uint32_t flashTotalCasterTris = 0u; // FIX-SCN19
+        uint32_t flashLargestCasterTris = 0u; // FIX-SCN19
+        float flashLargestCasterBbox = 0.0f; // FIX-SCN19
+        if (ps2xEnhanceOn() && !g_rdGpu.drawBatches.empty()) // FEAT-SCN7 FIX-SCN12
+        {
+            static std::vector<RdCasterRange> s_casterScratch;
+            s_casterScratch.clear();
+            const bool idx32 = rdIdx32On();
+            uint32_t cachedCamHash = 0u;
+            bool hasCachedCam = false;
+            bool cachedCamOk = false;
+            float cachedWorldFromClip[16]{};
+            bool anyFlagged = false; // FIX-SCN14
+            bool anyKnownCam = false; // FIX-SCN14
+            for (const RdDrawBatch &db : g_rdGpu.drawBatches)
+            {
+                if (db.batch.caster != 1u || db.batch.count == 0u)
+                    continue;
+                if (hasChosenCam && db.batch.camHash != chosenCamHash) // FIX-SCN21: drop stale major-camera casters
+                {
+                    bool staleMajor = false;
+                    for (const CamVote &v : s_camVotes)
+                    {
+                        if (v.hash == db.batch.camHash)
+                        {
+                            staleMajor = (v.sum * 2ull >= camMaxSum);
+                            break;
+                        }
+                    }
+                    if (staleMajor)
+                        continue;
+                }
+                const uint32_t bTris = db.batch.count / 3u; // FIX-SCN19
+                flashTotalCasterTris += bTris;
+                if (bTris > flashLargestCasterTris ||
+                    (bTris == flashLargestCasterTris && db.batch.casterBbox > flashLargestCasterBbox))
+                {
+                    flashLargestCasterTris = bTris;
+                    flashLargestCasterBbox = db.batch.casterBbox;
+                }
+                anyFlagged = true; // FIX-SCN14
+                const RdGpuSlot &slot = g_rdGpu.slots[db.slotIdx];
+                if (slot.vbo == 0u || slot.ebo == 0u)
+                    continue;
+                if (!hasCachedCam || db.batch.camHash != cachedCamHash)
+                {
+                    cachedCamHash = db.batch.camHash;
+                    hasCachedCam = true;
+                    cachedCamOk = ps2xSceneryLookupCamera(cachedCamHash, cachedWorldFromClip);
+                }
+                if (!cachedCamOk)
+                    continue;
+                anyKnownCam = true; // FIX-SCN14
+                if (!s_casterScratch.empty())
+                {
+                    RdCasterRange &prev = s_casterScratch.back();
+                    if (prev.vbo == slot.vbo && prev.ebo == slot.ebo &&
+                        prev.baseVertex == db.batch.baseVertex && prev.idx32 == idx32 &&
+                        prev.camHash == db.batch.camHash &&
+                        std::memcmp(prev.worldFromClip, cachedWorldFromClip, 64u) == 0 &&
+                        prev.first + prev.count == db.batch.first)
+                    {
+                        prev.count += db.batch.count;
+                        continue;
+                    }
+                }
+                RdCasterRange r{};
+                r.vbo = slot.vbo;
+                r.ebo = slot.ebo;
+                r.first = db.batch.first;
+                r.count = db.batch.count;
+                r.baseVertex = db.batch.baseVertex;
+                r.idx32 = idx32;
+                r.camHash = db.batch.camHash;
+                std::memcpy(r.worldFromClip, cachedWorldFromClip, 64u);
+                s_casterScratch.push_back(r);
+            }
+            ps2xScenerySetCasters(s_casterScratch.data(), s_casterScratch.size(), !anyFlagged, anyFlagged && !anyKnownCam); // FIX-SCN14
+        }
+        else
+        {
+            ps2xScenerySetCasters(nullptr, 0u, true, false); // FIX-SCN14
+        }
+        if ((ps2xEnhanceOn() || ps2xEnhanceFgInputsOn()) && !g_rdGpu.drawBatches.empty()) // FEAT-ENH1 FEAT-FSR1 FEAT-FSR2 FIX-SCN13
+        {
+            RdEnhanceFrame f;
+            f.vpScaleZ = g_rdGpu.vpScaleZ;
+            f.vpOffsetZ = g_rdGpu.vpOffsetZ;
+            std::memcpy(f.camera, g_rdGpu.camera, sizeof(f.camera));
+            f.cameraValid = g_rdGpu.cameraValid;
+            f.newComposition = usedNewComposition;
+
+            if (hasChosenCam) // FIX-SCN21
+            {
+                float bestCam[16]{};
+                if (ps2xSceneryLookupLeanCamera(chosenCamHash, bestCam))
+                {
+                    const bool mismatched = !g_rdGpu.cameraValid || (std::memcmp(bestCam, g_rdGpu.camera, sizeof(bestCam)) != 0);
+                    std::memcpy(f.camera, bestCam, sizeof(f.camera));
+                    f.cameraValid = true;
+                    ps2xSceneryNoteCamFix(mismatched, false);
+                }
+                else
+                {
+                    ps2xSceneryNoteCamFix(false, true);
+                }
+            }
+            ps2xScenerySetFlashInputs(flashTotalCasterTris, flashLargestCasterTris, flashLargestCasterBbox,
+                                      flashDistinctCams, flashTop1Sum, flashTop2Sum); // FIX-SCN19
+            ps2xEnhanceApply(f);
+        }
         draw2dUntil(0u, true); // FEAT-RD8
         if (drawProfOn) // PROBE-FG5
             g_fg5Prof.other2DTicks += (fg5QpcNow() - fg5Tail2dT0);
