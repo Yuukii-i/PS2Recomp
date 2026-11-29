@@ -15,6 +15,7 @@
 #include <vulkan/vulkan.h>
 
 #include "../render/rd_enhance.h" // FEAT-FSR2
+#include "../dev/free_cam.h" // FEAT-FREECAM
 
 #if defined(PS2X_HAS_IMGUI) // DBG1
 #include "imgui.h"
@@ -54,6 +55,7 @@ void ps2xSdlImGuiNewFrame();
 void ps2xSdlImGuiEndFrame();
 void ps2xSdlImGuiShutdown();
 bool ps2xSdlImGuiWantsKeyboard();
+bool ps2xSdlImGuiWantsMouse(); // FEAT-FREECAM
 bool ps2xSdlKeyPressedEdge(int sdlScancode);
 #if defined(PS2X_HAS_IMGUI) // DBG1
 bool ps2xSdlImGuiRecord(VkCommandBuffer cb, VkImage swapImage, VkImageView swapView, uint32_t w, uint32_t h);
@@ -1505,11 +1507,32 @@ namespace // FIX-RDG4Q
                 {
                     g_ps2xF1Pressed = true;
                 }
+                if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat && ev.key.scancode == SDL_SCANCODE_F2 && !ps2xSdlImGuiWantsKeyboard()) // FEAT-FREECAM
+                {
+                    ps2xFreeCamToggle();
+                }
                 if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat) // PROBE-AN1b
                 {
                     an1F9 = an1F9 || ev.key.scancode == SDL_SCANCODE_F9;
                     an1F10 = an1F10 || ev.key.scancode == SDL_SCANCODE_F10;
                 } // PROBE-AN1b
+                break;
+            case SDL_EVENT_MOUSE_BUTTON_DOWN: // FEAT-FREECAM
+            case SDL_EVENT_MOUSE_BUTTON_UP:
+                if (ev.button.button == SDL_BUTTON_RIGHT)
+                {
+                    const bool down = (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN);
+                    if (!down || !ps2xSdlImGuiWantsMouse())
+                        ps2xFreeCamSetRmb(down);
+                }
+                break;
+            case SDL_EVENT_MOUSE_MOTION: // FEAT-FREECAM
+                if (ps2xFreeCamActive() && !ps2xSdlImGuiWantsMouse())
+                    ps2xFreeCamAddMouseDelta(ev.motion.xrel, ev.motion.yrel);
+                break;
+            case SDL_EVENT_MOUSE_WHEEL: // FEAT-FREECAM
+                if (ps2xFreeCamActive() && !ps2xSdlImGuiWantsMouse())
+                    ps2xFreeCamAddWheel(ev.wheel.y);
                 break;
             case SDL_EVENT_GAMEPAD_ADDED:
                 if (!g_sdl.gamepad)
@@ -1539,6 +1562,32 @@ namespace // FIX-RDG4Q
         g_sdlLastPoll = std::chrono::steady_clock::now();
         g_sdlHasPolled = true;
         checkF11FullscreenToggle(); // FIX-R1
+        if (ps2xFreeCamEnabled()) // FEAT-FREECAM
+        {
+            if (ps2xFreeCamActive() && !ps2xSdlImGuiWantsKeyboard())
+            {
+                const bool w = g_sdl.keys[SDL_SCANCODE_W].load(std::memory_order_relaxed);
+                const bool s = g_sdl.keys[SDL_SCANCODE_S].load(std::memory_order_relaxed);
+                const bool a = g_sdl.keys[SDL_SCANCODE_A].load(std::memory_order_relaxed);
+                const bool d = g_sdl.keys[SDL_SCANCODE_D].load(std::memory_order_relaxed);
+                const bool q = g_sdl.keys[SDL_SCANCODE_Q].load(std::memory_order_relaxed);
+                const bool e = g_sdl.keys[SDL_SCANCODE_E].load(std::memory_order_relaxed);
+                const bool sh = g_sdl.keys[SDL_SCANCODE_LSHIFT].load(std::memory_order_relaxed) ||
+                                g_sdl.keys[SDL_SCANCODE_RSHIFT].load(std::memory_order_relaxed);
+                ps2xFreeCamSetKeys(w, s, a, d, q, e, sh);
+            }
+            else
+            {
+                ps2xFreeCamSetKeys(false, false, false, false, false, false, false);
+            }
+            static bool s_fcRelMouse = false;
+            const bool wantRel = ps2xFreeCamWantsRelativeMouse() && !ps2xSdlImGuiWantsMouse();
+            if (wantRel != s_fcRelMouse && g_sdl.window)
+            {
+                SDL_SetWindowRelativeMouseMode(g_sdl.window, wantRel);
+                s_fcRelMouse = wantRel;
+            }
+        }
     }
 
     // FIX-R1: toggle borderless fullscreen on F11 key edge
@@ -2496,12 +2545,19 @@ bool ps2xSdlImGuiWantsKeyboard()
         return false;
     return ImGui::GetIO().WantCaptureKeyboard;
 }
+bool ps2xSdlImGuiWantsMouse() // FEAT-FREECAM
+{
+    if (!g_sdl.imguiInitialized || !ImGui::GetCurrentContext())
+        return false;
+    return ImGui::GetIO().WantCaptureMouse;
+}
 #else // FIX-DBG1C
 bool ps2xSdlImGuiInit() { return false; }
 void ps2xSdlImGuiNewFrame() {}
 void ps2xSdlImGuiEndFrame() {}
 void ps2xSdlImGuiShutdown() {}
 bool ps2xSdlImGuiWantsKeyboard() { return false; }
+bool ps2xSdlImGuiWantsMouse() { return false; } // FEAT-FREECAM
 #endif // DBG1
 
 bool ps2xSdlKeyPressedEdge(int sdlScancode) // FIX-DBG1C

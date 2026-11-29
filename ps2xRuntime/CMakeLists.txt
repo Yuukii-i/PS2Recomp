@@ -427,6 +427,7 @@ add_library(ps2_runtime STATIC
     src/lib/probe_prof.cpp
     src/lib/decomp/ee_gfx_decomp.cpp # DECOMP-BM
     src/lib/dev/dev_console.cpp # FEAT-DF
+    src/lib/dev/free_cam.cpp # FEAT-FREECAM
     src/lib/render/rd_view.cpp # FEAT-RD1
     src/lib/render/rd_enhance_profile.cpp # FEAT-ENH3
     src/lib/render/rd_scenery_decode.cpp # FEAT-SCN1

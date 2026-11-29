@@ -3,6 +3,7 @@
 #include "ps2_runtime_macros.h"
 #include "ps2_log.h"
 #include "runtime/ee_scheduler.h"
+#include "dev/free_cam.h" // FEAT-FREECAM
 
 #include <atomic> // FIX-WS3
 #include <unordered_set>
@@ -2507,6 +2508,14 @@ namespace
         if (!vkActive)
         {
             ImGui::EndDisabled();
+        }
+        if (ps2xFreeCamEnabled()) // FEAT-FREECAM
+        {
+            ImGui::SeparatorText("Free camera (F2)");
+            const Ps2FreeCamInfo fc = ps2xFreeCamGetInfo();
+            ImGui::Text("State: %s", fc.active ? "ON" : "OFF");
+            ImGui::Text("Pos: %.1f, %.1f, %.1f", fc.pos[0], fc.pos[1], fc.pos[2]);
+            ImGui::Text("Speed: %.0f", fc.speed);
         }
         if (ps2xEnhanceOn()) // FEAT-ENH3
         {

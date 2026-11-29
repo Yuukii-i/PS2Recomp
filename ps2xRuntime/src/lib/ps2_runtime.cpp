@@ -7,6 +7,7 @@ extern bool g_ps2Ft2On; extern "C" void ps2_ft2_ev(uint32_t type, uint64_t arg);
 #endif
 #include "render/rd_enhance.h" // FEAT-ENH3
 #include "render/rd_scenery.h" // FEAT-SCN1
+#include "dev/free_cam.h" // FEAT-FREECAM
 #include "ps2_runtime.h"
 void ps2xAn1DumpAll(); // PROBE-AN1c
 extern void ps2xEeGfxDecompInstall(PS2Runtime &); // DECOMP-BM
@@ -2925,6 +2926,7 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
     }
 
     ps2xEeGfxDecompInstall(*this); // DECOMP-BM
+    ps2xFreeCamInstall(*this); // FEAT-FREECAM
 
     // FEAT-SCN5: skip game's drawn shadow overlays while our scenery shadows are active
     {
