@@ -41,6 +41,8 @@ layout(std140, set = 0, binding = 6) uniform Settings {
     mat4 uCharFarFromWorld; // FIX-SCN16
     vec4 uCharFarScenery;   // FIX-SCN16: x=avail, y=texelUv, z=halfExtent, w=depthSpan
     vec4 uEnhExtra;         // FIX-SCN16 FIX-SCN22: x=shadowBias, y=debugView6 (0/1), z=useShadowHist (0/1)
+    vec4 uLightSun;         // FEAT-LIGHT1: rgb, w = strength (0 when off)
+    vec4 uLightShade;       // FEAT-LIGHT1
 };
 
 layout(set = 0, binding = 7) uniform sampler2DShadow uSunMap; // FEAT-SCN4
@@ -510,16 +512,28 @@ void main()
 
     vec3 color = source.rgb;
     float shade = 1.0;
+    float vShadow = 1.0; // FEAT-LIGHT1
+    vec3 nSurf = vec3(0.0, 1.0, 0.0); // FEAT-LIGHT1
 
     if (!s.sky && (uAo.x > 0.0 || uShadow.x > 0.0))
     {
         vec3 n = normalAt(s, p);
+        nSurf = n; // FEAT-LIGHT1
         float error = depthError(s, p);
         if (uAo.x > 0.0)
             shade *= ambientOcclusion(s, n, p, error);
         if (uShadow.x > 0.0)
-            shade *= (uScenery.x > 0.5) ? min(sceneryShadow(s, n), charShadow(s, n)) : sunShadow(s, n, error); // FEAT-SCN4 FEAT-SCN10
+        {
+            vShadow = (uScenery.x > 0.5) ? min(sceneryShadow(s, n), charShadow(s, n)) : sunShadow(s, n, error); // FEAT-SCN4 FEAT-SCN10
+            shade *= vShadow;
+        }
         color *= shade;
+    }
+
+    if (!s.sky && uLightSun.w > 0.0 && uShadow.x > 0.0 && uScenery.x > 0.5 && uSunDir.w > 0.5) // FEAT-LIGHT1
+    {
+        float lit = clamp((vShadow - (1.0 - uShadow.x)) / uShadow.x, 0.0, 1.0) * smoothstep(0.0, 0.35, dot(nSurf, uSunDir.xyz));
+        color *= mix(vec3(1.0), mix(uLightShade.rgb, uLightSun.rgb, lit), uLightSun.w);
     }
 
     float fog = uFogColor.a > 0.0 ? fogAmount(s) : 0.0;

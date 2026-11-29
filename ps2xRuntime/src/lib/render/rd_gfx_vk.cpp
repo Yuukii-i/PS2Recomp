@@ -26,6 +26,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <mutex> // FEAT-LIGHT1
 #include <unordered_map>
 #include <vector>
 
@@ -4164,6 +4165,13 @@ void ps2xRdSunApplyAlphaForce() // PROBE-SUN
 {
     if (rdgfx_vk::active())
         rdgfx_vk::sunApplyAlpha(true);
+}
+
+bool ps2xRdSunLastDir(float outDir[3], float outCam[3]) // FEAT-LIGHT1
+{
+    if (!rdgfx_vk::active())
+        return false;
+    return rdgfx_vk::sunGetLastDir(outDir, outCam);
 }
 
 #endif // PS2X_HAS_SDL3

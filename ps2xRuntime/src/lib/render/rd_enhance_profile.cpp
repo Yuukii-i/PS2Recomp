@@ -86,6 +86,12 @@ static const FieldAccessor kFields[] = {
     SETTING_FIELD("shadows.length", ValueType::Float, shadows.length),
     SETTING_FIELD("shadows.softness", ValueType::Float, shadows.softness),
 
+    // FEAT-LIGHT1: light tint
+    SETTING_FIELD("light.on", ValueType::Bool, light.on),
+    SETTING_FIELD("light.strength", ValueType::Float, light.strength),
+    SETTING_FIELD("light.sun", ValueType::Float3, light.sun),
+    SETTING_FIELD("light.shade", ValueType::Float3, light.shade),
+
     // Sun / Ambient
     SETTING_FIELD("sun.dir", ValueType::Float3, sunDir),
     SETTING_FIELD("sun.color", ValueType::Float3, sunColor),

@@ -51,8 +51,10 @@ struct EnhFxUniforms // FEAT-ENH4: std140, matches shaders/fx_effects.frag
     float charFarFromWorld[16]; // FIX-SCN16: column-major
     float charFarScenery[4];    // FIX-SCN16: x=avail, y=texelUv, z=halfExtent, w=depthSpan
     float enhExtra[4];          // FIX-SCN16 FIX-SCN22: x=shadowBias, y=debugView6 (0/1), z=useShadowHist (0/1)
+    float lightSun[4];          // FEAT-LIGHT1: rgb, w = strength (0 when off)
+    float lightShade[4];        // FEAT-LIGHT1: rgb
 };
-static_assert(sizeof(EnhFxUniforms) == (6 * 16 + 20 * 4) * sizeof(float), "std140 layout"); // FEAT-ENH4 FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16
+static_assert(sizeof(EnhFxUniforms) == (6 * 16 + 22 * 4) * sizeof(float), "std140 layout"); // FEAT-ENH4 FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FEAT-LIGHT1
 
 struct EnhShistUniforms // FIX-SCN22: std140, matches shaders/fx_shist.frag
 {
@@ -351,8 +353,15 @@ struct EnhSunState // FIX-SUN1: 1x1 sky-visibility average + alpha-only viewport
     VkPipeline applyPipeline = VK_NULL_HANDLE;
     VkDescriptorPool applyDescPool = VK_NULL_HANDLE;
     VkDescriptorSet applySet = VK_NULL_HANDLE;
+    double worldFromNdc[4][4] = {}; // FEAT-LIGHT1
+    float camPos[3] = {};           // FEAT-LIGHT1
+    bool hasFrameMat = false;       // FEAT-LIGHT1
 };
 EnhSunState s_sun;
+std::mutex s_sunDirMutex; // FEAT-LIGHT1
+bool s_sunHasLastDir = false; // FEAT-LIGHT1
+float s_sunLastDir[3]{}; // FEAT-LIGHT1
+float s_sunLastCam[3]{}; // FEAT-LIGHT1
 
 void enhDestroySunFlare() // FIX-SUN1
 {
@@ -1498,6 +1507,12 @@ bool enhBuildFxUniforms(const RdEnhanceFrame &frame, const RdEnhanceSettings &s,
     u.grade[1] = s.grade.exposure;
     u.grade[2] = s.grade.contrast;
     u.grade[3] = s.grade.saturation;
+    for (int i = 0; i < 3; ++i) // FEAT-LIGHT1
+    {
+        u.lightSun[i] = s.light.sun[i];
+        u.lightShade[i] = s.light.shade[i];
+    }
+    u.lightSun[3] = s.light.on ? s.light.strength : 0.0f; // FEAT-LIGHT1
     return true;
 }
 
@@ -2323,6 +2338,20 @@ void enhFsrFrame(const RdEnhanceFrame &frame, bool motionValid)
 
 void enhanceApply(const RdEnhanceFrame &frame)
 {
+    { // FEAT-LIGHT1: cache this frame's worldFromNdc for game-sun direction unprojection
+        double m[4][4], inv[4][4];
+        if (enhBuildMatrices(frame, m, inv) && std::fabs(inv[3][2]) > 0.0)
+        {
+            std::memcpy(s_sun.worldFromNdc, inv, sizeof(inv));
+            for (int i = 0; i < 3; ++i)
+                s_sun.camPos[i] = static_cast<float>(inv[i][2] / inv[3][2]);
+            s_sun.hasFrameMat = std::isfinite(s_sun.camPos[0]) && std::isfinite(s_sun.camPos[1]) && std::isfinite(s_sun.camPos[2]);
+        }
+        else
+        {
+            s_sun.hasFrameMat = false;
+        }
+    }
     ::ps2xFsrVkCount(kRdFsrHook); // FEAT-FSR2
     if (!s_vk.initialized || !s_vk.frameActive || s_vk.cmd == VK_NULL_HANDLE || s_vk.firstPassInFrame)
     {
@@ -2486,6 +2515,54 @@ void sunSampleRect(float x0, float y0, float x1, float y1, float fbW, float fbH)
 {
     if (!s_vk.initialized || !s_vk.frameActive || s_vk.cmd == VK_NULL_HANDLE || fbW <= 0.0f || fbH <= 0.0f)
         return;
+
+    if (s_sun.hasFrameMat && s_vk.vpW > 0 && s_vk.vpH > 0) // FEAT-LIGHT1: unproject sun rect centre -> world direction
+    {
+        const float cxGame = 0.5f * (x0 + x1);
+        const float cyGame = 0.5f * (y0 + y1);
+        const float thS = static_cast<float>(s_vk.targetH);
+        const float vpTopYS = thS - static_cast<float>(s_vk.vpY + s_vk.vpH);
+        const float px = static_cast<float>(s_vk.vpX) + (cxGame / fbW) * static_cast<float>(s_vk.vpW);
+        const float py = vpTopYS + (cyGame / fbH) * static_cast<float>(s_vk.vpH);
+        const float vpX0 = (s_vk.enh3dViewport.width >= 1.0f) ? s_vk.enh3dViewport.x : static_cast<float>(s_vk.vpX);
+        const float vpY0 = (s_vk.enh3dViewport.width >= 1.0f) ? s_vk.enh3dViewport.y : vpTopYS;
+        const float vpW0 = (s_vk.enh3dViewport.width >= 1.0f) ? s_vk.enh3dViewport.width : static_cast<float>(s_vk.vpW);
+        const float vpH0 = (s_vk.enh3dViewport.height >= 1.0f) ? s_vk.enh3dViewport.height : static_cast<float>(s_vk.vpH);
+        const double ndcX = (static_cast<double>(px - vpX0) / static_cast<double>(vpW0)) * 2.0 - 1.0;
+        const double ndcY = (static_cast<double>(py - vpY0) / static_cast<double>(vpH0)) * 2.0 - 1.0;
+        auto unproj = [&](double d, double out[3]) -> bool {
+            double h[4]{};
+            for (int r = 0; r < 4; ++r)
+                h[r] = s_sun.worldFromNdc[r][0] * ndcX + s_sun.worldFromNdc[r][1] * ndcY +
+                       s_sun.worldFromNdc[r][2] * d + s_sun.worldFromNdc[r][3];
+            if (!(std::fabs(h[3]) > 1e-12))
+                return false;
+            out[0] = h[0] / h[3];
+            out[1] = h[1] / h[3];
+            out[2] = h[2] / h[3];
+            return std::isfinite(out[0]) && std::isfinite(out[1]) && std::isfinite(out[2]);
+        };
+        double pNear[3]{}, pFar[3]{};
+        if (unproj(0.2, pNear) && unproj(0.8, pFar))
+        {
+            const double dx = pFar[0] - pNear[0];
+            const double dy = pFar[1] - pNear[1];
+            const double dz = pFar[2] - pNear[2];
+            const double len = std::sqrt(dx * dx + dy * dy + dz * dz);
+            if (len > 1e-9)
+            {
+                std::lock_guard<std::mutex> lock(s_sunDirMutex);
+                s_sunLastDir[0] = static_cast<float>(dx / len);
+                s_sunLastDir[1] = static_cast<float>(dy / len);
+                s_sunLastDir[2] = static_cast<float>(dz / len);
+                s_sunLastCam[0] = s_sun.camPos[0];
+                s_sunLastCam[1] = s_sun.camPos[1];
+                s_sunLastCam[2] = s_sun.camPos[2];
+                s_sunHasLastDir = true;
+            }
+        }
+    }
+
     if (!enhEnsureSunFlare())
         return;
 
@@ -2616,4 +2693,24 @@ void sunApplyAlpha(bool force = false) // FIX-SUN1 // PROBE-SUN
     invalidateCommandBufferState();
     s_vk.curAtInvert = savedAtInvert;
     s_sun.visReady = false;
+}
+
+bool sunGetLastDir(float outDir[3], float outCam[3]) // FEAT-LIGHT1
+{
+    std::lock_guard<std::mutex> lock(s_sunDirMutex);
+    if (!s_sunHasLastDir)
+        return false;
+    if (outDir)
+    {
+        outDir[0] = s_sunLastDir[0];
+        outDir[1] = s_sunLastDir[1];
+        outDir[2] = s_sunLastDir[2];
+    }
+    if (outCam)
+    {
+        outCam[0] = s_sunLastCam[0];
+        outCam[1] = s_sunLastCam[1];
+        outCam[2] = s_sunLastCam[2];
+    }
+    return true;
 }

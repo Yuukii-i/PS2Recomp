@@ -37,6 +37,7 @@ void setFog(float, float, float, float);
 // FEAT-ENH1: no-op fallback for non-Vulkan builds
 void ps2xEnhanceApply(const RdEnhanceFrame &frame) { (void)frame; }
 bool ps2xEnhanceFgImages(RdEnhanceFgImages &out) { out = RdEnhanceFgImages{}; return false; } // FEAT-FSR1
+bool ps2xRdSunLastDir(float outDir[3], float outCam[3]) { (void)outDir; (void)outCam; return false; } // FEAT-LIGHT1
 #endif
 
 // PROBE-PACE2
@@ -5678,8 +5679,18 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                         {
                             s_sunHasLog = true;
                             s_sunLast = nowS;
-                            ps2xSafeLog("[sun] seen=%u applied=%u rect=%.0f,%.0f-%.0f,%.0f\n",
-                                        s_sunSeen, s_sunApplied, sunStep2Rect[0], sunStep2Rect[1], sunStep2Rect[2], sunStep2Rect[3]);
+                            float dir[3]{}, cam[3]{}; // FEAT-LIGHT1
+                            if (ps2xRdSunLastDir(dir, cam))
+                            {
+                                ps2xSafeLog("[sun] seen=%u applied=%u rect=%.0f,%.0f-%.0f,%.0f dir=%.3f,%.3f,%.3f cam=%.1f,%.1f,%.1f\n",
+                                            s_sunSeen, s_sunApplied, sunStep2Rect[0], sunStep2Rect[1], sunStep2Rect[2], sunStep2Rect[3],
+                                            dir[0], dir[1], dir[2], cam[0], cam[1], cam[2]);
+                            }
+                            else
+                            {
+                                ps2xSafeLog("[sun] seen=%u applied=%u rect=%.0f,%.0f-%.0f,%.0f dir=none cam=none\n",
+                                            s_sunSeen, s_sunApplied, sunStep2Rect[0], sunStep2Rect[1], sunStep2Rect[2], sunStep2Rect[3]);
+                            }
                         }
                         ++i2d;
                         continue;

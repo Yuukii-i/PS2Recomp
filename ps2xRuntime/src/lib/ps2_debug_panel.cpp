@@ -2343,6 +2343,31 @@ namespace
             changed |= ImGui::SliderFloat3("Direction", s.sunDir, -1.0f, 1.0f);
             color("Color", s.sunColor);
             color("Ambient", s.ambient);
+            float gameSunDir[3]{}; // FEAT-LIGHT1
+            if (ps2xRdSunLastDir(gameSunDir))
+            {
+                ImGui::Text("Game sun: %.3f, %.3f, %.3f", gameSunDir[0], gameSunDir[1], gameSunDir[2]);
+                if (ImGui::Button("Point shadows at the game's sun"))
+                {
+                    s.sunDir[0] = gameSunDir[0];
+                    s.sunDir[1] = gameSunDir[1];
+                    s.sunDir[2] = gameSunDir[2];
+                    changed = true;
+                }
+            }
+            else
+            {
+                ImGui::TextUnformatted("Game sun: not seen yet");
+            }
+        }
+        ImGui::PopID();
+
+        if (group("Sunlight")) // FEAT-LIGHT1
+        {
+            changed |= ImGui::Checkbox("On", &s.light.on);
+            slider("Strength", s.light.strength, 0.0f, 1.0f);
+            changed |= ImGui::SliderFloat3("Sun", s.light.sun, 0.5f, 1.5f);
+            changed |= ImGui::SliderFloat3("Shade", s.light.shade, 0.5f, 1.5f);
         }
         ImGui::PopID();
 

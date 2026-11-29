@@ -70,6 +70,14 @@ struct RdEnhanceSettings {
         float softness = 0.5f;
     } shadows;
 
+    // FEAT-LIGHT1
+    struct Light {
+        bool on = false;
+        float strength = 0.0f;
+        float sun[3] = {1.12f, 1.05f, 0.92f};
+        float shade[3] = {0.86f, 0.92f, 1.06f};
+    } light;
+
     float sunDir[3] = {0.0f, 1.0f, 0.0f};
     float sunColor[3] = {1.0f, 1.0f, 1.0f};
     float ambient[3] = {0.2f, 0.2f, 0.2f};
@@ -80,6 +88,7 @@ void ps2xEnhanceSetOn(bool);
 int ps2xEnhanceDebugView(); // FEAT-ENH2: 0 none, 1 depth, 2 grid, 3 motion (FEAT-FSR1)
 void ps2xEnhanceSetDebugView(int); // FEAT-ENH2
 void ps2xEnhanceApply(const RdEnhanceFrame &frame);
+bool ps2xRdSunLastDir(float outDir[3], float outCam[3] = nullptr); // FEAT-LIGHT1
 
 // FEAT-ENH3
 void ps2xEnhanceProfileTick(const uint8_t *rdram);
