@@ -24,6 +24,8 @@ struct RdSceneryVkState {
     uint64_t uploadedGen = 0;
 
     std::vector<RdSceneryRetiredBuf> retired;
+    uint32_t lastTickCurFrame = UINT32_MAX; // FEAT-SCN5
+    VkCommandBuffer lastTickCmd = VK_NULL_HANDLE; // FEAT-SCN5
 
     // FEAT-SCN4: sun shadow map
     VkImage sunDepthImage = VK_NULL_HANDLE;
@@ -67,6 +69,11 @@ void sceneryDestroyBuffer(BufferCopy &b)
 
 void sceneryTickRetired()
 {
+    if (s_vk.curFrame == s_scn.lastTickCurFrame && s_vk.cmd == s_scn.lastTickCmd) // FEAT-SCN5: count each real frame once
+        return;
+    s_scn.lastTickCurFrame = s_vk.curFrame; // FEAT-SCN5
+    s_scn.lastTickCmd = s_vk.cmd; // FEAT-SCN5
+
     for (size_t i = 0; i < s_scn.retired.size();)
     {
         if (s_scn.retired[i].framesLeft > 0)
@@ -830,6 +837,8 @@ void sceneryDestroy()
     for (RdSceneryRetiredBuf &rb : s_scn.retired)
         sceneryDestroyBuffer(rb.buf);
     s_scn.retired.clear();
+    s_scn.lastTickCurFrame = UINT32_MAX; // FEAT-SCN5
+    s_scn.lastTickCmd = VK_NULL_HANDLE; // FEAT-SCN5
     s_scn.vertexCount = 0;
     s_scn.indexCount = 0;
     s_scn.triIndexCount = 0; // FEAT-SCN4

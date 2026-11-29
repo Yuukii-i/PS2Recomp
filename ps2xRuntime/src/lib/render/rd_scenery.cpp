@@ -2,9 +2,11 @@
 #include "rd_scenery.h"
 #include "rd_enhance.h"
 
+#include <algorithm> // FEAT-SCN5
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib> // FEAT-SCN5
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -31,7 +33,29 @@ std::string s_publishedStage; // FEAT-SCN2
 std::string s_liveStage; // FEAT-SCN2
 uint64_t s_generation = 0;
 
+constexpr size_t kMaxShadowModels = 64u; // FEAT-SCN5
+std::atomic<uint32_t> s_shadowModels[kMaxShadowModels]{}; // FEAT-SCN5
+std::atomic<size_t> s_shadowModelCount{0}; // FEAT-SCN5
+std::atomic<bool> s_keepGameShadows{[]() { // FEAT-SCN5
+    const char *e = std::getenv("PS2X_ENH_KEEP_GAME_SHADOWS");
+    return e && std::strcmp(e, "1") == 0;
+}()};
+
+void clearShadowModels() { // FEAT-SCN5
+    s_shadowModelCount.store(0u, std::memory_order_release);
+}
+
+void publishShadowModels(const std::vector<uint32_t> &models) { // FEAT-SCN5
+    s_shadowModelCount.store(0u, std::memory_order_release);
+    const size_t n = std::min(models.size(), kMaxShadowModels);
+    for (size_t i = 0; i < n; ++i) {
+        s_shadowModels[i].store(models[i], std::memory_order_relaxed);
+    }
+    s_shadowModelCount.store(n, std::memory_order_release);
+}
+
 void dropPublishedLocked() {
+    clearShadowModels(); // FEAT-SCN5
     if (s_published) {
         s_published.reset();
         s_publishedStage.clear();
@@ -138,9 +162,11 @@ void workerLoop() {
                 s_generation++;
                 publishedLayoutHash = decoded->layoutHash;
                 publishedMatrixHash = decoded->matrixHash;
+                publishShadowModels(decoded->shadowModels); // FEAT-SCN5
                 if (isNewLayout) {
                     ps2xSafeLog("[scenery] stage=%s pieces=%zu triangles=%zu ms=%.1f\n",
                                 stage.c_str(), decoded->pieces.size(), decoded->triangleCount(), ms);
+                    ps2xSafeLog("[scenery] overlays=%zu\n", decoded->shadowModels.size()); // FEAT-SCN5
                 }
             }
         }
@@ -196,4 +222,23 @@ void ps2xSceneryShutdown() {
         toJoin.join();
     }
     dropPublished();
+}
+
+bool ps2xSceneryIsShadowModel(uint32_t model) { // FEAT-SCN5
+    if (model == 0u) return false;
+    const size_t n = s_shadowModelCount.load(std::memory_order_acquire);
+    for (size_t i = 0; i < n; ++i) {
+        if (s_shadowModels[i].load(std::memory_order_relaxed) == model) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ps2xSceneryKeepGameShadows() { // FEAT-SCN5
+    return s_keepGameShadows.load(std::memory_order_relaxed);
+}
+
+void ps2xScenerySetKeepGameShadows(bool keep) { // FEAT-SCN5
+    s_keepGameShadows.store(keep, std::memory_order_relaxed);
 }

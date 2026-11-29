@@ -14,6 +14,7 @@ struct RdSceneryPiece {
 
 struct RdScenery {
     std::vector<RdSceneryPiece> pieces;
+    std::vector<uint32_t> shadowModels; // FEAT-SCN5: "kage" shadow overlay model addresses
     uint64_t layoutHash = 0;   // record addresses + model addresses + triangle counts
     uint64_t matrixHash = 0;   // record matrices
     size_t triangleCount() const;

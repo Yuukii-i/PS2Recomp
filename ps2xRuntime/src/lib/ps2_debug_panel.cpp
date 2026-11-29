@@ -42,6 +42,7 @@ extern void ps2xEnhanceSetOn(bool); // FEAT-ENH1
 extern int ps2xEnhanceDebugView(); // FEAT-ENH2
 extern void ps2xEnhanceSetDebugView(int); // FEAT-ENH2
 #include "render/rd_enhance.h" // FEAT-ENH3
+#include "render/rd_scenery.h" // FEAT-SCN5
 namespace rdgfx_vk
 {
     int getRenderScalePercent();
@@ -2321,6 +2322,9 @@ namespace
             slider("Strength", s.shadows.strength, 0.0f, 1.0f);
             slider("Length", s.shadows.length, 0.0f, 2000.0f);
             slider("Softness", s.shadows.softness, 0.0f, 1.0f);
+            bool keepGameShadows = ps2xSceneryKeepGameShadows(); // FEAT-SCN5
+            if (ImGui::Checkbox("Keep game's drawn shadows", &keepGameShadows)) // FEAT-SCN5
+                ps2xScenerySetKeepGameShadows(keepGameShadows); // FEAT-SCN5
         }
         ImGui::PopID();
 

@@ -2926,6 +2926,44 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
 
     ps2xEeGfxDecompInstall(*this); // DECOMP-BM
 
+    // FEAT-SCN5: skip game's drawn shadow overlays while our scenery shadows are active
+    {
+        static RecompiledFunction s_modelDrawOrig = nullptr;
+        s_modelDrawOrig = lookupFunction(0x003B45E8u);
+        if (s_modelDrawOrig)
+        {
+            registerFunction(0x003B45E8u, [](uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime) {
+                if (ctx->pc == 0x003B45E8u && ps2xSceneryIsShadowModel(GPR_U32(ctx, 5)))
+                {
+                    if (ps2xEnhanceOn() && !ps2xSceneryKeepGameShadows())
+                    {
+                        const RdEnhanceSettings enh = ps2xEnhanceSettings();
+                        const float sunLen2 = enh.sunDir[0] * enh.sunDir[0] +
+                                              enh.sunDir[1] * enh.sunDir[1] +
+                                              enh.sunDir[2] * enh.sunDir[2];
+                        if (enh.shadows.on && enh.shadows.strength > 0.0f && sunLen2 > 1e-8f)
+                        {
+                            static std::atomic<uint32_t> s_skipCount{0};
+                            static std::atomic<int64_t> s_lastLogMs{0};
+                            const uint32_t n = s_skipCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
+                            const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                      std::chrono::steady_clock::now().time_since_epoch())
+                                                      .count();
+                            int64_t prevMs = s_lastLogMs.load(std::memory_order_relaxed);
+                            if (nowMs - prevMs >= 1000 && s_lastLogMs.compare_exchange_strong(prevMs, nowMs))
+                            {
+                                ps2xSafeLog("[scenery] overlay skipped n=%u\n", n);
+                            }
+                            ctx->pc = GPR_U32(ctx, 31);
+                            return;
+                        }
+                    }
+                }
+                s_modelDrawOrig(rdram, ctx, runtime);
+            });
+        }
+    }
+
     // FIX-UI5: tag game UI quads with their layer in PRIM's unused upper bits
     if (const char *uiEnv = std::getenv("PS2X_UI_TAG"); !(uiEnv && uiEnv[0] == '0'))
     {

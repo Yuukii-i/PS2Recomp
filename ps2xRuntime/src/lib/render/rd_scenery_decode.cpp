@@ -63,8 +63,23 @@ struct BatchEntry {
     }
 };
 
+bool hasKageName(const uint8_t *rdram, size_t size, uint32_t namePtr) { // FIX-SCN6
+    if (namePtr < kMinPtr || namePtr >= size) return false;
+    const size_t maxLen = std::min<size_t>(96u, size - namePtr);
+    const uint8_t *p = rdram + namePtr;
+    size_t len = 0;
+    while (len < maxLen && p[len] != '\0') ++len;
+    for (size_t i = 0; i + 4u <= len; ++i) {
+        if (p[i] == 'k' && p[i + 1] == 'a' && p[i + 2] == 'g' && p[i + 3] == 'e') {
+            return true;
+        }
+    }
+    return false;
+}
+
 void walkTree(const uint8_t *rdram, size_t size, uint32_t node, uint32_t depth,
-              std::unordered_set<uint32_t> &seen, std::vector<BatchEntry> &batches, bool &hasSkinned) { // FEAT-SCN4
+              std::unordered_set<uint32_t> &seen, std::vector<BatchEntry> &batches,
+              bool &hasSkinned, uint32_t &matCount, uint32_t &kageMatCount) { // FEAT-SCN4 FIX-SCN6
     if (hasSkinned || depth > 12u || !validPtr(size, node) || seen.size() >= kMaxTreeNodes) return; // FEAT-SCN4
     if (!seen.insert(node).second) return;
 
@@ -83,6 +98,13 @@ void walkTree(const uint8_t *rdram, size_t size, uint32_t node, uint32_t depth,
         hasSkinned = true; // FEAT-SCN4
         return; // FEAT-SCN4
     } // FEAT-SCN4
+
+    if (typ == 0x25u && extra >= kMinPtr && extra < size) { // FIX-SCN6: material node
+        matCount++;
+        if (hasKageName(rdram, size, extra)) {
+            kageMatCount++;
+        }
+    }
 
     if (typ == 0x56u && data != 0 && validPtr(size, data)) {
         uint32_t p = 0, ca = 0, info = 0, cb = 0;
@@ -104,7 +126,7 @@ void walkTree(const uint8_t *rdram, size_t size, uint32_t node, uint32_t depth,
     if (n > 0 && n < 5000u && validPtr(size, kids)) {
         for (uint32_t i = 0; i < n; ++i) {
             if (hasSkinned || seen.size() >= kMaxTreeNodes) break; // FEAT-SCN4
-            walkTree(rdram, size, kids + i * 16u, depth + 1u, seen, batches, hasSkinned); // FEAT-SCN4
+            walkTree(rdram, size, kids + i * 16u, depth + 1u, seen, batches, hasSkinned, matCount, kageMatCount); // FEAT-SCN4 FIX-SCN6
         }
     }
 }
@@ -335,6 +357,7 @@ size_t RdScenery::triangleCount() const {
 
 bool rdSceneryDecode(const uint8_t *rdram, size_t size, RdScenery &out) {
     out.pieces.clear();
+    out.shadowModels.clear(); // FEAT-SCN5
     out.layoutHash = 0;
     out.matrixHash = 0;
     if (!rdram || size < kRecordStart + 0x100u) return false;
@@ -407,8 +430,17 @@ bool rdSceneryDecode(const uint8_t *rdram, size_t size, RdScenery &out) {
         batches.clear();
         seenNodes.clear();
         bool hasSkinned = false; // FEAT-SCN4
-        walkTree(rdram, size, firstModel + 16u, 0u, seenNodes, batches, hasSkinned); // FEAT-SCN4
-        if (hasSkinned || batches.empty()) continue; // FEAT-SCN4
+        uint32_t matCount = 0; // FIX-SCN6
+        uint32_t kageMatCount = 0; // FIX-SCN6
+        walkTree(rdram, size, firstModel + 16u, 0u, seenNodes, batches, hasSkinned, matCount, kageMatCount); // FEAT-SCN4 FIX-SCN6
+        if (hasSkinned) continue; // FEAT-SCN4
+        if (matCount > 0u && kageMatCount == matCount) { // FIX-SCN6: pure shadow overlay
+            if (std::find(out.shadowModels.begin(), out.shadowModels.end(), firstModel) == out.shadowModels.end()) {
+                out.shadowModels.push_back(firstModel);
+            }
+            continue;
+        }
+        if (batches.empty()) continue; // FEAT-SCN4
 
         RdSceneryPiece piece;
         piece.record = b;
@@ -481,6 +513,9 @@ bool rdSceneryDecode(const uint8_t *rdram, size_t size, RdScenery &out) {
     }
 
     if (out.pieces.empty()) return false;
+    for (uint32_t m : out.shadowModels) { // FEAT-SCN5
+        layoutH = fnv1aMix(layoutH, m);
+    }
     out.layoutHash = layoutH;
     out.matrixHash = matrixH;
     return true;
