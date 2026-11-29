@@ -4112,6 +4112,11 @@ uint32_t getLastError() { return 0u; }
 namespace { // FIX-SCN3
 bool sceneryEnsureBuffers(); // FEAT-SCN2
 void sceneryDrawLines(const float clipFromWorld[16]); // FEAT-SCN2
+bool sceneryEnsureSunResources(); // FEAT-SCN4
+bool sceneryUpdateSunMap(const float camPos[3], const float sunDir[3]); // FEAT-SCN4
+void scenerySunUniforms(float sunFromWorld[16], float params[4]); // FEAT-SCN4
+VkImageView scenerySunView(); // FEAT-SCN4
+VkSampler scenerySunSampler(); // FEAT-SCN4
 } // namespace // FIX-SCN3
 #include "rd_enhance_vk.inc" // FEAT-ENH1
 #include "rd_scenery_vk.inc" // FEAT-SCN2

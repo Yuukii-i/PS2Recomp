@@ -64,8 +64,8 @@ struct BatchEntry {
 };
 
 void walkTree(const uint8_t *rdram, size_t size, uint32_t node, uint32_t depth,
-              std::unordered_set<uint32_t> &seen, std::vector<BatchEntry> &batches) {
-    if (depth > 12u || !validPtr(size, node) || seen.size() >= kMaxTreeNodes) return;
+              std::unordered_set<uint32_t> &seen, std::vector<BatchEntry> &batches, bool &hasSkinned) { // FEAT-SCN4
+    if (hasSkinned || depth > 12u || !validPtr(size, node) || seen.size() >= kMaxTreeNodes) return; // FEAT-SCN4
     if (!seen.insert(node).second) return;
 
     uint32_t data = 0, hdr = 0, kids = 0, extra = 0;
@@ -78,6 +78,11 @@ void walkTree(const uint8_t *rdram, size_t size, uint32_t node, uint32_t depth,
 
     const uint32_t typ = (hdr >> 24) & 0x7Fu;
     const uint32_t n = hdr & 0xFFFFFFu;
+
+    if (typ == 0x31u) { // FEAT-SCN4: skinned model (characters/enemies)
+        hasSkinned = true; // FEAT-SCN4
+        return; // FEAT-SCN4
+    } // FEAT-SCN4
 
     if (typ == 0x56u && data != 0 && validPtr(size, data)) {
         uint32_t p = 0, ca = 0, info = 0, cb = 0;
@@ -98,8 +103,8 @@ void walkTree(const uint8_t *rdram, size_t size, uint32_t node, uint32_t depth,
 
     if (n > 0 && n < 5000u && validPtr(size, kids)) {
         for (uint32_t i = 0; i < n; ++i) {
-            if (seen.size() >= kMaxTreeNodes) break;
-            walkTree(rdram, size, kids + i * 16u, depth + 1u, seen, batches);
+            if (hasSkinned || seen.size() >= kMaxTreeNodes) break; // FEAT-SCN4
+            walkTree(rdram, size, kids + i * 16u, depth + 1u, seen, batches, hasSkinned); // FEAT-SCN4
         }
     }
 }
@@ -401,8 +406,9 @@ bool rdSceneryDecode(const uint8_t *rdram, size_t size, RdScenery &out) {
 
         batches.clear();
         seenNodes.clear();
-        walkTree(rdram, size, firstModel + 16u, 0u, seenNodes, batches);
-        if (batches.empty()) continue;
+        bool hasSkinned = false; // FEAT-SCN4
+        walkTree(rdram, size, firstModel + 16u, 0u, seenNodes, batches, hasSkinned); // FEAT-SCN4
+        if (hasSkinned || batches.empty()) continue; // FEAT-SCN4
 
         RdSceneryPiece piece;
         piece.record = b;

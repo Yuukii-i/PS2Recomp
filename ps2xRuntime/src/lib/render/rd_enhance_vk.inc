@@ -42,8 +42,10 @@ struct EnhFxUniforms // FEAT-ENH4: std140, matches shaders/fx_effects.frag
     float bloom[4];    // strength, threshold, radius
     float grade[4];    // strength, exposure, contrast, saturation
     float tint[4];
+    float sunFromWorld[16]; // FEAT-SCN4: column-major
+    float scenery[4];       // FEAT-SCN4: x=available (0/1), y=texel size in map UV
 };
-static_assert(sizeof(EnhFxUniforms) == (2 * 16 + 15 * 4) * sizeof(float), "std140 layout"); // FEAT-ENH4
+static_assert(sizeof(EnhFxUniforms) == (3 * 16 + 16 * 4) * sizeof(float), "std140 layout"); // FEAT-ENH4 FEAT-SCN4
 
 constexpr uint32_t kEnhLevels = 4; // FEAT-ENH4: 1/2, 1/4, 1/8, 1/16
 
@@ -1222,15 +1224,18 @@ bool enhCreateEffects()
             return false;
     }
 
-    // 0: colour copy, 1: depth, 2..5: downsampled colour, 6: settings
+    // 0: colour copy, 1: depth, 2..5: downsampled colour, 6: settings, 7: sun shadow map
     constexpr uint32_t kImages = 2 + kEnhLevels;
-    VkDescriptorSetLayoutBinding bindings[kImages + 1]{};
+    constexpr uint32_t kUboBinding = kImages; // 6
+    constexpr uint32_t kSunBinding = kImages + 1; // 7 FEAT-SCN4
+    VkDescriptorSetLayoutBinding bindings[kImages + 2]{}; // FEAT-SCN4
     for (uint32_t i = 0; i < kImages; ++i)
         bindings[i] = {i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
-    bindings[kImages] = {kImages, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+    bindings[kUboBinding] = {kUboBinding, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+    bindings[kSunBinding] = {kSunBinding, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}; // FEAT-SCN4
     VkDescriptorSetLayoutCreateInfo dslci{};
     dslci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-    dslci.bindingCount = kImages + 1;
+    dslci.bindingCount = kImages + 2; // FEAT-SCN4
     dslci.pBindings = bindings;
     if (vkCreateDescriptorSetLayout(s_vk.device, &dslci, nullptr, &fx.setLayout) != VK_SUCCESS)
         return false;
@@ -1243,7 +1248,7 @@ bool enhCreateEffects()
         return false;
 
     const VkDescriptorPoolSize poolSizes[2] = {
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kImages * s_vk.framesInFlight},
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, (kImages + 1u) * s_vk.framesInFlight}, // FEAT-SCN4
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, s_vk.framesInFlight}};
     VkDescriptorPoolCreateInfo dpci{};
     dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
@@ -1257,7 +1262,7 @@ bool enhCreateEffects()
                                                             rdgfx::TextureWrap::Clamp, rdgfx::TextureWrap::Clamp});
     const VkSampler linear = getOrCreateSampler(SamplerKey{rdgfx::TextureFilter::Linear, rdgfx::TextureFilter::Linear,
                                                            rdgfx::TextureWrap::Clamp, rdgfx::TextureWrap::Clamp});
-    if (nearest == VK_NULL_HANDLE || linear == VK_NULL_HANDLE)
+    if (nearest == VK_NULL_HANDLE || linear == VK_NULL_HANDLE || !sceneryEnsureSunResources()) // FEAT-SCN4
         return false;
 
     fx.ubos.assign(s_vk.framesInFlight, BufferCopy{});
@@ -1281,10 +1286,11 @@ bool enhCreateEffects()
         images[1] = {nearest, s_vk.depthView, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
         for (uint32_t i = 0; i < kEnhLevels; ++i)
             images[2 + i] = {linear, fx.levelView[i], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        const VkDescriptorImageInfo sunImg{scenerySunSampler(), scenerySunView(), VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL}; // FEAT-SCN4
         const VkDescriptorBufferInfo ubo{fx.ubos[f].buffer, 0, sizeof(EnhFxUniforms)};
 
-        VkWriteDescriptorSet writes[kImages + 1]{};
-        for (uint32_t i = 0; i <= kImages; ++i)
+        VkWriteDescriptorSet writes[kImages + 2]{}; // FEAT-SCN4
+        for (uint32_t i = 0; i <= kImages + 1; ++i) // FEAT-SCN4
         {
             writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             writes[i].dstSet = fx.sets[f];
@@ -1295,13 +1301,18 @@ bool enhCreateEffects()
                 writes[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
                 writes[i].pImageInfo = &images[i];
             }
-            else
+            else if (i == kUboBinding)
             {
                 writes[i].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
                 writes[i].pBufferInfo = &ubo;
             }
+            else // FEAT-SCN4
+            {
+                writes[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                writes[i].pImageInfo = &sunImg;
+            }
         }
-        vkUpdateDescriptorSets(s_vk.device, kImages + 1, writes, 0, nullptr);
+        vkUpdateDescriptorSets(s_vk.device, kImages + 2, writes, 0, nullptr); // FEAT-SCN4
     }
 
     // No depth attachment: the depth image is sampled while this pipeline draws.
@@ -1408,6 +1419,20 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa)
         s_loggedStage = stage;
         ps2xSafeLog("[enh] effects on stage=%s\n", stage.c_str());
     }
+
+    if (u.shadow[0] > 0.0f && u.sunDir[3] > 0.5f) // FEAT-SCN4
+        sceneryUpdateSunMap(u.camPos, u.sunDir); // FEAT-SCN4
+    scenerySunUniforms(u.sunFromWorld, u.scenery); // FEAT-SCN4
+
+    const VkDescriptorImageInfo sunImg{scenerySunSampler(), scenerySunView(), VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL}; // FEAT-SCN4
+    VkWriteDescriptorSet sunWrite{}; // FEAT-SCN4
+    sunWrite.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; // FEAT-SCN4
+    sunWrite.dstSet = s_enh.fx.sets[s_vk.curFrame]; // FEAT-SCN4
+    sunWrite.dstBinding = 7; // FEAT-SCN4
+    sunWrite.descriptorCount = 1; // FEAT-SCN4
+    sunWrite.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; // FEAT-SCN4
+    sunWrite.pImageInfo = &sunImg; // FEAT-SCN4
+    vkUpdateDescriptorSets(s_vk.device, 1, &sunWrite, 0, nullptr); // FEAT-SCN4
 
     enhBuildChain();
     enhUploadUniforms(u);

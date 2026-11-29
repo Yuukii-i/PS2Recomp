@@ -2,7 +2,7 @@
 
 // FEAT-ENH4: screen-space effects on the finished world picture.
 // Built twice: plain, and with ENH_MSAA for a multisampled depth image (sample 0).
-// World "up" is -Y (the game's camera up vector).
+// World "up" is +Y (the game's camera up vector). // FEAT-SCN4
 layout(set = 0, binding = 0) uniform sampler2D uColor;
 #ifdef ENH_MSAA
 layout(set = 0, binding = 1) uniform sampler2DMS uDepth;
@@ -32,7 +32,11 @@ layout(std140, set = 0, binding = 6) uniform Settings {
     vec4 uBloom;    // strength, threshold, radius
     vec4 uGrade;    // strength, exposure, contrast, saturation
     vec4 uTint;
+    mat4 uSunFromWorld; // FEAT-SCN4
+    vec4 uScenery;      // FEAT-SCN4: x=available (0/1), y=texel size in map UV
 };
+
+layout(set = 0, binding = 7) uniform sampler2DShadow uSunMap; // FEAT-SCN4
 
 layout(location = 0) out vec4 oColor;
 
@@ -208,13 +212,46 @@ float sunShadow(Surface s, vec3 n, float error)
     return clamp(1.0 - uShadow.x * hit * facing * trust, 0.0, 1.0);
 }
 
+float sceneryShadow(Surface s, vec3 n) // FEAT-SCN4
+{
+    if (uScenery.x < 0.5 || uSunDir.w < 0.5)
+        return 1.0;
+    float facing = smoothstep(0.05, 0.35, dot(n, uSunDir.xyz));
+    if (facing <= 0.0)
+        return 1.0;
+
+    float worldTexel = 2000.0 * uScenery.y;
+    vec3 p = s.world + n * (1.5 * worldTexel);
+    vec4 sc = uSunFromWorld * vec4(p, 1.0);
+    vec2 uv = sc.xy * 0.5 + 0.5;
+    float depth = sc.z - 0.0005;
+    if (uv.x <= 0.0 || uv.x >= 1.0 || uv.y <= 0.0 || uv.y >= 1.0 || depth <= 0.0 || depth >= 1.0)
+        return 1.0;
+
+    float spacing = mix(0.5, 2.5, clamp(uShadow.z, 0.0, 1.0)) * uScenery.y;
+    float lit = 0.0;
+    float wSum = 0.0;
+    for (int dy = -2; dy <= 2; ++dy)
+    {
+        float wy = float(3 - abs(dy));
+        for (int dx = -2; dx <= 2; ++dx)
+        {
+            float w = wy * float(3 - abs(dx));
+            lit += w * texture(uSunMap, vec3(uv + vec2(float(dx), float(dy)) * spacing, depth));
+            wSum += w;
+        }
+    }
+    float occlusion = 1.0 - (lit / wSum);
+    return clamp(1.0 - uShadow.x * occlusion * facing, 0.0, 1.0);
+}
+
 float fogAmount(Surface s)
 {
     if (s.sky)
         return clamp(uFogColor.a * uShafts.x, 0.0, 1.0);
     float byDistance = clamp((s.dist - uFogRange.x) / max(uFogRange.y - uFogRange.x, 1.0), 0.0, 1.0);
     // Full density up to altitude uFogRange.z, thinning above it. Falloff 0: no height term.
-    float above = max(-s.world.y - uFogRange.z, 0.0);
+    float above = max(s.world.y - uFogRange.z, 0.0); // FEAT-SCN4
     float byHeight = exp(-above * max(uFogRange.w, 0.0) * 0.001);
     return clamp(uFogColor.a * byDistance * byHeight, 0.0, 1.0);
 }
@@ -342,7 +379,7 @@ void main()
         if (uAo.x > 0.0)
             shade *= ambientOcclusion(s, n, p, error);
         if (uShadow.x > 0.0)
-            shade *= sunShadow(s, n, error);
+            shade *= (uScenery.x > 0.5) ? sceneryShadow(s, n) : sunShadow(s, n, error); // FEAT-SCN4
         color *= shade;
     }
 
