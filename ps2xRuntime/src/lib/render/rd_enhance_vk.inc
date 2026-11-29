@@ -1474,7 +1474,7 @@ bool enhStage(const RdEnhanceFrame &frame) // FEAT-FSR2: was the body of enhance
     {
         enhDrawWithDepth(s_enh.dbgPipeline, s_enh.dbgPipeLayout, s_enh.sets[s_vk.curFrame], &push, useMsaa);
     }
-    else if (view == 0 && enhApplyEffects(frame, useMsaa)) // FEAT-ENH4
+    else if ((view == 0 || view == 4) && enhApplyEffects(frame, useMsaa)) // FEAT-ENH4 FEAT-SCN2
     {
     }
     else
@@ -1487,6 +1487,20 @@ bool enhStage(const RdEnhanceFrame &frame) // FEAT-FSR2: was the body of enhance
         vkCmdBindDescriptorSets(s_vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_enh.pipeLayout, 0, 1,
                                 &s_enh.sets[s_vk.curFrame], 0, nullptr);
         vkCmdDraw(s_vk.cmd, 3, 1, 0, 0);
+    }
+
+    if (view == 4) // FEAT-SCN2
+    {
+        double clipFromWorld[4][4];
+        double inv[4][4];
+        if (enhBuildMatrices(frame, clipFromWorld, inv))
+        {
+            float colMajor[16];
+            for (int c = 0; c < 4; ++c)
+                for (int r = 0; r < 4; ++r)
+                    colMajor[c * 4 + r] = static_cast<float>(clipFromWorld[r][c]);
+            sceneryDrawLines(colMajor);
+        }
     }
 
     if (verify) // PROBE-ENH1

@@ -668,12 +668,28 @@ if(PS2X_ENABLE_SDL3 AND NOT PS2X_IS_ANDROID AND NOT PS2X_IS_VITA) # RDG2
             COMMENT "Compiling fx_motion.frag -> fx_motion_ms.frag.spv" # FEAT-FSR1
             VERBATIM # FEAT-FSR1
         ) # FEAT-FSR1
-        add_custom_target(ps2x_rd_shaders DEPENDS "${PS2X_RD_VERT_SPV}" "${PS2X_RD_FRAG_SPV}" "${PS2X_FX_FULL_VERT_SPV}" "${PS2X_FX_COMPOSITE_FRAG_SPV}" "${PS2X_FX_DEBUG_FRAG_SPV}" "${PS2X_FX_DEBUG_MS_FRAG_SPV}" "${PS2X_FX_EFFECTS_FRAG_SPV}" "${PS2X_FX_EFFECTS_MS_FRAG_SPV}" "${PS2X_FX_MOTION_FRAG_SPV}" "${PS2X_FX_MOTION_MS_FRAG_SPV}") # RDG2 FEAT-ENH1
+        set(PS2X_SCENERY_LINES_VERT_SPV "${CMAKE_BINARY_DIR}/shaders/scenery_lines.vert.spv") # FEAT-SCN2
+        add_custom_command( # FEAT-SCN2
+            OUTPUT "${PS2X_SCENERY_LINES_VERT_SPV}" # FEAT-SCN2
+            COMMAND "${PS2X_RD_GLSLC}" -O --target-env=vulkan1.2 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/scenery_lines.vert" -o "${PS2X_SCENERY_LINES_VERT_SPV}" # FEAT-SCN2
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/scenery_lines.vert" # FEAT-SCN2
+            COMMENT "Compiling scenery_lines.vert -> scenery_lines.vert.spv" # FEAT-SCN2
+            VERBATIM # FEAT-SCN2
+        ) # FEAT-SCN2
+        set(PS2X_SCENERY_LINES_FRAG_SPV "${CMAKE_BINARY_DIR}/shaders/scenery_lines.frag.spv") # FEAT-SCN2
+        add_custom_command( # FEAT-SCN2
+            OUTPUT "${PS2X_SCENERY_LINES_FRAG_SPV}" # FEAT-SCN2
+            COMMAND "${PS2X_RD_GLSLC}" -O --target-env=vulkan1.2 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/scenery_lines.frag" -o "${PS2X_SCENERY_LINES_FRAG_SPV}" # FEAT-SCN2
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/scenery_lines.frag" # FEAT-SCN2
+            COMMENT "Compiling scenery_lines.frag -> scenery_lines.frag.spv" # FEAT-SCN2
+            VERBATIM # FEAT-SCN2
+        ) # FEAT-SCN2
+        add_custom_target(ps2x_rd_shaders DEPENDS "${PS2X_RD_VERT_SPV}" "${PS2X_RD_FRAG_SPV}" "${PS2X_FX_FULL_VERT_SPV}" "${PS2X_FX_COMPOSITE_FRAG_SPV}" "${PS2X_FX_DEBUG_FRAG_SPV}" "${PS2X_FX_DEBUG_MS_FRAG_SPV}" "${PS2X_FX_EFFECTS_FRAG_SPV}" "${PS2X_FX_EFFECTS_MS_FRAG_SPV}" "${PS2X_FX_MOTION_FRAG_SPV}" "${PS2X_FX_MOTION_MS_FRAG_SPV}" "${PS2X_SCENERY_LINES_VERT_SPV}" "${PS2X_SCENERY_LINES_FRAG_SPV}") # RDG2 FEAT-ENH1 FEAT-SCN2
         add_dependencies(ps2_runtime ps2x_rd_shaders) # RDG2
         add_custom_command( # RDG2
             TARGET ps2EntryRunner POST_BUILD # RDG2
             COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:ps2EntryRunner>/shaders" # RDG2
-            COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${PS2X_RD_VERT_SPV}" "${PS2X_RD_FRAG_SPV}" "${PS2X_FX_FULL_VERT_SPV}" "${PS2X_FX_COMPOSITE_FRAG_SPV}" "${PS2X_FX_DEBUG_FRAG_SPV}" "${PS2X_FX_DEBUG_MS_FRAG_SPV}" "${PS2X_FX_EFFECTS_FRAG_SPV}" "${PS2X_FX_EFFECTS_MS_FRAG_SPV}" "${PS2X_FX_MOTION_FRAG_SPV}" "${PS2X_FX_MOTION_MS_FRAG_SPV}" "$<TARGET_FILE_DIR:ps2EntryRunner>/shaders/" # RDG2 FEAT-ENH1
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${PS2X_RD_VERT_SPV}" "${PS2X_RD_FRAG_SPV}" "${PS2X_FX_FULL_VERT_SPV}" "${PS2X_FX_COMPOSITE_FRAG_SPV}" "${PS2X_FX_DEBUG_FRAG_SPV}" "${PS2X_FX_DEBUG_MS_FRAG_SPV}" "${PS2X_FX_EFFECTS_FRAG_SPV}" "${PS2X_FX_EFFECTS_MS_FRAG_SPV}" "${PS2X_FX_MOTION_FRAG_SPV}" "${PS2X_FX_MOTION_MS_FRAG_SPV}" "${PS2X_SCENERY_LINES_VERT_SPV}" "${PS2X_SCENERY_LINES_FRAG_SPV}" "$<TARGET_FILE_DIR:ps2EntryRunner>/shaders/" # RDG2 FEAT-ENH1 FEAT-SCN2
             VERBATIM # RDG2
         ) # RDG2
     else() # RDG2

@@ -2,6 +2,7 @@
 
 #include "rd_gfx_vk.h"
 #include "rd_enhance.h" // FEAT-ENH1
+#include "rd_scenery.h" // FEAT-SCN2
 
 #if defined(PS2X_HAS_SDL3)
 
@@ -861,6 +862,7 @@ std::filesystem::path getExeDir()
 }
 
 void enhanceDestroyTargets(); // FEAT-ENH1 (rd_enhance_vk.inc)
+void sceneryDestroy(); // FEAT-SCN2 (rd_scenery_vk.inc)
 void enhanceVerifyCollect(uint32_t frameIdx); // PROBE-ENH1
 
 void destroyTargets()
@@ -868,6 +870,7 @@ void destroyTargets()
     if (s_vk.device == VK_NULL_HANDLE)
         return;
     enhanceDestroyTargets(); // FEAT-ENH1
+    sceneryDestroy(); // FEAT-SCN2
     if (s_vk.colorView != VK_NULL_HANDLE)
     {
         vkDestroyImageView(s_vk.device, s_vk.colorView, nullptr);
@@ -4106,7 +4109,12 @@ void endBackbufferCopy(const rdgfx::BackbufferCopyState &) {}
 
 uint32_t getLastError() { return 0u; }
 
+namespace { // FIX-SCN3
+bool sceneryEnsureBuffers(); // FEAT-SCN2
+void sceneryDrawLines(const float clipFromWorld[16]); // FEAT-SCN2
+} // namespace // FIX-SCN3
 #include "rd_enhance_vk.inc" // FEAT-ENH1
+#include "rd_scenery_vk.inc" // FEAT-SCN2
 
 } // namespace rdgfx_vk
 

@@ -23,17 +23,25 @@ std::thread s_worker;
 bool s_started = false;
 bool s_stop = false;
 std::atomic<const uint8_t *> s_rdram{nullptr};
+std::atomic<uint64_t> s_stageSeq{0}; // FEAT-SCN2
 
 std::mutex s_pubMutex;
 std::shared_ptr<const RdScenery> s_published;
+std::string s_publishedStage; // FEAT-SCN2
+std::string s_liveStage; // FEAT-SCN2
 uint64_t s_generation = 0;
+
+void dropPublishedLocked() {
+    if (s_published) {
+        s_published.reset();
+        s_publishedStage.clear();
+        s_generation++;
+    }
+}
 
 void dropPublished() {
     std::lock_guard<std::mutex> lock(s_pubMutex);
-    if (s_published) {
-        s_published.reset();
-        s_generation++;
-    }
+    dropPublishedLocked();
 }
 
 std::string readStageName(const uint8_t *rdram) {
@@ -71,6 +79,7 @@ void workerLoop() {
             continue;
         }
 
+        const uint64_t seqBefore = s_stageSeq.load(std::memory_order_acquire); // FEAT-SCN2
         const std::string stage = readStageName(rdram);
         if (stage != lastStage) {
             lastStage = stage;
@@ -93,6 +102,13 @@ void workerLoop() {
         const bool ok = rdSceneryDecode(rdram, kPs2RamSize, *decoded);
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 
+        if (s_stageSeq.load(std::memory_order_acquire) != seqBefore || readStageName(rdram) != stage) { // FEAT-SCN2
+            hasPending = false;
+            publishedLayoutHash = 0;
+            publishedMatrixHash = 0;
+            continue;
+        }
+
         if (!ok) {
             hasPending = false;
             continue;
@@ -106,13 +122,19 @@ void workerLoop() {
 
         const bool layoutChanged = (decoded->layoutHash != publishedLayoutHash);
         const bool matrixChanged = (decoded->matrixHash != publishedMatrixHash);
-        bool needPublish = false;
         {
             std::lock_guard<std::mutex> lock(s_pubMutex);
-            needPublish = (!s_published || layoutChanged || matrixChanged);
+            if (s_stageSeq.load(std::memory_order_acquire) != seqBefore || stage != s_liveStage) { // FEAT-SCN2
+                hasPending = false;
+                publishedLayoutHash = 0;
+                publishedMatrixHash = 0;
+                continue;
+            }
+            const bool needPublish = (!s_published || layoutChanged || matrixChanged);
             if (needPublish) {
                 const bool isNewLayout = (!s_published || layoutChanged);
                 s_published = decoded;
+                s_publishedStage = stage;
                 s_generation++;
                 publishedLayoutHash = decoded->layoutHash;
                 publishedMatrixHash = decoded->matrixHash;
@@ -130,6 +152,19 @@ void workerLoop() {
 void ps2xSceneryTick(const uint8_t *rdram) {
     if (!rdram) return;
     s_rdram.store(rdram, std::memory_order_release);
+
+    const std::string stage = readStageName(rdram); // FEAT-SCN2
+    {
+        std::lock_guard<std::mutex> lock(s_pubMutex);
+        if (stage != s_liveStage) {
+            s_liveStage = stage;
+            s_stageSeq.fetch_add(1u, std::memory_order_release);
+        }
+        if (s_published && stage != s_publishedStage) {
+            dropPublishedLocked();
+        }
+    }
+
     if (!ps2xEnhanceOn()) return;
 
     std::lock_guard<std::mutex> lock(s_ctrlMutex);
