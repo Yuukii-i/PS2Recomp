@@ -618,3 +618,18 @@ RdFlashInputs ps2xSceneryGetFlashInputs() { // FIX-SCN19
     std::lock_guard<std::mutex> lock(s_flashMutex);
     return s_flashInputs;
 }
+
+namespace { // FIX-SCN22
+std::atomic<bool> s_shadowHistory = []() {
+    const char *e = std::getenv("PS2X_ENH_SHADOW_HISTORY");
+    return !(e && e[0] == '0');
+}();
+} // namespace
+
+bool ps2xSceneryShadowHistory() { // FIX-SCN22
+    return s_shadowHistory.load(std::memory_order_relaxed);
+}
+
+void ps2xScenerySetShadowHistory(bool on) { // FIX-SCN22
+    s_shadowHistory.store(on, std::memory_order_relaxed);
+}

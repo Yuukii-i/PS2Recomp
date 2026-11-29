@@ -320,6 +320,9 @@ extern bool ps2xRdLookupXyoff(uint32_t serial, uint64_t &xyoff); // FEAT-RD21
 extern bool ps2xRdLookupScissor(uint32_t serial, uint64_t &scis); // FEAT-RD22
 extern bool ps2xRdIsMainPass(uint32_t fbp, uint64_t xyoffset); // FEAT-RD23
 extern uint64_t ps2xRdMainXyoff(); // FEAT-RD23
+extern void ps2xRdSunSampleRect(float x0, float y0, float x1, float y1, float fbW, float fbH); // FIX-SUN1
+extern void ps2xRdSunApplyAlpha(); // FIX-SUN1
+extern void ps2xRdSunApplyAlphaForce(); // PROBE-SUN
 extern bool ps2xRdIsFbFeedback(uint32_t serial); // FEAT-RD28b
 extern uint32_t ps2xRdFbPageRanges(uint32_t *first, uint32_t *last); // FIX-RD79
 extern bool ps2xRdGetClutRgba256(uint64_t tex0, uint64_t texa, uint32_t out[256]); // FIX-RD82B
@@ -4195,6 +4198,8 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                 s_snowLogged = true;
                 ps2xSafeLog("[snow] tag=%u quads=%u\n", flakeTag, flakeCount);
             }
+            bool layoutSunStep1 = false, layoutSunStep2 = false; // FIX-SUN4
+            float layoutSunRect[4]{}; // FIX-SUN4
             for (Rd2DBatch &b : g_rdGpu.local2dBatches)
             {
                 float minX, maxX, minY, maxY;
@@ -4204,6 +4209,40 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                 const float bh = maxY - minY; // FIX-RD64
                 const float cx = 0.5f * (minX + maxX);
                 const float dc = cx - 0.5f * fbW; // FIX-RD64
+                const bool sunTextured = ((b.prim >> 4) & 1ull) != 0ull; // FIX-SUN4
+                const bool sunAbe = ((b.prim >> 6) & 1ull) != 0ull; // FIX-SUN4
+                bool isSunItem = false; // FIX-SUN4
+                if (!sunTextured) // FIX-SUN4: detect sun mask steps 1 & 2
+                {
+                    if ((b.test & 0x7300Full) == 0x31001ull && bw <= 96.0f && bh <= 96.0f &&
+                        g_rdGpu.local2dScratch[b.first].rgba[3] == 0u)
+                    {
+                        layoutSunStep1 = true;
+                        layoutSunStep2 = false;
+                        layoutSunRect[0] = minX; layoutSunRect[1] = minY;
+                        layoutSunRect[2] = maxX; layoutSunRect[3] = maxY;
+                        isSunItem = true;
+                    }
+                    else if (layoutSunStep1 && (b.test & 0x7300Full) == 0x51001ull &&
+                             std::fabs(minX - layoutSunRect[0]) < 2.0f && std::fabs(minY - layoutSunRect[1]) < 2.0f &&
+                             std::fabs(maxX - layoutSunRect[2]) < 2.0f && std::fabs(maxY - layoutSunRect[3]) < 2.0f &&
+                             g_rdGpu.local2dScratch[b.first].rgba[3] >= 128u)
+                    {
+                        layoutSunStep2 = true;
+                        isSunItem = true;
+                    }
+                    else if (layoutSunStep2 && sunAbe && (b.alpha & 0xFFull) == 0x01ull && b.test == 0x31001ull &&
+                             minX <= 1.0f && maxX >= fbW - 1.0f && bh >= 0.9f * fbH) // FIX-SUN5: closing full-screen sprite ends sun state
+                    {
+                        layoutSunStep1 = false;
+                        layoutSunStep2 = false;
+                    }
+                }
+                else if (layoutSunStep2 && sunAbe && (b.alpha & 0xFFull) == 0x58ull &&
+                         ((b.alpha >> 32) & 0xFFull) == 128ull && b.test == 0x33001ull) // FIX-SUN5: flare sprites only when TEST == 0x33001
+                {
+                    isSunItem = true;
+                }
                 static const bool s_uiLayout = []{ const char *e = std::getenv("PS2X_UI_LAYOUT"); return !(e && e[0] == '0'); }(); // FIX-UI5
                 const uint32_t uiTag = static_cast<uint32_t>((b.prim >> 48) & 0xFFull);
                 if (snowFrame && b.count % 6u == 0u && isFlakeBatch(b)) // FIX-SNOW1: any uiTag; before the full-screen test and the anchoring below
@@ -4240,14 +4279,17 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                     const uint32_t q = uiTag - 1u;
                     const float c = 0.5f * fbW;
                     int anchor = 0; // 0 centre (menus, text, everything else), 1 left, 2 right
-                    if (q == 11u) anchor = 1;                     // health cookies
-                    else if (q == 10u) anchor = 2;                // gadget ring
-                    else if (q == 5u && !(bw >= 0.8f * fbW) && !(dc >= -0.1f * fbW && dc <= 0.1f * fbW))
-                        anchor = (cx < c) ? 1 : 2;                // mixed HUD layer
+                    if (!isSunItem) // FIX-SUN4: world-positioned sun/flare/mask keep centre scaling, never edge-anchored
+                    {
+                        if (q == 11u) anchor = 1;                     // health cookies
+                        else if (q == 10u) anchor = 2;                // gadget ring
+                        else if (q == 5u && !(bw >= 0.8f * fbW) && !(dc >= -0.1f * fbW && dc <= 0.1f * fbW))
+                            anchor = (cx < c) ? 1 : 2;                // mixed HUD layer
+                    }
                     static const bool s_lselWide = []{ const char *e = std::getenv("PS2X_LSEL_WIDE"); return !(e && e[0] == '0'); }(); // FIX-LSEL1
                     float lselOffset = 0.0f; // FIX-LSEL3
                     bool isLselBand = false; // FIX-LSEL3
-                    if (s_lselWide && uiTag == 17u) // FIX-LSEL3
+                    if (s_lselWide && uiTag == 17u && !isSunItem) // FIX-LSEL3 // FIX-SUN4
                     {
                         const float areaPx = std::min(w, h * 16.0f / 9.0f);
                         const float halfFb = 0.5f * fbW * areaPx / w;
@@ -4283,7 +4325,12 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                         float &vx2 = g_rdGpu.local2dScratch[b.first + k].pos[0];
                         vx2 = mapX(vx2 + lselOffset); // FIX-LSEL3
                     }
-                    if (anchor == 0 && b.scissor != 0ull) // keep off-frame items hidden
+                    if (isSunItem && b.scissor != 0ull) // FIX-SUN5: sun/flare scissor spans whole widened view (x: 0..fbW-1, y unchanged)
+                    {
+                        const float n1 = std::max(0.0f, std::min(2047.0f, fbW - 1.0f));
+                        b.scissor = (b.scissor & ~(0x7FFull | (0x7FFull << 16))) | (static_cast<uint64_t>(n1) << 16);
+                    }
+                    else if (anchor == 0 && b.scissor != 0ull) // keep off-frame items hidden
                     {
                         const float sx0 = static_cast<float>(b.scissor & 0x7FFull);
                         const float sx1 = static_cast<float>((b.scissor >> 16) & 0x7FFull);
@@ -4320,16 +4367,21 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                     continue;
                 }
                 static const bool s_fxStretch = []{ const char *e = std::getenv("PS2X_FX_STRETCH"); return !(e && e[0] == '0'); }(); // FIX-TR3
-                if (s_fxStretch && uiTag == 0u && ((b.prim >> 4) & 1ull) == 0ull) continue; // FIX-TR3 untextured effects stretch
+                if (!isSunItem && s_fxStretch && uiTag == 0u && ((b.prim >> 4) & 1ull) == 0ull) continue; // FIX-TR3 untextured effects stretch // FIX-SUN4
                 const bool isWide = (bw >= 0.8f * fbW); // FIX-RD64
-                if (isWide && (bh >= 0.9f * fbH || (!menuFrame && !s_hudCenter))) // FIX-RD64 / FIX-RD65
+                if (!isSunItem && isWide && (bh >= 0.9f * fbH || (!menuFrame && !s_hudCenter))) // FIX-RD64 / FIX-RD65 // FIX-SUN4
                     continue; // full-width draw stretches to full window
-                if (menuFrame || (s_hudCenter && (isWide || (dc >= -0.1f * fbW && dc <= 0.1f * fbW)))) // FIX-RD64 / FIX-RD65
+                if (isSunItem || menuFrame || (s_hudCenter && (isWide || (dc >= -0.1f * fbW && dc <= 0.1f * fbW)))) // FIX-RD64 / FIX-RD65 // FIX-SUN4
                 {
                     for (uint32_t k = 0u; k < b.count; ++k)
                     {
                         float &vx2 = g_rdGpu.local2dScratch[b.first + k].pos[0];
                         vx2 = 0.5f * fbW + (vx2 - 0.5f * fbW) * scaleToShader;
+                    }
+                    if (isSunItem && b.scissor != 0ull) // FIX-SUN5: sun/flare scissor spans whole widened view (x: 0..fbW-1, y unchanged)
+                    {
+                        const float n1 = std::max(0.0f, std::min(2047.0f, fbW - 1.0f));
+                        b.scissor = (b.scissor & ~(0x7FFull | (0x7FFull << 16))) | (static_cast<uint64_t>(n1) << 16);
                     }
                 }
                 else if (cx < 0.5f * fbW)
@@ -4885,6 +4937,30 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
         uint32_t min3dSerial = 0xFFFFFFFFu, max3dSerial = 0u;
         std::vector<size_t> deferred2d; // FIX-RD63
         std::vector<size_t> swirlMask2d; // FEAT-E4a
+        static const bool s_sunFlareOn = []() { // FIX-SUN1
+            const char *e = std::getenv("PS2X_RD_SUNFLARE");
+            return !(e && e[0] == '0');
+        }();
+        static const bool s_sunFlareForce = []() { // PROBE-SUN
+            const char *e = std::getenv("PS2X_RD_SUNFLARE");
+            return e && std::strcmp(e, "force") == 0;
+        }();
+        const float sunFbW = (fbSize[0] > 0.0f) ? fbSize[0] : 512.0f; // FIX-SUN2
+        const float sunFbH = (fbSize[1] > 0.0f) ? fbSize[1] : 448.0f; // FIX-SUN2
+        bool sunStep1Valid = false, sunStep2Valid = false, sunApplied = false; // FIX-SUN1
+        float sunStep1Rect[4]{}, sunStep2Rect[4]{}; // FIX-SUN1
+        auto get2dBbox = [&](const Rd2DBatch &b, float &x0, float &y0, float &x1, float &y1) -> bool { // FIX-SUN1
+            if (b.count == 0u || static_cast<size_t>(b.first) + b.count > g_rdGpu.local2dScratch.size())
+                return false;
+            x0 = 1e30f; y0 = 1e30f; x1 = -1e30f; y1 = -1e30f;
+            for (uint32_t k = 0; k < b.count; ++k)
+            {
+                const RdVert &v = g_rdGpu.local2dScratch[b.first + k];
+                x0 = std::min(x0, v.pos[0]); y0 = std::min(y0, v.pos[1]);
+                x1 = std::max(x1, v.pos[0]); y1 = std::max(y1, v.pos[1]);
+            }
+            return x1 > x0 && y1 > y0;
+        };
         if (g_rd2dReasonOn)
         {
             static int s_rd2dReasonPrints = 0;
@@ -5233,10 +5309,20 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
             }
 #endif
             applyRdFbmsk(b0.frame, true, partialMask); // FEAT-RD9
+            const bool alphaOnlyFix0 = (((b0.prim >> 6) & 1ull) != 0ull) &&
+                                       ((b0.alpha & 0xFFull) == 0x68ull) &&
+                                       (((b0.alpha >> 32) & 0xFFull) == 0ull); // FIX-SUN3
+            const int savedMaskFix0 = g_rdMaskCur; // FIX-SUN3
             float fixAlpha = -1.0f;
             int blendState = computeRdBlend(b0.prim, b0.alpha, unsupBlend, approxAd, fixAlpha);
             blendState = applyRdDate(b0.test, b0.prim, blendState); // FEAT-RD25
-            if (blendState >= 1 + 6 * 128 && g_rdMaskCur != (g_rdMaskCur & 7)) // FEAT-RD25: no alpha write
+            if (alphaOnlyFix0) // FIX-SUN3: colour provably unchanged (Cd + (Cs - 0)*0); write As/128 to alpha only
+            {
+                rdSetMaskPacked(savedMaskFix0 & 8);
+                fixAlpha = -1.0f;
+                blendState = 0;
+            }
+            else if (blendState >= 1 + 6 * 128 && g_rdMaskCur != (g_rdMaskCur & 7)) // FEAT-RD25: no alpha write
             {
                 g_rdMaskCur &= 7;
                 rdgfx::setColorMask((g_rdMaskCur & 1) != 0, (g_rdMaskCur & 2) != 0, (g_rdMaskCur & 4) != 0, false); // RDG1
@@ -5437,6 +5523,11 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
             }
             else
                 rdgfx::drawArrays(rdgfx::PrimitiveTopology::Triangles, static_cast<int>(b0.first), static_cast<int>(totalCount)); // RDG1
+            if (alphaOnlyFix0) // FIX-SUN3
+            {
+                rdSetMaskPacked(savedMaskFix0);
+                prevBlend = -1;
+            }
             if (palMode != 0) // FIX-RD82B // FIX-RD82G // FIX-RD82I
             {
                 if (rdgfx::hasUniform(rdgfx::Uniform::PalMode)) // RDG1
@@ -5563,6 +5654,37 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                     ++i2d;
                     continue;
                 }
+                if (s_sunFlareOn && sunStep2Valid && !sunApplied && allow2dIdx(i2d)) // FIX-SUN1: Step 5 alpha-only writeback
+                {
+                    const bool tme = ((b0.prim >> 4) & 1ull) != 0ull;
+                    const bool abe = ((b0.prim >> 6) & 1ull) != 0ull;
+                    const uint32_t fix = static_cast<uint32_t>((b0.alpha >> 32) & 0xFFull);
+                    float bx0 = 0.0f, by0 = 0.0f, bx1 = 0.0f, by1 = 0.0f;
+                    if (tme && abe && (b0.alpha & 0xFFull) == 0x64ull && fix == 0u &&
+                        get2dBbox(b0, bx0, by0, bx1, by1) && (bx1 - bx0) >= 0.75f * sunFbW && (by1 - by0) >= 0.75f * sunFbH) // FIX-SUN2
+                    {
+                        if (s_sunFlareForce) // PROBE-SUN
+                            ps2xRdSunApplyAlphaForce();
+                        else
+                            ps2xRdSunApplyAlpha();
+                        sunApplied = true;
+                        static uint32_t s_sunSeen = 0u, s_sunApplied = 0u;
+                        static auto s_sunLast = std::chrono::steady_clock::now();
+                        static bool s_sunHasLog = false;
+                        s_sunSeen++;
+                        s_sunApplied++;
+                        const auto nowS = std::chrono::steady_clock::now();
+                        if (!s_sunHasLog || std::chrono::duration_cast<std::chrono::seconds>(nowS - s_sunLast).count() >= 1)
+                        {
+                            s_sunHasLog = true;
+                            s_sunLast = nowS;
+                            ps2xSafeLog("[sun] seen=%u applied=%u rect=%.0f,%.0f-%.0f,%.0f\n",
+                                        s_sunSeen, s_sunApplied, sunStep2Rect[0], sunStep2Rect[1], sunStep2Rect[2], sunStep2Rect[3]);
+                        }
+                        ++i2d;
+                        continue;
+                    }
+                }
                 if (((b0.prim >> 4) & 1ull) && ps2xRdIsFbFeedback(b0.texSerial) && !isRdFbTexDisplayBatch(b0)) // FEAT-RD28b // FIX-RD79
                 {
                     if (rdbDump) rdb2d(b0, 1, b0.count); // PROBE-RD29
@@ -5654,6 +5776,28 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                     ++j;
                 }
                 emit2dBatch(i2d, b0, totalCount, j, false, true);
+                if (s_sunFlareOn && ((b0.prim >> 4) & 1ull) == 0ull && allow2dIdx(i2d)) // FIX-SUN1: detect Step 1 & Step 2
+                {
+                    float bx0 = 0.0f, by0 = 0.0f, bx1 = 0.0f, by1 = 0.0f;
+                    if ((b0.test & 0x7300Full) == 0x31001ull && get2dBbox(b0, bx0, by0, bx1, by1) &&
+                        (bx1 - bx0) <= 96.0f && (by1 - by0) <= 96.0f &&
+                        g_rdGpu.local2dScratch[b0.first].rgba[3] == 0u)
+                    {
+                        sunStep1Valid = true;
+                        sunStep2Valid = false;
+                        sunApplied = false;
+                        sunStep1Rect[0] = bx0; sunStep1Rect[1] = by0; sunStep1Rect[2] = bx1; sunStep1Rect[3] = by1;
+                    }
+                    else if (sunStep1Valid && (b0.test & 0x7300Full) == 0x51001ull && get2dBbox(b0, bx0, by0, bx1, by1) &&
+                             std::fabs(bx0 - sunStep1Rect[0]) < 2.0f && std::fabs(by0 - sunStep1Rect[1]) < 2.0f &&
+                             std::fabs(bx1 - sunStep1Rect[2]) < 2.0f && std::fabs(by1 - sunStep1Rect[3]) < 2.0f &&
+                             g_rdGpu.local2dScratch[b0.first].rgba[3] >= 128u)
+                    {
+                        sunStep2Valid = true;
+                        sunStep2Rect[0] = bx0; sunStep2Rect[1] = by0; sunStep2Rect[2] = bx1; sunStep2Rect[3] = by1;
+                        ps2xRdSunSampleRect(bx0, by0, bx1, by1, sunFbW, sunFbH); // FIX-SUN2
+                    }
+                }
                 i2d = j;
             }
 #ifdef _WIN32

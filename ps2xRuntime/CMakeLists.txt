@@ -652,6 +652,38 @@ if(PS2X_ENABLE_SDL3 AND NOT PS2X_IS_ANDROID AND NOT PS2X_IS_VITA) # RDG2
             COMMENT "Compiling fx_effects.frag -> fx_effects_ms.frag.spv" # FEAT-ENH4
             VERBATIM # FEAT-ENH4
         ) # FEAT-ENH4
+        set(PS2X_FX_SHIST_FRAG_SPV "${CMAKE_BINARY_DIR}/shaders/fx_shist.frag.spv") # FIX-SCN22
+        add_custom_command( # FIX-SCN22
+            OUTPUT "${PS2X_FX_SHIST_FRAG_SPV}" # FIX-SCN22
+            COMMAND "${PS2X_RD_GLSLC}" -O --target-env=vulkan1.2 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/fx_shist.frag" -o "${PS2X_FX_SHIST_FRAG_SPV}" # FIX-SCN22
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/fx_shist.frag" # FIX-SCN22
+            COMMENT "Compiling fx_shist.frag -> fx_shist.frag.spv" # FIX-SCN22
+            VERBATIM # FIX-SCN22
+        ) # FIX-SCN22
+        set(PS2X_FX_SHIST_MS_FRAG_SPV "${CMAKE_BINARY_DIR}/shaders/fx_shist_ms.frag.spv") # FIX-SCN22
+        add_custom_command( # FIX-SCN22
+            OUTPUT "${PS2X_FX_SHIST_MS_FRAG_SPV}" # FIX-SCN22
+            COMMAND "${PS2X_RD_GLSLC}" -O --target-env=vulkan1.2 -DENH_MSAA "${CMAKE_CURRENT_SOURCE_DIR}/shaders/fx_shist.frag" -o "${PS2X_FX_SHIST_MS_FRAG_SPV}" # FIX-SCN22
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/fx_shist.frag" # FIX-SCN22
+            COMMENT "Compiling fx_shist.frag -> fx_shist_ms.frag.spv" # FIX-SCN22
+            VERBATIM # FIX-SCN22
+        ) # FIX-SCN22
+        set(PS2X_FX_SUN_VIS_FRAG_SPV "${CMAKE_BINARY_DIR}/shaders/fx_sun_vis.frag.spv") # FIX-SUN1
+        add_custom_command( # FIX-SUN1
+            OUTPUT "${PS2X_FX_SUN_VIS_FRAG_SPV}" # FIX-SUN1
+            COMMAND "${PS2X_RD_GLSLC}" -O --target-env=vulkan1.2 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/fx_sun_vis.frag" -o "${PS2X_FX_SUN_VIS_FRAG_SPV}" # FIX-SUN1
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/fx_sun_vis.frag" # FIX-SUN1
+            COMMENT "Compiling fx_sun_vis.frag -> fx_sun_vis.frag.spv" # FIX-SUN1
+            VERBATIM # FIX-SUN1
+        ) # FIX-SUN1
+        set(PS2X_FX_SUN_APPLY_FRAG_SPV "${CMAKE_BINARY_DIR}/shaders/fx_sun_apply.frag.spv") # FIX-SUN1
+        add_custom_command( # FIX-SUN1
+            OUTPUT "${PS2X_FX_SUN_APPLY_FRAG_SPV}" # FIX-SUN1
+            COMMAND "${PS2X_RD_GLSLC}" -O --target-env=vulkan1.2 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/fx_sun_apply.frag" -o "${PS2X_FX_SUN_APPLY_FRAG_SPV}" # FIX-SUN1
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/fx_sun_apply.frag" # FIX-SUN1
+            COMMENT "Compiling fx_sun_apply.frag -> fx_sun_apply.frag.spv" # FIX-SUN1
+            VERBATIM # FIX-SUN1
+        ) # FIX-SUN1
         set(PS2X_FX_MOTION_FRAG_SPV "${CMAKE_BINARY_DIR}/shaders/fx_motion.frag.spv") # FEAT-FSR1
         add_custom_command( # FEAT-FSR1
             OUTPUT "${PS2X_FX_MOTION_FRAG_SPV}" # FEAT-FSR1
@@ -708,12 +740,12 @@ if(PS2X_ENABLE_SDL3 AND NOT PS2X_IS_ANDROID AND NOT PS2X_IS_VITA) # RDG2
             COMMENT "Compiling scenery_caster.frag -> scenery_caster.frag.spv" # FEAT-SCN7
             VERBATIM # FEAT-SCN7
         ) # FEAT-SCN7
-        add_custom_target(ps2x_rd_shaders DEPENDS "${PS2X_RD_VERT_SPV}" "${PS2X_RD_FRAG_SPV}" "${PS2X_FX_FULL_VERT_SPV}" "${PS2X_FX_COMPOSITE_FRAG_SPV}" "${PS2X_FX_DEBUG_FRAG_SPV}" "${PS2X_FX_DEBUG_MS_FRAG_SPV}" "${PS2X_FX_EFFECTS_FRAG_SPV}" "${PS2X_FX_EFFECTS_MS_FRAG_SPV}" "${PS2X_FX_MOTION_FRAG_SPV}" "${PS2X_FX_MOTION_MS_FRAG_SPV}" "${PS2X_SCENERY_LINES_VERT_SPV}" "${PS2X_SCENERY_LINES_FRAG_SPV}" "${PS2X_SCENERY_SUN_VERT_SPV}" "${PS2X_SCENERY_CASTER_VERT_SPV}" "${PS2X_SCENERY_CASTER_FRAG_SPV}") # RDG2 FEAT-ENH1 FEAT-SCN2 FEAT-SCN4 FEAT-SCN7
+        add_custom_target(ps2x_rd_shaders DEPENDS "${PS2X_RD_VERT_SPV}" "${PS2X_RD_FRAG_SPV}" "${PS2X_FX_FULL_VERT_SPV}" "${PS2X_FX_COMPOSITE_FRAG_SPV}" "${PS2X_FX_DEBUG_FRAG_SPV}" "${PS2X_FX_DEBUG_MS_FRAG_SPV}" "${PS2X_FX_EFFECTS_FRAG_SPV}" "${PS2X_FX_EFFECTS_MS_FRAG_SPV}" "${PS2X_FX_SHIST_FRAG_SPV}" "${PS2X_FX_SHIST_MS_FRAG_SPV}" "${PS2X_FX_SUN_VIS_FRAG_SPV}" "${PS2X_FX_SUN_APPLY_FRAG_SPV}" "${PS2X_FX_MOTION_FRAG_SPV}" "${PS2X_FX_MOTION_MS_FRAG_SPV}" "${PS2X_SCENERY_LINES_VERT_SPV}" "${PS2X_SCENERY_LINES_FRAG_SPV}" "${PS2X_SCENERY_SUN_VERT_SPV}" "${PS2X_SCENERY_CASTER_VERT_SPV}" "${PS2X_SCENERY_CASTER_FRAG_SPV}") # RDG2 FEAT-ENH1 FEAT-SCN2 FEAT-SCN4 FEAT-SCN7 FIX-SCN22 FIX-SUN1
         add_dependencies(ps2_runtime ps2x_rd_shaders) # RDG2
         add_custom_command( # RDG2
             TARGET ps2EntryRunner POST_BUILD # RDG2
             COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:ps2EntryRunner>/shaders" # RDG2
-            COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${PS2X_RD_VERT_SPV}" "${PS2X_RD_FRAG_SPV}" "${PS2X_FX_FULL_VERT_SPV}" "${PS2X_FX_COMPOSITE_FRAG_SPV}" "${PS2X_FX_DEBUG_FRAG_SPV}" "${PS2X_FX_DEBUG_MS_FRAG_SPV}" "${PS2X_FX_EFFECTS_FRAG_SPV}" "${PS2X_FX_EFFECTS_MS_FRAG_SPV}" "${PS2X_FX_MOTION_FRAG_SPV}" "${PS2X_FX_MOTION_MS_FRAG_SPV}" "${PS2X_SCENERY_LINES_VERT_SPV}" "${PS2X_SCENERY_LINES_FRAG_SPV}" "${PS2X_SCENERY_SUN_VERT_SPV}" "${PS2X_SCENERY_CASTER_VERT_SPV}" "${PS2X_SCENERY_CASTER_FRAG_SPV}" "$<TARGET_FILE_DIR:ps2EntryRunner>/shaders/" # RDG2 FEAT-ENH1 FEAT-SCN2 FEAT-SCN4 FEAT-SCN7
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${PS2X_RD_VERT_SPV}" "${PS2X_RD_FRAG_SPV}" "${PS2X_FX_FULL_VERT_SPV}" "${PS2X_FX_COMPOSITE_FRAG_SPV}" "${PS2X_FX_DEBUG_FRAG_SPV}" "${PS2X_FX_DEBUG_MS_FRAG_SPV}" "${PS2X_FX_EFFECTS_FRAG_SPV}" "${PS2X_FX_EFFECTS_MS_FRAG_SPV}" "${PS2X_FX_SHIST_FRAG_SPV}" "${PS2X_FX_SHIST_MS_FRAG_SPV}" "${PS2X_FX_SUN_VIS_FRAG_SPV}" "${PS2X_FX_SUN_APPLY_FRAG_SPV}" "${PS2X_FX_MOTION_FRAG_SPV}" "${PS2X_FX_MOTION_MS_FRAG_SPV}" "${PS2X_SCENERY_LINES_VERT_SPV}" "${PS2X_SCENERY_LINES_FRAG_SPV}" "${PS2X_SCENERY_SUN_VERT_SPV}" "${PS2X_SCENERY_CASTER_VERT_SPV}" "${PS2X_SCENERY_CASTER_FRAG_SPV}" "$<TARGET_FILE_DIR:ps2EntryRunner>/shaders/" # RDG2 FEAT-ENH1 FEAT-SCN2 FEAT-SCN4 FEAT-SCN7 FIX-SCN22 FIX-SUN1
             VERBATIM # RDG2
         ) # RDG2
     else() # RDG2

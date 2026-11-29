@@ -64,3 +64,5 @@ struct RdFlashInputs { // FIX-SCN19
 void ps2xScenerySetFlashInputs(uint32_t totalCasterTris, uint32_t largestCasterTris, float largestCasterBbox,
                                uint32_t distinctCams, uint64_t camTop1Sum, uint64_t camTop2Sum); // FIX-SCN19
 RdFlashInputs ps2xSceneryGetFlashInputs(); // FIX-SCN19
+bool ps2xSceneryShadowHistory(); // FIX-SCN22
+void ps2xScenerySetShadowHistory(bool on); // FIX-SCN22

@@ -2331,6 +2331,9 @@ namespace
             float shadowBias = ps2xSceneryShadowBias(); // FIX-SCN11
             if (ImGui::SliderFloat("Shadow bias", &shadowBias, 0.25f, 6.0f, "%.2f")) // FIX-SCN11
                 ps2xScenerySetShadowBias(shadowBias); // FIX-SCN11
+            bool shadowHistory = ps2xSceneryShadowHistory(); // FIX-SCN22
+            if (ImGui::Checkbox("Steady shadows", &shadowHistory)) // FIX-SCN22
+                ps2xScenerySetShadowHistory(shadowHistory); // FIX-SCN22
         }
         ImGui::PopID();
 

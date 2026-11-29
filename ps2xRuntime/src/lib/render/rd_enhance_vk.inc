@@ -50,9 +50,27 @@ struct EnhFxUniforms // FEAT-ENH4: std140, matches shaders/fx_effects.frag
     float farScenery[4];     // FIX-SCN14: x=avail, y=texelUv, z=halfExtent, w=depthSpan
     float charFarFromWorld[16]; // FIX-SCN16: column-major
     float charFarScenery[4];    // FIX-SCN16: x=avail, y=texelUv, z=halfExtent, w=depthSpan
-    float enhExtra[4];          // FIX-SCN16: x=shadowBias, y=debugView6 (0/1)
+    float enhExtra[4];          // FIX-SCN16 FIX-SCN22: x=shadowBias, y=debugView6 (0/1), z=useShadowHist (0/1)
 };
 static_assert(sizeof(EnhFxUniforms) == (6 * 16 + 20 * 4) * sizeof(float), "std140 layout"); // FEAT-ENH4 FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16
+
+struct EnhShistUniforms // FIX-SCN22: std140, matches shaders/fx_shist.frag
+{
+    float worldFromNdc[16];
+    float prevClipFromWorld[16];
+    float camRowW[4];
+    float camPos[4];
+    float viewport[4];
+    float target[4];
+    float sunDir[4];
+    float shadow[4];
+    float sunFromWorld[16];
+    float scenery[4];
+    float farFromWorld[16];
+    float farScenery[4];
+    float extra[4]; // x=shadowBias, y=histValid, z=blendAlpha, w=frameIdx
+};
+static_assert(sizeof(EnhShistUniforms) == (4 * 16 + 9 * 4) * sizeof(float), "EnhShistUniforms std140 layout"); // FIX-SCN22
 
 constexpr uint32_t kEnhLevels = 4; // FEAT-ENH4: 1/2, 1/4, 1/8, 1/16
 
@@ -71,6 +89,28 @@ struct EnhFx // FEAT-ENH4: created on first use, destroyed with the other post t
     VkPipeline pipeline = VK_NULL_HANDLE;
     VkDescriptorPool descPool = VK_NULL_HANDLE;
     std::vector<VkDescriptorSet> sets; // one per frame in flight
+    // FIX-SCN22: ping-pong RG16F scenery shadow history
+    VkImage shistImg[2] = {};
+    VkDeviceMemory shistMem[2] = {};
+    VkImageView shistView[2] = {};
+    bool shistLayoutInit[2] = {};
+    std::vector<BufferCopy> shistUbos;
+    VkDescriptorSetLayout shistSetLayout = VK_NULL_HANDLE;
+    VkPipelineLayout shistPipeLayout = VK_NULL_HANDLE;
+    VkPipeline shistPipeline = VK_NULL_HANDLE;
+    VkDescriptorPool shistDescPool = VK_NULL_HANDLE;
+    std::vector<VkDescriptorSet> shistSets;
+    uint32_t shistWriteIdx = 0;
+    bool shistValid = false;
+    float shistPrevClipFromWorld[16] = {};
+    float shistPrevCamPos[3] = {};
+    float shistPrevSunDir[3] = {};
+    std::string shistStage;
+    uint32_t shistFrameIdx = 0;
+    uint32_t shistFrames = 0;
+    uint32_t shistResets = 0;
+    std::chrono::steady_clock::time_point shistLastLog{};
+    bool shistHasLog = false;
 };
 
 struct EnhState
@@ -243,6 +283,25 @@ void enhDestroyEffects()
         if (fx.levelMem[i] != VK_NULL_HANDLE)
             vkFreeMemory(s_vk.device, fx.levelMem[i], nullptr);
     }
+    if (fx.shistPipeline != VK_NULL_HANDLE) // FIX-SCN22
+        vkDestroyPipeline(s_vk.device, fx.shistPipeline, nullptr);
+    if (fx.shistPipeLayout != VK_NULL_HANDLE)
+        vkDestroyPipelineLayout(s_vk.device, fx.shistPipeLayout, nullptr);
+    if (fx.shistDescPool != VK_NULL_HANDLE)
+        vkDestroyDescriptorPool(s_vk.device, fx.shistDescPool, nullptr);
+    if (fx.shistSetLayout != VK_NULL_HANDLE)
+        vkDestroyDescriptorSetLayout(s_vk.device, fx.shistSetLayout, nullptr);
+    for (BufferCopy &b : fx.shistUbos)
+        enhDestroyBuffer(b);
+    for (int i = 0; i < 2; ++i)
+    {
+        if (fx.shistView[i] != VK_NULL_HANDLE)
+            vkDestroyImageView(s_vk.device, fx.shistView[i], nullptr);
+        if (fx.shistImg[i] != VK_NULL_HANDLE)
+            vkDestroyImage(s_vk.device, fx.shistImg[i], nullptr);
+        if (fx.shistMem[i] != VK_NULL_HANDLE)
+            vkFreeMemory(s_vk.device, fx.shistMem[i], nullptr);
+    }
     fx = EnhFx{};
 }
 
@@ -273,6 +332,55 @@ void enhDestroyMotion()
     m = EnhMotion{};
 }
 
+struct EnhSunState // FIX-SUN1: 1x1 sky-visibility average + alpha-only viewport writeback
+{
+    bool ready = false;
+    bool failed = false;
+    bool visReady = false;
+    bool visLayoutInit = false;
+    VkImage visImage = VK_NULL_HANDLE;
+    VkDeviceMemory visMem = VK_NULL_HANDLE;
+    VkImageView visView = VK_NULL_HANDLE;
+    VkDescriptorSetLayout visSetLayout = VK_NULL_HANDLE;
+    VkPipelineLayout visPipeLayout = VK_NULL_HANDLE;
+    VkPipeline visPipeline = VK_NULL_HANDLE;
+    VkDescriptorPool visDescPool = VK_NULL_HANDLE;
+    std::vector<VkDescriptorSet> visSets;
+    VkDescriptorSetLayout applySetLayout = VK_NULL_HANDLE;
+    VkPipelineLayout applyPipeLayout = VK_NULL_HANDLE;
+    VkPipeline applyPipeline = VK_NULL_HANDLE;
+    VkDescriptorPool applyDescPool = VK_NULL_HANDLE;
+    VkDescriptorSet applySet = VK_NULL_HANDLE;
+};
+EnhSunState s_sun;
+
+void enhDestroySunFlare() // FIX-SUN1
+{
+    if (s_sun.visPipeline != VK_NULL_HANDLE)
+        vkDestroyPipeline(s_vk.device, s_sun.visPipeline, nullptr);
+    if (s_sun.visPipeLayout != VK_NULL_HANDLE)
+        vkDestroyPipelineLayout(s_vk.device, s_sun.visPipeLayout, nullptr);
+    if (s_sun.visDescPool != VK_NULL_HANDLE)
+        vkDestroyDescriptorPool(s_vk.device, s_sun.visDescPool, nullptr);
+    if (s_sun.visSetLayout != VK_NULL_HANDLE)
+        vkDestroyDescriptorSetLayout(s_vk.device, s_sun.visSetLayout, nullptr);
+    if (s_sun.applyPipeline != VK_NULL_HANDLE)
+        vkDestroyPipeline(s_vk.device, s_sun.applyPipeline, nullptr);
+    if (s_sun.applyPipeLayout != VK_NULL_HANDLE)
+        vkDestroyPipelineLayout(s_vk.device, s_sun.applyPipeLayout, nullptr);
+    if (s_sun.applyDescPool != VK_NULL_HANDLE)
+        vkDestroyDescriptorPool(s_vk.device, s_sun.applyDescPool, nullptr);
+    if (s_sun.applySetLayout != VK_NULL_HANDLE)
+        vkDestroyDescriptorSetLayout(s_vk.device, s_sun.applySetLayout, nullptr);
+    if (s_sun.visView != VK_NULL_HANDLE)
+        vkDestroyImageView(s_vk.device, s_sun.visView, nullptr);
+    if (s_sun.visImage != VK_NULL_HANDLE)
+        vkDestroyImage(s_vk.device, s_sun.visImage, nullptr);
+    if (s_sun.visMem != VK_NULL_HANDLE)
+        vkFreeMemory(s_vk.device, s_sun.visMem, nullptr);
+    s_sun = EnhSunState{};
+}
+
 // Caller guarantees the GPU is not using any of these (device idle, or never submitted).
 // The Enhanced post stage only. // FEAT-FSR1
 void enhDestroyPostTargets()
@@ -286,6 +394,7 @@ void enhDestroyPostTargets()
     }
     s_enh.verify.clear(); // PROBE-ENH1
     enhDestroyEffects(); // FEAT-ENH4
+    enhDestroySunFlare(); // FIX-SUN1
 
     if (s_enh.dbgPipeline != VK_NULL_HANDLE) // FEAT-ENH2
         vkDestroyPipeline(s_vk.device, s_enh.dbgPipeline, nullptr);
@@ -1406,14 +1515,24 @@ bool enhCreateEffects()
             return false;
     }
 
-    // 0: colour copy, 1: depth, 2..5: downsampled colour, 6: settings, 7: near sun map, 8: char map, 9: far sun map, 10: far char map
+    for (int i = 0; i < 2; ++i) // FIX-SCN22: ping-pong RG16F scenery shadow history
+    {
+        if (!createImageAndView(s_vk.targetW, s_vk.targetH, VK_FORMAT_R16G16_SFLOAT, VK_SAMPLE_COUNT_1_BIT,
+                                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                                VK_IMAGE_ASPECT_COLOR_BIT, fx.shistImg[i], fx.shistMem[i], fx.shistView[i]))
+            return false;
+        fx.shistLayoutInit[i] = false;
+    }
+
+    // 0: colour copy, 1: depth, 2..5: downsampled colour, 6: settings, 7: near sun map, 8: char map, 9: far sun map, 10: far char map, 11: shadow history
     constexpr uint32_t kImages = 2 + kEnhLevels;
     constexpr uint32_t kUboBinding = kImages; // 6
     constexpr uint32_t kSunBinding = kImages + 1; // 7 FEAT-SCN4
     constexpr uint32_t kCharBinding = kImages + 2; // 8 FEAT-SCN10
     constexpr uint32_t kFarBinding = kImages + 3; // 9 FIX-SCN14
     constexpr uint32_t kCharFarBinding = kImages + 4; // 10 FIX-SCN16
-    VkDescriptorSetLayoutBinding bindings[kImages + 5]{}; // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16
+    constexpr uint32_t kShadowHistBinding = kImages + 5; // 11 FIX-SCN22
+    VkDescriptorSetLayoutBinding bindings[kImages + 6]{}; // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22
     for (uint32_t i = 0; i < kImages; ++i)
         bindings[i] = {i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
     bindings[kUboBinding] = {kUboBinding, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
@@ -1421,9 +1540,10 @@ bool enhCreateEffects()
     bindings[kCharBinding] = {kCharBinding, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}; // FEAT-SCN10
     bindings[kFarBinding] = {kFarBinding, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}; // FIX-SCN14
     bindings[kCharFarBinding] = {kCharFarBinding, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}; // FIX-SCN16
+    bindings[kShadowHistBinding] = {kShadowHistBinding, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}; // FIX-SCN22
     VkDescriptorSetLayoutCreateInfo dslci{};
     dslci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-    dslci.bindingCount = kImages + 5; // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16
+    dslci.bindingCount = kImages + 6; // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22
     dslci.pBindings = bindings;
     if (vkCreateDescriptorSetLayout(s_vk.device, &dslci, nullptr, &fx.setLayout) != VK_SUCCESS)
         return false;
@@ -1436,7 +1556,7 @@ bool enhCreateEffects()
         return false;
 
     const VkDescriptorPoolSize poolSizes[2] = {
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, (kImages + 4u) * s_vk.framesInFlight}, // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, (kImages + 5u) * s_vk.framesInFlight}, // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, s_vk.framesInFlight}};
     VkDescriptorPoolCreateInfo dpci{};
     dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
@@ -1478,10 +1598,11 @@ bool enhCreateEffects()
         const VkDescriptorImageInfo charImg{scenerySunSampler(), sceneryCharView(), VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL}; // FEAT-SCN10
         const VkDescriptorImageInfo farImg{scenerySunSampler(), sceneryFarView(), VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL}; // FIX-SCN14
         const VkDescriptorImageInfo charFarImg{scenerySunSampler(), sceneryCharFarView(), VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL}; // FIX-SCN16
+        const VkDescriptorImageInfo shistInitImg{nearest, fx.shistView[0], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}; // FIX-SCN22
         const VkDescriptorBufferInfo ubo{fx.ubos[f].buffer, 0, sizeof(EnhFxUniforms)};
 
-        VkWriteDescriptorSet writes[kImages + 5]{}; // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16
-        for (uint32_t i = 0; i <= kImages + 4; ++i) // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16
+        VkWriteDescriptorSet writes[kImages + 6]{}; // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22
+        for (uint32_t i = 0; i <= kImages + 5; ++i) // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22
         {
             writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             writes[i].dstSet = fx.sets[f];
@@ -1512,17 +1633,91 @@ bool enhCreateEffects()
                 writes[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
                 writes[i].pImageInfo = &farImg;
             }
-            else // FIX-SCN16
+            else if (i == kCharFarBinding) // FIX-SCN16
             {
                 writes[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
                 writes[i].pImageInfo = &charFarImg;
             }
+            else // FIX-SCN22
+            {
+                writes[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                writes[i].pImageInfo = &shistInitImg;
+            }
         }
-        vkUpdateDescriptorSets(s_vk.device, kImages + 5, writes, 0, nullptr); // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16
+        vkUpdateDescriptorSets(s_vk.device, kImages + 6, writes, 0, nullptr); // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22
+    }
+
+    // FIX-SCN22: shadow history pass descriptor layout, pool, sets, and RG16F pipeline
+    const VkDescriptorSetLayoutBinding shistBindings[5] = {
+        {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+        {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+        {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+        {3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+        {4, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
+    VkDescriptorSetLayoutCreateInfo sdsl{};
+    sdsl.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    sdsl.bindingCount = 5;
+    sdsl.pBindings = shistBindings;
+    if (vkCreateDescriptorSetLayout(s_vk.device, &sdsl, nullptr, &fx.shistSetLayout) != VK_SUCCESS)
+        return false;
+    VkPipelineLayoutCreateInfo splci{};
+    splci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    splci.setLayoutCount = 1;
+    splci.pSetLayouts = &fx.shistSetLayout;
+    if (vkCreatePipelineLayout(s_vk.device, &splci, nullptr, &fx.shistPipeLayout) != VK_SUCCESS)
+        return false;
+    const VkDescriptorPoolSize shistPools[2] = {
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4u * s_vk.framesInFlight},
+        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, s_vk.framesInFlight}};
+    VkDescriptorPoolCreateInfo sdp{};
+    sdp.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    sdp.maxSets = s_vk.framesInFlight;
+    sdp.poolSizeCount = 2;
+    sdp.pPoolSizes = shistPools;
+    if (vkCreateDescriptorPool(s_vk.device, &sdp, nullptr, &fx.shistDescPool) != VK_SUCCESS)
+        return false;
+    fx.shistUbos.assign(s_vk.framesInFlight, BufferCopy{});
+    fx.shistSets.assign(s_vk.framesInFlight, VK_NULL_HANDLE);
+    for (uint32_t f = 0; f < s_vk.framesInFlight; ++f)
+    {
+        if (!createHostBuffer(sizeof(EnhShistUniforms),
+                              VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, fx.shistUbos[f]))
+            return false;
+        VkDescriptorSetAllocateInfo dsai{};
+        dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        dsai.descriptorPool = fx.shistDescPool;
+        dsai.descriptorSetCount = 1;
+        dsai.pSetLayouts = &fx.shistSetLayout;
+        if (vkAllocateDescriptorSets(s_vk.device, &dsai, &fx.shistSets[f]) != VK_SUCCESS)
+            return false;
+        const VkDescriptorImageInfo dImg{nearest, s_vk.depthView, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
+        const VkDescriptorImageInfo pImg{nearest, fx.shistView[0], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        const VkDescriptorImageInfo sImg{scenerySunSampler(), scenerySunView(), VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
+        const VkDescriptorImageInfo fImg{scenerySunSampler(), sceneryFarView(), VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
+        const VkDescriptorBufferInfo sUbo{fx.shistUbos[f].buffer, 0, sizeof(EnhShistUniforms)};
+        VkWriteDescriptorSet sw[5]{};
+        for (uint32_t i = 0; i < 5u; ++i)
+        {
+            sw[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            sw[i].dstSet = fx.shistSets[f];
+            sw[i].dstBinding = i;
+            sw[i].descriptorCount = 1;
+            sw[i].descriptorType = (i < 4u) ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        }
+        sw[0].pImageInfo = &dImg;
+        sw[1].pImageInfo = &pImg;
+        sw[2].pImageInfo = &sImg;
+        sw[3].pImageInfo = &fImg;
+        sw[4].pBufferInfo = &sUbo;
+        vkUpdateDescriptorSets(s_vk.device, 5, sw, 0, nullptr);
     }
 
     // No depth attachment: the depth image is sampled while this pipeline draws.
     const bool ms = s_vk.msaaSamples > VK_SAMPLE_COUNT_1_BIT;
+    const VkFormat shistFmt = VK_FORMAT_R16G16_SFLOAT;
+    if (!enhLoadPipeline(ms ? "fx_shist_ms.frag.spv" : "fx_shist.frag.spv", fx.shistPipeLayout,
+                         VK_FORMAT_UNDEFINED, fx.shistPipeline, &shistFmt, 1u))
+        return false;
     return enhLoadPipeline(ms ? "fx_effects_ms.frag.spv" : "fx_effects.frag.spv", fx.pipeLayout,
                            VK_FORMAT_UNDEFINED, fx.pipeline);
 }
@@ -1604,6 +1799,141 @@ void enhUploadUniforms(const EnhFxUniforms &u)
                      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_UNIFORM_READ_BIT);
 }
 
+// FIX-SCN22: temporal accumulation pass for scenery sun shadow before composite.
+VkImageView enhRunShadowHist(const EnhFxUniforms &u, const std::string &stage,
+                             const VkDescriptorImageInfo &sunImg, const VkDescriptorImageInfo &farImg)
+{
+    EnhFx &fx = s_enh.fx;
+    const uint32_t writeIdx = fx.shistWriteIdx;
+    const uint32_t readIdx = 1u - writeIdx;
+
+    bool reset = !fx.shistValid || !fx.shistLayoutInit[readIdx] || fx.shistStage != stage;
+    if (!reset)
+    {
+        const float sunDot = u.sunDir[0] * fx.shistPrevSunDir[0] +
+                             u.sunDir[1] * fx.shistPrevSunDir[1] +
+                             u.sunDir[2] * fx.shistPrevSunDir[2];
+        const float dx = u.camPos[0] - fx.shistPrevCamPos[0];
+        const float dy = u.camPos[1] - fx.shistPrevCamPos[1];
+        const float dz = u.camPos[2] - fx.shistPrevCamPos[2];
+        if (sunDot < 0.999f || (dx * dx + dy * dy + dz * dz) > 150.0f * 150.0f)
+            reset = true;
+    }
+
+    if (reset)
+        fx.shistResets++;
+    fx.shistFrames++;
+
+    const auto now = std::chrono::steady_clock::now();
+    if (!fx.shistHasLog || std::chrono::duration_cast<std::chrono::seconds>(now - fx.shistLastLog).count() >= 1)
+    {
+        fx.shistHasLog = true;
+        fx.shistLastLog = now;
+        ps2xSafeLog("[shist] frames=%u reset=%u\n", fx.shistFrames, fx.shistResets);
+    }
+
+    if (!fx.shistLayoutInit[readIdx])
+    {
+        imageBarrier(s_vk.cmd, fx.shistImg[readIdx], VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                     VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+                     VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+                     VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        fx.shistLayoutInit[readIdx] = true;
+    }
+
+    const VkImageLayout writeOld = fx.shistLayoutInit[writeIdx] ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                                                                : VK_IMAGE_LAYOUT_UNDEFINED;
+    imageBarrier(s_vk.cmd, fx.shistImg[writeIdx], VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                 VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0,
+                 VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                 writeOld, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    fx.shistLayoutInit[writeIdx] = true;
+
+    const VkPipelineStageFlags2 depthStages = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                                              VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+    imageBarrier(s_vk.cmd, s_vk.depthImage, VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1,
+                 depthStages, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                 VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+                 s_vk.depthLayout, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+    s_vk.depthLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+
+    EnhShistUniforms su{};
+    std::memcpy(su.worldFromNdc, u.worldFromNdc, sizeof(su.worldFromNdc));
+    std::memcpy(su.prevClipFromWorld, reset ? u.clipFromWorld : fx.shistPrevClipFromWorld, sizeof(su.prevClipFromWorld));
+    std::memcpy(su.camRowW, u.camRowW, sizeof(su.camRowW));
+    std::memcpy(su.camPos, u.camPos, sizeof(su.camPos));
+    std::memcpy(su.viewport, u.viewport, sizeof(su.viewport));
+    std::memcpy(su.target, u.target, sizeof(su.target));
+    std::memcpy(su.sunDir, u.sunDir, sizeof(su.sunDir));
+    std::memcpy(su.shadow, u.shadow, sizeof(su.shadow));
+    std::memcpy(su.sunFromWorld, u.sunFromWorld, sizeof(su.sunFromWorld));
+    std::memcpy(su.scenery, u.scenery, sizeof(su.scenery));
+    std::memcpy(su.farFromWorld, u.farFromWorld, sizeof(su.farFromWorld));
+    std::memcpy(su.farScenery, u.farScenery, sizeof(su.farScenery));
+    su.extra[0] = u.enhExtra[0];
+    su.extra[1] = reset ? 0.0f : 1.0f;
+    su.extra[2] = 0.12f;
+    su.extra[3] = static_cast<float>(fx.shistFrameIdx & 7u);
+    BufferCopy &ubo = fx.shistUbos[s_vk.curFrame];
+    if (ubo.mapped)
+        std::memcpy(ubo.mapped, &su, sizeof(su));
+
+    const VkSampler nearest = getOrCreateSampler(SamplerKey{rdgfx::TextureFilter::Nearest, rdgfx::TextureFilter::Nearest,
+                                                            rdgfx::TextureWrap::Clamp, rdgfx::TextureWrap::Clamp});
+    const VkDescriptorImageInfo prevImg{nearest, fx.shistView[readIdx], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkWriteDescriptorSet sw[3]{};
+    for (int i = 0; i < 3; ++i)
+    {
+        sw[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        sw[i].dstSet = fx.shistSets[s_vk.curFrame];
+        sw[i].dstBinding = static_cast<uint32_t>(i + 1);
+        sw[i].descriptorCount = 1;
+        sw[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    }
+    sw[0].pImageInfo = &prevImg;
+    sw[1].pImageInfo = &sunImg;
+    sw[2].pImageInfo = &farImg;
+    vkUpdateDescriptorSets(s_vk.device, 3, sw, 0, nullptr);
+
+    VkRenderingAttachmentInfo att{};
+    att.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+    att.imageView = fx.shistView[writeIdx];
+    att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    att.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    VkRenderingInfo ri{};
+    ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+    ri.renderArea = {{0, 0}, {s_vk.targetW, s_vk.targetH}};
+    ri.layerCount = 1;
+    ri.colorAttachmentCount = 1;
+    ri.pColorAttachments = &att;
+
+    vkCmdBeginRendering(s_vk.cmd, &ri);
+    vkCmdBindPipeline(s_vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, fx.shistPipeline);
+    enhSetFullViewport();
+    vkCmdBindDescriptorSets(s_vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, fx.shistPipeLayout, 0, 1,
+                            &fx.shistSets[s_vk.curFrame], 0, nullptr);
+    vkCmdDraw(s_vk.cmd, 3, 1, 0, 0);
+    vkCmdEndRendering(s_vk.cmd);
+
+    imageBarrier(s_vk.cmd, fx.shistImg[writeIdx], VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                 VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                 VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+                 VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+
+    std::memcpy(fx.shistPrevClipFromWorld, u.clipFromWorld, sizeof(fx.shistPrevClipFromWorld));
+    for (int i = 0; i < 3; ++i)
+    {
+        fx.shistPrevCamPos[i] = u.camPos[i];
+        fx.shistPrevSunDir[i] = u.sunDir[i];
+    }
+    fx.shistStage = stage;
+    fx.shistValid = true;
+    fx.shistWriteIdx = readIdx;
+    fx.shistFrameIdx++;
+    return fx.shistView[writeIdx];
+}
+
 // True: the effects were drawn. False: nothing was recorded, the caller draws the plain composite.
 bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome *outGap = nullptr)
 {
@@ -1661,7 +1991,25 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
     const VkDescriptorImageInfo charImg{scenerySunSampler(), sceneryCharView(), VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL}; // FEAT-SCN10
     const VkDescriptorImageInfo farImg{scenerySunSampler(), sceneryFarView(), VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL}; // FIX-SCN14
     const VkDescriptorImageInfo charFarImg{scenerySunSampler(), sceneryCharFarView(), VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL}; // FIX-SCN16
-    VkWriteDescriptorSet mapWrites[4]{}; // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16
+
+    VkImageView shistOutView = s_enh.fx.shistView[0]; // FIX-SCN22
+    const bool useShist = ps2xSceneryShadowHistory() && (u.shadow[0] > 0.0f || debugView == 6) &&
+                          u.sunDir[3] > 0.5f && (u.scenery[0] > 0.5f || u.farScenery[0] > 0.5f);
+    if (useShist)
+    {
+        shistOutView = enhRunShadowHist(u, stage, sunImg, farImg);
+        u.enhExtra[2] = 1.0f;
+    }
+    else
+    {
+        s_enh.fx.shistValid = false;
+        u.enhExtra[2] = 0.0f;
+    }
+    const VkSampler nearest = getOrCreateSampler(SamplerKey{rdgfx::TextureFilter::Nearest, rdgfx::TextureFilter::Nearest,
+                                                            rdgfx::TextureWrap::Clamp, rdgfx::TextureWrap::Clamp});
+    const VkDescriptorImageInfo shistImg{nearest, shistOutView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+
+    VkWriteDescriptorSet mapWrites[5]{}; // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22
     mapWrites[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
     mapWrites[0].dstSet = s_enh.fx.sets[s_vk.curFrame];
     mapWrites[0].dstBinding = 7;
@@ -1686,7 +2034,13 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
     mapWrites[3].descriptorCount = 1;
     mapWrites[3].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     mapWrites[3].pImageInfo = &charFarImg;
-    vkUpdateDescriptorSets(s_vk.device, 4, mapWrites, 0, nullptr); // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16
+    mapWrites[4].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    mapWrites[4].dstSet = s_enh.fx.sets[s_vk.curFrame];
+    mapWrites[4].dstBinding = 11;
+    mapWrites[4].descriptorCount = 1;
+    mapWrites[4].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    mapWrites[4].pImageInfo = &shistImg;
+    vkUpdateDescriptorSets(s_vk.device, 5, mapWrites, 0, nullptr); // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22
 
     enhBuildChain();
     enhUploadUniforms(u);
@@ -1703,7 +2057,10 @@ bool enhStage(const RdEnhanceFrame &frame) // FEAT-FSR2: was the body of enhance
     const int view = ps2xEnhanceDebugView(); // FEAT-ENH2
     const bool motionValid = (ps2xEnhanceFgInputsOn() || view == 3) && enhGenerateMotion(frame);
     if (!ps2xEnhanceOn() && !(view == 3 && motionValid))
+    {
+        s_enh.fx.shistValid = false; // FIX-SCN22: reset history when effects are off
         return motionValid; // the picture stays as it is
+    }
 
     if (!enhEnsureResources())
     {
@@ -1977,4 +2334,286 @@ void enhanceApply(const RdEnhanceFrame &frame)
     const bool motionValid = enhStage(frame);
     if (::ps2xFsrVkActive()) // FEAT-FSR2
         enhFsrFrame(frame, motionValid);
+}
+
+bool enhEnsureSunFlare() // FIX-SUN1
+{
+    if (s_sun.ready)
+        return true;
+    if (s_sun.failed)
+        return false;
+    if (!createImageAndView(1u, 1u, VK_FORMAT_R8_UNORM, VK_SAMPLE_COUNT_1_BIT,
+                            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                            VK_IMAGE_ASPECT_COLOR_BIT, s_sun.visImage, s_sun.visMem, s_sun.visView))
+    {
+        enhDestroySunFlare(); s_sun.failed = true; return false;
+    }
+    const VkDescriptorSetLayoutBinding b0{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+    VkDescriptorSetLayoutCreateInfo dsl{};
+    dsl.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    dsl.bindingCount = 1;
+    dsl.pBindings = &b0;
+    if (vkCreateDescriptorSetLayout(s_vk.device, &dsl, nullptr, &s_sun.visSetLayout) != VK_SUCCESS ||
+        vkCreateDescriptorSetLayout(s_vk.device, &dsl, nullptr, &s_sun.applySetLayout) != VK_SUCCESS)
+    {
+        enhDestroySunFlare(); s_sun.failed = true; return false;
+    }
+    const VkPushConstantRange pcr{VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(float) * 4u};
+    VkPipelineLayoutCreateInfo plci{};
+    plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    plci.setLayoutCount = 1;
+    plci.pSetLayouts = &s_sun.visSetLayout;
+    plci.pushConstantRangeCount = 1;
+    plci.pPushConstantRanges = &pcr;
+    if (vkCreatePipelineLayout(s_vk.device, &plci, nullptr, &s_sun.visPipeLayout) != VK_SUCCESS)
+    {
+        enhDestroySunFlare(); s_sun.failed = true; return false;
+    }
+    plci.pSetLayouts = &s_sun.applySetLayout;
+    plci.pushConstantRangeCount = 0;
+    plci.pPushConstantRanges = nullptr;
+    if (vkCreatePipelineLayout(s_vk.device, &plci, nullptr, &s_sun.applyPipeLayout) != VK_SUCCESS)
+    {
+        enhDestroySunFlare(); s_sun.failed = true; return false;
+    }
+    const VkDescriptorPoolSize visPool{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, std::max(1u, s_vk.framesInFlight)};
+    VkDescriptorPoolCreateInfo dpci{};
+    dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    dpci.maxSets = std::max(1u, s_vk.framesInFlight);
+    dpci.poolSizeCount = 1;
+    dpci.pPoolSizes = &visPool;
+    if (vkCreateDescriptorPool(s_vk.device, &dpci, nullptr, &s_sun.visDescPool) != VK_SUCCESS)
+    {
+        enhDestroySunFlare(); s_sun.failed = true; return false;
+    }
+    const VkDescriptorPoolSize appPool{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u};
+    dpci.maxSets = 1u;
+    dpci.pPoolSizes = &appPool;
+    if (vkCreateDescriptorPool(s_vk.device, &dpci, nullptr, &s_sun.applyDescPool) != VK_SUCCESS)
+    {
+        enhDestroySunFlare(); s_sun.failed = true; return false;
+    }
+    s_sun.visSets.assign(std::max(1u, s_vk.framesInFlight), VK_NULL_HANDLE);
+    for (uint32_t i = 0; i < s_sun.visSets.size(); ++i)
+    {
+        VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, s_sun.visDescPool, 1u, &s_sun.visSetLayout};
+        if (vkAllocateDescriptorSets(s_vk.device, &dsai, &s_sun.visSets[i]) != VK_SUCCESS)
+        {
+            enhDestroySunFlare(); s_sun.failed = true; return false;
+        }
+    }
+    {
+        VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, s_sun.applyDescPool, 1u, &s_sun.applySetLayout};
+        if (vkAllocateDescriptorSets(s_vk.device, &dsai, &s_sun.applySet) != VK_SUCCESS)
+        {
+            enhDestroySunFlare(); s_sun.failed = true; return false;
+        }
+        const VkSampler nearest = getOrCreateSampler(SamplerKey{rdgfx::TextureFilter::Nearest, rdgfx::TextureFilter::Nearest,
+                                                                rdgfx::TextureWrap::Clamp, rdgfx::TextureWrap::Clamp});
+        const VkDescriptorImageInfo img{nearest, s_sun.visView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        const VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s_sun.applySet, 0, 0, 1,
+                                     VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &img, nullptr, nullptr};
+        vkUpdateDescriptorSets(s_vk.device, 1, &w, 0, nullptr);
+    }
+
+    const VkFormat visFmt = VK_FORMAT_R8_UNORM;
+    if (!enhLoadPipeline("fx_sun_vis.frag.spv", s_sun.visPipeLayout, VK_FORMAT_UNDEFINED, s_sun.visPipeline, &visFmt, 1u))
+    {
+        enhDestroySunFlare(); s_sun.failed = true; return false;
+    }
+
+    // Alpha-only pipeline matching active MSAA sample count (RGB untouched).
+    const std::filesystem::path shaderDir = getExeDir() / "shaders";
+    const VkShaderModule vert = createShaderModuleFromFile(shaderDir / "fx_full.vert.spv");
+    const VkShaderModule frag = createShaderModuleFromFile(shaderDir / "fx_sun_apply.frag.spv");
+    bool ok = (vert != VK_NULL_HANDLE && frag != VK_NULL_HANDLE);
+    if (ok)
+    {
+        VkPipelineShaderStageCreateInfo stages[2]{};
+        stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+        stages[0].module = vert;
+        stages[0].pName = "main";
+        stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+        stages[1].module = frag;
+        stages[1].pName = "main";
+        VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+        VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, nullptr, 0, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_FALSE};
+        VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, nullptr, 0, 1, nullptr, 1, nullptr};
+        VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+        rs.polygonMode = VK_POLYGON_MODE_FILL;
+        rs.cullMode = VK_CULL_MODE_NONE;
+        rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+        rs.lineWidth = 1.0f;
+        VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+        ms.rasterizationSamples = s_vk.msaaSamples;
+        VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+        VkPipelineColorBlendAttachmentState cbAtt{};
+        cbAtt.colorWriteMask = VK_COLOR_COMPONENT_A_BIT;
+        VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+        cb.attachmentCount = 1;
+        cb.pAttachments = &cbAtt;
+        const VkDynamicState dynStates[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+        VkPipelineDynamicStateCreateInfo dyn{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, nullptr, 0, 2, dynStates};
+        const VkFormat colorFmt = VK_FORMAT_R8G8B8A8_UNORM;
+        VkPipelineRenderingCreateInfo rend{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, nullptr, 0, 1, &colorFmt, VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED};
+        VkGraphicsPipelineCreateInfo gpci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &rend};
+        gpci.stageCount = 2;
+        gpci.pStages = stages;
+        gpci.pVertexInputState = &vi;
+        gpci.pInputAssemblyState = &ia;
+        gpci.pViewportState = &vp;
+        gpci.pRasterizationState = &rs;
+        gpci.pMultisampleState = &ms;
+        gpci.pDepthStencilState = &ds;
+        gpci.pColorBlendState = &cb;
+        gpci.pDynamicState = &dyn;
+        gpci.layout = s_sun.applyPipeLayout;
+        ok = (vkCreateGraphicsPipelines(s_vk.device, VK_NULL_HANDLE, 1, &gpci, nullptr, &s_sun.applyPipeline) == VK_SUCCESS);
+    }
+    if (vert != VK_NULL_HANDLE) vkDestroyShaderModule(s_vk.device, vert, nullptr);
+    if (frag != VK_NULL_HANDLE) vkDestroyShaderModule(s_vk.device, frag, nullptr);
+    if (!ok)
+    {
+        enhDestroySunFlare(); s_sun.failed = true; return false;
+    }
+    s_sun.ready = true;
+    return true;
+}
+
+void sunSampleRect(float x0, float y0, float x1, float y1, float fbW, float fbH) // FIX-SUN1
+{
+    if (!s_vk.initialized || !s_vk.frameActive || s_vk.cmd == VK_NULL_HANDLE || fbW <= 0.0f || fbH <= 0.0f)
+        return;
+    if (!enhEnsureSunFlare())
+        return;
+
+    const int32_t savedAtInvert = s_vk.curAtInvert;
+    enhEndRendering(); // resolves MSAA colorImage -> resolveImage
+
+    const bool useMsaa = (s_vk.msaaSamples > VK_SAMPLE_COUNT_1_BIT && s_vk.resolveImage != VK_NULL_HANDLE);
+    const VkImage srcImage = useMsaa ? s_vk.resolveImage : s_vk.colorImage;
+    const VkImageView srcView = useMsaa ? s_vk.resolveView : s_vk.colorView;
+    VkImageLayout &srcLayout = useMsaa ? s_vk.resolveLayout : s_vk.colorLayout;
+
+    imageBarrier(s_vk.cmd, srcImage, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                 VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                 VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                 VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+                 srcLayout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    srcLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+    const VkImageLayout visOld = s_sun.visLayoutInit ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
+    imageBarrier(s_vk.cmd, s_sun.visImage, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                 VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0,
+                 VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                 visOld, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    s_sun.visLayoutInit = true;
+
+    const float th = static_cast<float>(s_vk.targetH);
+    const float tw = static_cast<float>(s_vk.targetW);
+    const float vpTopY = th - static_cast<float>(s_vk.vpY + s_vk.vpH);
+    const float vpW = static_cast<float>(s_vk.vpW);
+    const float vpH = static_cast<float>(s_vk.vpH);
+    const float rectUv[4] = {
+        std::clamp((static_cast<float>(s_vk.vpX) + (x0 / fbW) * vpW) / tw, 0.0f, 1.0f),
+        std::clamp((vpTopY + (y0 / fbH) * vpH) / th, 0.0f, 1.0f),
+        std::clamp((static_cast<float>(s_vk.vpX) + (x1 / fbW) * vpW) / tw, 0.0f, 1.0f),
+        std::clamp((vpTopY + (y1 / fbH) * vpH) / th, 0.0f, 1.0f)};
+
+    const VkSampler linear = getOrCreateSampler(SamplerKey{rdgfx::TextureFilter::Linear, rdgfx::TextureFilter::Linear,
+                                                           rdgfx::TextureWrap::Clamp, rdgfx::TextureWrap::Clamp});
+    const VkDescriptorImageInfo srcInfo{linear, srcView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    const VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s_sun.visSets[s_vk.curFrame], 0, 0, 1,
+                                 VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &srcInfo, nullptr, nullptr};
+    vkUpdateDescriptorSets(s_vk.device, 1, &w, 0, nullptr);
+
+    VkRenderingAttachmentInfo att{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+    att.imageView = s_sun.visView;
+    att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    att.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+    ri.renderArea = {{0, 0}, {1u, 1u}};
+    ri.layerCount = 1;
+    ri.colorAttachmentCount = 1;
+    ri.pColorAttachments = &att;
+
+    const VkViewport vp{0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f};
+    const VkRect2D sc{{0, 0}, {1u, 1u}};
+    vkCmdBeginRendering(s_vk.cmd, &ri);
+    vkCmdBindPipeline(s_vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_sun.visPipeline);
+    vkCmdSetViewport(s_vk.cmd, 0, 1, &vp);
+    vkCmdSetScissor(s_vk.cmd, 0, 1, &sc);
+    vkCmdBindDescriptorSets(s_vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_sun.visPipeLayout, 0, 1,
+                            &s_sun.visSets[s_vk.curFrame], 0, nullptr);
+    vkCmdPushConstants(s_vk.cmd, s_sun.visPipeLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(rectUv), rectUv);
+    vkCmdDraw(s_vk.cmd, 3, 1, 0, 0);
+    vkCmdEndRendering(s_vk.cmd);
+
+    imageBarrier(s_vk.cmd, s_sun.visImage, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                 VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                 VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+                 VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    imageBarrier(s_vk.cmd, srcImage, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                 VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+                 VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                 VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                 srcLayout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    srcLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+
+    invalidateCommandBufferState();
+    s_vk.curAtInvert = savedAtInvert;
+    s_sun.visReady = true;
+}
+
+void sunApplyAlpha(bool force = false) // FIX-SUN1 // PROBE-SUN
+{
+    if (!s_vk.initialized || !s_vk.frameActive || s_vk.cmd == VK_NULL_HANDLE || !s_sun.ready || !s_sun.visReady)
+        return;
+
+    const int32_t savedAtInvert = s_vk.curAtInvert;
+    if (force) // PROBE-SUN: PS2X_RD_SUNFLARE=force writes alpha 1.0 over viewport
+    {
+        enhEndRendering();
+        imageBarrier(s_vk.cmd, s_sun.visImage, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                     VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+                     VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        VkRenderingAttachmentInfo att{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        att.imageView = s_sun.visView;
+        att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        att.clearValue.color.float32[0] = 1.0f;
+        VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+        ri.renderArea = {{0, 0}, {1u, 1u}};
+        ri.layerCount = 1;
+        ri.colorAttachmentCount = 1;
+        ri.pColorAttachments = &att;
+        vkCmdBeginRendering(s_vk.cmd, &ri);
+        vkCmdEndRendering(s_vk.cmd);
+        imageBarrier(s_vk.cmd, s_sun.visImage, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                     VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                     VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+                     VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    }
+    ensureRenderPass(false, 0.0f, 0.0f, 0.0f, 1.0f);
+
+    const float th = static_cast<float>(s_vk.targetH);
+    const VkViewport vp{static_cast<float>(s_vk.vpX), th - static_cast<float>(s_vk.vpY + s_vk.vpH),
+                        static_cast<float>(s_vk.vpW), static_cast<float>(s_vk.vpH), 0.0f, 1.0f};
+    const VkRect2D sc{{std::max(0, s_vk.vpX), std::max(0, static_cast<int>(th) - (s_vk.vpY + s_vk.vpH))},
+                      {static_cast<uint32_t>(std::max(1, s_vk.vpW)), static_cast<uint32_t>(std::max(1, s_vk.vpH))}};
+    vkCmdBindPipeline(s_vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_sun.applyPipeline);
+    vkCmdSetViewport(s_vk.cmd, 0, 1, &vp);
+    vkCmdSetScissor(s_vk.cmd, 0, 1, &sc);
+    vkCmdBindDescriptorSets(s_vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_sun.applyPipeLayout, 0, 1,
+                            &s_sun.applySet, 0, nullptr);
+    vkCmdDraw(s_vk.cmd, 3, 1, 0, 0);
+
+    invalidateCommandBufferState();
+    s_vk.curAtInvert = savedAtInvert;
+    s_sun.visReady = false;
 }

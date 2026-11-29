@@ -40,13 +40,14 @@ layout(std140, set = 0, binding = 6) uniform Settings {
     vec4 uFarScenery;    // FIX-SCN14: x=avail, y=texelUv, z=halfExtent, w=depthSpan
     mat4 uCharFarFromWorld; // FIX-SCN16
     vec4 uCharFarScenery;   // FIX-SCN16: x=avail, y=texelUv, z=halfExtent, w=depthSpan
-    vec4 uEnhExtra;         // FIX-SCN16: x=shadowBias, y=debugView6 (0/1)
+    vec4 uEnhExtra;         // FIX-SCN16 FIX-SCN22: x=shadowBias, y=debugView6 (0/1), z=useShadowHist (0/1)
 };
 
 layout(set = 0, binding = 7) uniform sampler2DShadow uSunMap; // FEAT-SCN4
 layout(set = 0, binding = 8) uniform sampler2DShadow uCharMap; // FEAT-SCN10
 layout(set = 0, binding = 9) uniform sampler2DShadow uFarMap; // FIX-SCN14
 layout(set = 0, binding = 10) uniform sampler2DShadow uCharFarMap; // FIX-SCN16
+layout(set = 0, binding = 11) uniform sampler2D uShadowHist; // FIX-SCN22
 
 layout(location = 0) out vec4 oColor;
 
@@ -281,11 +282,30 @@ float sampleSunMap(sampler2DShadow texMap, mat4 mat, vec4 info, Surface s, vec3 
     return clamp(1.0 - uShadow.x * occlusion, 0.0, 1.0);
 }
 
-float sceneryShadowTint(Surface s, vec3 n, out vec3 outTint) // FIX-SCN16
+float sceneryShadowTint(Surface s, vec3 n, out vec3 outTint) // FIX-SCN16 FIX-SCN22
 {
     outTint = vec3(1.0);
     if ((uScenery.x < 0.5 && uFarScenery.x < 0.5) || uSunDir.w < 0.5)
         return 1.0;
+    if (uEnhExtra.z > 0.5) // FIX-SCN22: read temporally accumulated scenery shadow
+    {
+        float vis = texelFetch(uShadowHist, ivec2(gl_FragCoord.xy), 0).r;
+        if (uScenery.x > 0.5)
+        {
+            vec2 uvNear = (uSunFromWorld * vec4(s.world, 1.0)).xy * 0.5 + 0.5;
+            float edge = max(abs(uvNear.x - 0.5), abs(uvNear.y - 0.5)) * 2.0;
+            if (edge < 1.0)
+            {
+                vec3 cNear = vec3(1.0, 0.25, 0.25);
+                outTint = (edge <= 0.8 || uFarScenery.x < 0.5) ? cNear
+                          : mix(cNear, vec3(0.25, 1.0, 0.25), smoothstep(0.8, 1.0, edge));
+                return vis;
+            }
+        }
+        if (uFarScenery.x > 0.5)
+            outTint = vec3(0.25, 1.0, 0.25);
+        return vis;
+    }
     float ndl = clamp(dot(n, uSunDir.xyz), 0.0, 1.0);
     float facing = smoothstep(0.10, 0.45, ndl);
 

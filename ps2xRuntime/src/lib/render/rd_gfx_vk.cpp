@@ -989,7 +989,7 @@ bool ensureTargets(uint32_t w, uint32_t h)
     const bool useMsaa = (s_vk.msaaSamples > VK_SAMPLE_COUNT_1_BIT); // RDG2B
     const VkImageUsageFlags colorUsage = useMsaa
                                              ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
-                                             : (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+                                             : (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT); // FIX-SUN4
 
     if (!createImageAndView(w, h, VK_FORMAT_R8G8B8A8_UNORM, s_vk.msaaSamples, colorUsage,
                             VK_IMAGE_ASPECT_COLOR_BIT, s_vk.colorImage, s_vk.colorMem, s_vk.colorView))
@@ -1009,7 +1009,7 @@ bool ensureTargets(uint32_t w, uint32_t h)
     if (useMsaa) // RDG2B
     {
         if (!createImageAndView(w, h, VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_1_BIT,
-                                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, // FIX-SUN4
                                 VK_IMAGE_ASPECT_COLOR_BIT, s_vk.resolveImage, s_vk.resolveMem, s_vk.resolveView))
         {
             destroyTargets();
@@ -4146,6 +4146,24 @@ bool ps2xEnhanceFgImages(RdEnhanceFgImages &out)
 {
     out = RdEnhanceFgImages{};
     return rdgfx_vk::active() && rdgfx_vk::enhanceFgImages(out);
+}
+
+void ps2xRdSunSampleRect(float x0, float y0, float x1, float y1, float fbW, float fbH) // FIX-SUN1
+{
+    if (rdgfx_vk::active())
+        rdgfx_vk::sunSampleRect(x0, y0, x1, y1, fbW, fbH);
+}
+
+void ps2xRdSunApplyAlpha() // FIX-SUN1
+{
+    if (rdgfx_vk::active())
+        rdgfx_vk::sunApplyAlpha(false);
+}
+
+void ps2xRdSunApplyAlphaForce() // PROBE-SUN
+{
+    if (rdgfx_vk::active())
+        rdgfx_vk::sunApplyAlpha(true);
 }
 
 #endif // PS2X_HAS_SDL3
