@@ -44,12 +44,14 @@ static const FieldAccessor kFields[] = {
     SETTING_FIELD("grade.contrast", ValueType::Float, grade.contrast),
     SETTING_FIELD("grade.saturation", ValueType::Float, grade.saturation),
     SETTING_FIELD("grade.tint", ValueType::Float3, grade.tint),
+    SETTING_FIELD("grade.shoulder", ValueType::Float, grade.shoulder), // FEAT-ATMO
 
     // Bloom
     SETTING_FIELD("bloom.on", ValueType::Bool, bloom.on),
     SETTING_FIELD("bloom.strength", ValueType::Float, bloom.strength),
     SETTING_FIELD("bloom.threshold", ValueType::Float, bloom.threshold),
     SETTING_FIELD("bloom.radius", ValueType::Float, bloom.radius),
+    SETTING_FIELD("bloom.knee", ValueType::Float, bloom.knee), // FEAT-ATMO
 
     // Fog
     SETTING_FIELD("fog.on", ValueType::Bool, fog.on),
@@ -60,6 +62,9 @@ static const FieldAccessor kFields[] = {
     SETTING_FIELD("fog.height", ValueType::Float, fog.height),
     SETTING_FIELD("fog.falloff", ValueType::Float, fog.falloff),
     SETTING_FIELD("fog.sky", ValueType::Float, fog.sky),
+    SETTING_FIELD("fog.suncolor", ValueType::Float3, fog.sunColor), // FEAT-ATMO
+    SETTING_FIELD("fog.sunamount", ValueType::Float, fog.sunAmount), // FEAT-ATMO
+    SETTING_FIELD("fog.sunpower", ValueType::Float, fog.sunPower), // FEAT-ATMO
 
     // AO
     SETTING_FIELD("ao.on", ValueType::Bool, ao.on),
@@ -79,6 +84,17 @@ static const FieldAccessor kFields[] = {
     SETTING_FIELD("shafts.strength", ValueType::Float, shafts.strength),
     SETTING_FIELD("shafts.length", ValueType::Float, shafts.length),
     SETTING_FIELD("shafts.decay", ValueType::Float, shafts.decay),
+    SETTING_FIELD("shafts.near", ValueType::Float, shafts.nearCut), // FIX-SHAFT2
+
+    // FEAT-ATMO: shadow-map light rays
+    SETTING_FIELD("rays.on", ValueType::Bool, rays.on),
+    SETTING_FIELD("rays.strength", ValueType::Float, rays.strength),
+    SETTING_FIELD("rays.distance", ValueType::Float, rays.distance),
+    SETTING_FIELD("rays.color", ValueType::Float3, rays.color),
+    SETTING_FIELD("rays.focus", ValueType::Float, rays.focus), // FIX-ATMO2
+    SETTING_FIELD("rays.sky", ValueType::Float, rays.sky),     // FIX-ATMO2
+    SETTING_FIELD("rays.side", ValueType::Float, rays.side),         // FIX-SHAFT2
+    SETTING_FIELD("rays.contrast", ValueType::Float, rays.contrast), // FIX-SHAFT2
 
     // FEAT-ENH4: sun shadows
     SETTING_FIELD("shadows.on", ValueType::Bool, shadows.on),

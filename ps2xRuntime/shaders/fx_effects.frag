@@ -43,6 +43,11 @@ layout(std140, set = 0, binding = 6) uniform Settings {
     vec4 uEnhExtra;         // FIX-SCN16 FIX-SCN22: x=shadowBias, y=debugView6 (0/1), z=useShadowHist (0/1)
     vec4 uLightSun;         // FEAT-LIGHT1: rgb, w = strength (0 when off)
     vec4 uLightShade;       // FEAT-LIGHT1
+    vec4 uFogSun;           // FEAT-ATMO: rgb, w = sunAmount
+    vec4 uFogSunParam;      // FEAT-ATMO: x = sunPower, y = bloomKnee, z = gradeShoulder
+    vec4 uRays;             // FEAT-ATMO: rgb, w = strength (0 when off)
+    vec4 uRaysParam;        // FEAT-ATMO FIX-ATMO2 FIX-SHAFT2: x = distance, y = focus, z = sky, w = shafts.near
+    vec4 uRaysExtra;        // FIX-SHAFT2: x = side, y = contrast
 };
 
 layout(set = 0, binding = 7) uniform sampler2DShadow uSunMap; // FEAT-SCN4
@@ -50,6 +55,7 @@ layout(set = 0, binding = 8) uniform sampler2DShadow uCharMap; // FEAT-SCN10
 layout(set = 0, binding = 9) uniform sampler2DShadow uFarMap; // FIX-SCN14
 layout(set = 0, binding = 10) uniform sampler2DShadow uCharFarMap; // FIX-SCN16
 layout(set = 0, binding = 11) uniform sampler2D uShadowHist; // FIX-SCN22
+layout(set = 0, binding = 12) uniform sampler2D uBloomTex; // FIX-ATMO2
 
 layout(location = 0) out vec4 oColor;
 
@@ -412,8 +418,31 @@ vec3 lightShafts(vec2 p)
         q += stepPix;
         if (inRect(q))
         {
+            Surface b = surfaceAt(q); // FIX-SHAFT2
+            float nearCut = max(uRaysParam.w, 0.0);
+            float far = (b.sky || nearCut <= 0.0) ? 1.0 : smoothstep(nearCut * 0.75, nearCut * 1.25, b.dist);
+            if (nearCut > 0.0)
+            {
+                vec2 qL = q - vec2(2.0, 0.0);
+                if (inRect(qL))
+                {
+                    Surface bL = surfaceAt(qL);
+                    float fL = bL.sky ? 1.0 : smoothstep(nearCut * 0.75, nearCut * 1.25, bL.dist);
+                    far = min(far, fL);
+                }
+                vec2 qR = q + vec2(2.0, 0.0);
+                if (inRect(qR))
+                {
+                    Surface bR = surfaceAt(qR);
+                    float fR = bR.sky ? 1.0 : smoothstep(nearCut * 0.75, nearCut * 1.25, bR.dist);
+                    far = min(far, fR);
+                }
+            }
             vec3 c = textureLod(uLevel1, q * uTarget.zw, 0.0).rgb;
-            sum += c * clamp((luminance(c) - 0.6) / 0.4, 0.0, 1.0) * weight;
+            vec3 bright = c * clamp((luminance(c) - 0.6) / 0.4, 0.0, 1.0);
+            float d = length((q - sunPix) / uViewport.w);
+            float disc = (b.sky || b.dist > 20000.0) ? exp(-d * d / (0.12 * 0.12)) : 0.0;
+            sum += (bright + vec3(disc)) * far * weight;
         }
         weight *= clamp(uShafts.w, 0.0, 1.0);
     }
@@ -453,22 +482,10 @@ vec3 depthOfFieldDelta(Surface s, vec2 p, vec3 base)
     return (blurred - base) * clamp(coc * uDof.x * 2.0, 0.0, 1.0);
 }
 
-vec3 bloomColor(vec2 p)
+vec3 bloomColor(vec2 p) // FIX-ATMO2: 5-level HDR bloom chain result in uBloomTex
 {
-    vec2 uv = p * uTarget.zw;
-    float threshold = uBloom.y;
-    vec3 sum = vec3(0.0);
-    for (int level = 1; level <= 4; ++level)
-    {
-        // Four taps around the pixel; radius is in half texels of the level.
-        vec2 offset = uTarget.zw * float(1 << level) * 0.5 * max(uBloom.z, 0.0);
-        vec3 c = 0.25 * (levelColor(level, clampUv(uv + offset * vec2(-1.0, -1.0))) +
-                         levelColor(level, clampUv(uv + offset * vec2(1.0, -1.0))) +
-                         levelColor(level, clampUv(uv + offset * vec2(-1.0, 1.0))) +
-                         levelColor(level, clampUv(uv + offset * vec2(1.0, 1.0))));
-        sum += c * clamp((luminance(c) - threshold) / max(1.0 - threshold, 0.05), 0.0, 1.0);
-    }
-    return sum * (uBloom.x * 0.5);
+    vec2 uv = clampUv(p * uTarget.zw);
+    return textureLod(uBloomTex, uv, 0.0).rgb * (uBloom.x / 5.0);
 }
 
 vec3 grading(vec3 color)
@@ -536,8 +553,81 @@ void main()
         color *= mix(vec3(1.0), mix(uLightShade.rgb, uLightSun.rgb, lit), uLightSun.w);
     }
 
+    vec3 viewDir = vec3(0.0, 1.0, 0.0); // FEAT-ATMO
+    float raySurfDist = uRaysParam.x;
+    if (!s.sky)
+    {
+        vec3 toPix = s.world - uCamPos.xyz;
+        raySurfDist = length(toPix);
+        viewDir = (raySurfDist > 1e-6) ? (toPix / raySurfDist) : vec3(0.0, 0.0, 1.0);
+    }
+    else
+    {
+        vec2 ndcSky = (p - uViewport.xy) / uViewport.zw * 2.0 - 1.0;
+        vec4 hNear = uWorldFromNdc * vec4(ndcSky, 0.2, 1.0);
+        vec4 hFar = uWorldFromNdc * vec4(ndcSky, 0.8, 1.0);
+        if (abs(hNear.w) > 1e-20 && abs(hFar.w) > 1e-20)
+        {
+            vec3 dSky = (hFar.xyz / hFar.w) - (hNear.xyz / hNear.w);
+            float lSky = length(dSky);
+            if (lSky > 1e-6)
+                viewDir = dSky / lSky;
+        }
+    }
+
+    vec3 fogCol = uFogColor.rgb; // FEAT-ATMO: haze toward the sun
+    if (uSunDir.w > 0.5 && uFogSun.w > 0.0)
+    {
+        float sunAlign = pow(max(dot(viewDir, uSunDir.xyz), 0.0), max(uFogSunParam.x, 1.0));
+        fogCol = mix(uFogColor.rgb, uFogSun.rgb, clamp(uFogSun.w * sunAlign, 0.0, 1.0));
+    }
+
     float fog = uFogColor.a > 0.0 ? fogAmount(s) : 0.0;
-    color = mix(color, uFogColor.rgb, fog);
+    color = mix(color, fogCol, fog);
+
+    if (uRays.w > 0.0 && uRaysParam.x > 0.0 && uSunDir.w > 0.5 && (uScenery.x > 0.5 || uFarScenery.x > 0.5)) // FEAT-ATMO: shadow-map light rays
+    {
+        float rayLen = s.sky ? uRaysParam.x : min(raySurfDist, uRaysParam.x);
+        float stepLen = rayLen / 32.0;
+        float jitter = noiseAt(p);
+        float litSum = 0.0;
+        for (int i = 0; i < 32; ++i)
+        {
+            float t = (float(i) + jitter) * stepLen;
+            vec3 wp = uCamPos.xyz + viewDir * t;
+            bool sampled = false;
+            if (uScenery.x > 0.5)
+            {
+                vec4 scNear = uSunFromWorld * vec4(wp, 1.0);
+                vec2 uvNear = scNear.xy * 0.5 + 0.5;
+                float depthNear = scNear.z - 1.5 / max(uScenery.w, 1.0);
+                if (uvNear.x > 0.0 && uvNear.x < 1.0 && uvNear.y > 0.0 && uvNear.y < 1.0 && depthNear > 0.0 && depthNear < 1.0)
+                {
+                    litSum += texture(uSunMap, vec3(uvNear, depthNear));
+                    sampled = true;
+                }
+            }
+            if (!sampled && uFarScenery.x > 0.5)
+            {
+                vec4 scFar = uFarFromWorld * vec4(wp, 1.0);
+                vec2 uvFar = scFar.xy * 0.5 + 0.5;
+                float depthFar = scFar.z - 2.0 / max(uFarScenery.w, 1.0);
+                if (uvFar.x > 0.0 && uvFar.x < 1.0 && uvFar.y > 0.0 && uvFar.y < 1.0 && depthFar > 0.0 && depthFar < 1.0)
+                {
+                    litSum += texture(uFarMap, vec3(uvFar, depthFar));
+                    sampled = true;
+                }
+            }
+            if (!sampled)
+                litSum += 1.0;
+        }
+        float litRay = pow(litSum / 32.0, max(uRaysExtra.y, 1.0)); // FIX-SHAFT2
+        float side = clamp(uRaysExtra.x, 0.0, 1.0); // FIX-SHAFT2
+        float phase = side + (1.0 - side) * pow(max(dot(viewDir, uSunDir.xyz), 0.0), max(uRaysParam.y, 1.0)); // FIX-SHAFT2
+        if (s.sky)
+            phase *= clamp(uRaysParam.z, 0.0, 1.0); // FIX-ATMO2
+        color += uRays.rgb * uRays.w * litRay * (rayLen / uRaysParam.x) * phase;
+    }
 
     if (uShafts.y > 0.0)
         color += lightShafts(p);
@@ -551,6 +641,16 @@ void main()
 
     if (uGrade.x > 0.0)
         color = grading(color);
+
+    float shoulder = clamp(uFogSunParam.z, 0.0, 1.0); // FEAT-ATMO: highlight shoulder
+    if (shoulder > 0.0)
+    {
+        const float k = 0.8;
+        vec3 over = max(color - k, vec3(0.0));
+        vec3 sCol = k + (1.0 - k) * (1.0 - exp(-over / (1.0 - k)));
+        vec3 mask = step(vec3(k), color);
+        color = mix(color, mix(color, sCol, mask), shoulder);
+    }
 
     oColor = vec4(clamp(color, 0.0, 1.0), source.a);
 }

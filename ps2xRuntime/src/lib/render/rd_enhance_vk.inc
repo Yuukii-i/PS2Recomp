@@ -53,8 +53,13 @@ struct EnhFxUniforms // FEAT-ENH4: std140, matches shaders/fx_effects.frag
     float enhExtra[4];          // FIX-SCN16 FIX-SCN22: x=shadowBias, y=debugView6 (0/1), z=useShadowHist (0/1)
     float lightSun[4];          // FEAT-LIGHT1: rgb, w = strength (0 when off)
     float lightShade[4];        // FEAT-LIGHT1: rgb
+    float fogSun[4];            // FEAT-ATMO: rgb, w = sunAmount
+    float fogSunParam[4];       // FEAT-ATMO: x = sunPower, y = bloomKnee, z = gradeShoulder
+    float rays[4];              // FEAT-ATMO: rgb, w = strength (0 when off)
+    float raysParam[4];         // FEAT-ATMO FIX-ATMO2 FIX-SHAFT2: x = distance, y = focus, z = sky, w = shafts.near
+    float raysExtra[4];         // FIX-SHAFT2: x = side, y = contrast
 };
-static_assert(sizeof(EnhFxUniforms) == (6 * 16 + 22 * 4) * sizeof(float), "std140 layout"); // FEAT-ENH4 FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FEAT-LIGHT1
+static_assert(sizeof(EnhFxUniforms) == (6 * 16 + 27 * 4) * sizeof(float), "std140 layout"); // FEAT-ENH4 FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FEAT-LIGHT1 FEAT-ATMO FIX-SHAFT2
 
 struct EnhShistUniforms // FIX-SCN22: std140, matches shaders/fx_shist.frag
 {
@@ -75,6 +80,15 @@ struct EnhShistUniforms // FIX-SCN22: std140, matches shaders/fx_shist.frag
 static_assert(sizeof(EnhShistUniforms) == (4 * 16 + 9 * 4) * sizeof(float), "EnhShistUniforms std140 layout"); // FIX-SCN22
 
 constexpr uint32_t kEnhLevels = 4; // FEAT-ENH4: 1/2, 1/4, 1/8, 1/16
+constexpr uint32_t kBloomLevels = 5; // FIX-ATMO2: 1/2 .. 1/32 R16G16B16A16_SFLOAT bloom chain
+
+struct EnhBloomPush // FIX-ATMO2: matches shaders/fx_bloom.frag
+{
+    float clampUv[4];
+    float srcTexel[4];
+    float bloom[4];
+};
+static_assert(sizeof(EnhBloomPush) <= 128, "EnhBloomPush must fit in 128 bytes"); // FIX-ATMO2
 
 struct EnhFx // FEAT-ENH4: created on first use, destroyed with the other post targets
 {
@@ -113,6 +127,18 @@ struct EnhFx // FEAT-ENH4: created on first use, destroyed with the other post t
     uint32_t shistResets = 0;
     std::chrono::steady_clock::time_point shistLastLog{};
     bool shistHasLog = false;
+    // FIX-ATMO2: 5-level R16G16B16A16_SFLOAT bloom chain
+    VkImage bloomImg[kBloomLevels] = {};
+    VkDeviceMemory bloomMem[kBloomLevels] = {};
+    VkImageView bloomView[kBloomLevels] = {};
+    uint32_t bloomW[kBloomLevels] = {};
+    uint32_t bloomH[kBloomLevels] = {};
+    VkDescriptorSetLayout bloomSetLayout = VK_NULL_HANDLE;
+    VkPipelineLayout bloomPipeLayout = VK_NULL_HANDLE;
+    VkPipeline bloomDownPipe = VK_NULL_HANDLE;
+    VkPipeline bloomUpPipe = VK_NULL_HANDLE;
+    VkDescriptorPool bloomDescPool = VK_NULL_HANDLE;
+    std::vector<VkDescriptorSet> bloomSets; // 9 sets per frame in flight
 };
 
 struct EnhState
@@ -304,6 +330,25 @@ void enhDestroyEffects()
         if (fx.shistMem[i] != VK_NULL_HANDLE)
             vkFreeMemory(s_vk.device, fx.shistMem[i], nullptr);
     }
+    if (fx.bloomDownPipe != VK_NULL_HANDLE) // FIX-ATMO2
+        vkDestroyPipeline(s_vk.device, fx.bloomDownPipe, nullptr);
+    if (fx.bloomUpPipe != VK_NULL_HANDLE)
+        vkDestroyPipeline(s_vk.device, fx.bloomUpPipe, nullptr);
+    if (fx.bloomPipeLayout != VK_NULL_HANDLE)
+        vkDestroyPipelineLayout(s_vk.device, fx.bloomPipeLayout, nullptr);
+    if (fx.bloomDescPool != VK_NULL_HANDLE)
+        vkDestroyDescriptorPool(s_vk.device, fx.bloomDescPool, nullptr);
+    if (fx.bloomSetLayout != VK_NULL_HANDLE)
+        vkDestroyDescriptorSetLayout(s_vk.device, fx.bloomSetLayout, nullptr);
+    for (uint32_t i = 0; i < kBloomLevels; ++i)
+    {
+        if (fx.bloomView[i] != VK_NULL_HANDLE)
+            vkDestroyImageView(s_vk.device, fx.bloomView[i], nullptr);
+        if (fx.bloomImg[i] != VK_NULL_HANDLE)
+            vkDestroyImage(s_vk.device, fx.bloomImg[i], nullptr);
+        if (fx.bloomMem[i] != VK_NULL_HANDLE)
+            vkFreeMemory(s_vk.device, fx.bloomMem[i], nullptr);
+    }
     fx = EnhFx{};
 }
 
@@ -452,7 +497,8 @@ void enhanceDestroyTargets()
 
 bool enhCreatePipeline(VkShaderModule vert, VkShaderModule frag, VkPipelineLayout layout,
                        VkFormat depthFmt, VkPipeline &outPipeline, // FEAT-ENH2
-                       const VkFormat *targetFmts = nullptr, uint32_t targetCount = 0) // FEAT-FSR1: own single-sample targets
+                       const VkFormat *targetFmts = nullptr, uint32_t targetCount = 0,
+                       bool additiveBlend = false) // FEAT-FSR1: own single-sample targets // FIX-ATMO2
 {
     VkPipelineShaderStageCreateInfo stages[2]{};
     stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -494,7 +540,16 @@ bool enhCreatePipeline(VkShaderModule vert, VkShaderModule frag, VkPipelineLayou
     ds.depthCompareOp = VK_COMPARE_OP_ALWAYS;
 
     VkPipelineColorBlendAttachmentState cbAtt{};
-    cbAtt.blendEnable = VK_FALSE;
+    cbAtt.blendEnable = additiveBlend ? VK_TRUE : VK_FALSE; // FIX-ATMO2
+    if (additiveBlend)
+    {
+        cbAtt.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+        cbAtt.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+        cbAtt.colorBlendOp = VK_BLEND_OP_ADD;
+        cbAtt.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        cbAtt.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        cbAtt.alphaBlendOp = VK_BLEND_OP_ADD;
+    }
     cbAtt.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
                            VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
 
@@ -537,13 +592,14 @@ bool enhCreatePipeline(VkShaderModule vert, VkShaderModule frag, VkPipelineLayou
 }
 
 bool enhLoadPipeline(const char *fragName, VkPipelineLayout layout, VkFormat depthFmt, VkPipeline &outPipeline,
-                     const VkFormat *targetFmts = nullptr, uint32_t targetCount = 0) // FEAT-FSR1
+                     const VkFormat *targetFmts = nullptr, uint32_t targetCount = 0,
+                     bool additiveBlend = false) // FEAT-FSR1 // FIX-ATMO2
 {
     const std::filesystem::path shaderDir = getExeDir() / "shaders";
     const VkShaderModule vert = createShaderModuleFromFile(shaderDir / "fx_full.vert.spv");
     const VkShaderModule frag = createShaderModuleFromFile(shaderDir / fragName);
     const bool ok = vert != VK_NULL_HANDLE && frag != VK_NULL_HANDLE &&
-                    enhCreatePipeline(vert, frag, layout, depthFmt, outPipeline, targetFmts, targetCount);
+                    enhCreatePipeline(vert, frag, layout, depthFmt, outPipeline, targetFmts, targetCount, additiveBlend);
     if (vert != VK_NULL_HANDLE)
         vkDestroyShaderModule(s_vk.device, vert, nullptr);
     if (frag != VK_NULL_HANDLE)
@@ -1511,8 +1567,21 @@ bool enhBuildFxUniforms(const RdEnhanceFrame &frame, const RdEnhanceSettings &s,
     {
         u.lightSun[i] = s.light.sun[i];
         u.lightShade[i] = s.light.shade[i];
+        u.fogSun[i] = s.fog.sunColor[i]; // FEAT-ATMO
+        u.rays[i] = s.rays.color[i];     // FEAT-ATMO
     }
     u.lightSun[3] = s.light.on ? s.light.strength : 0.0f; // FEAT-LIGHT1
+    u.fogSun[3] = std::clamp(s.fog.sunAmount, 0.0f, 1.0f); // FEAT-ATMO
+    u.fogSunParam[0] = std::max(s.fog.sunPower, 1.0f);     // FEAT-ATMO
+    u.fogSunParam[1] = std::max(s.bloom.knee, 0.0f);       // FEAT-ATMO
+    u.fogSunParam[2] = std::clamp(s.grade.shoulder, 0.0f, 1.0f); // FEAT-ATMO
+    u.rays[3] = s.rays.on ? std::max(s.rays.strength, 0.0f) : 0.0f; // FEAT-ATMO
+    u.raysParam[0] = std::max(s.rays.distance, 0.0f);      // FEAT-ATMO
+    u.raysParam[1] = std::max(s.rays.focus, 1.0f);         // FIX-ATMO2
+    u.raysParam[2] = std::clamp(s.rays.sky, 0.0f, 1.0f);   // FIX-ATMO2
+    u.raysParam[3] = std::max(s.shafts.nearCut, 0.0f);     // FIX-SHAFT2
+    u.raysExtra[0] = std::clamp(s.rays.side, 0.0f, 1.0f);  // FIX-SHAFT2
+    u.raysExtra[1] = std::max(s.rays.contrast, 1.0f);      // FIX-SHAFT2
     return true;
 }
 
@@ -1539,7 +1608,17 @@ bool enhCreateEffects()
         fx.shistLayoutInit[i] = false;
     }
 
-    // 0: colour copy, 1: depth, 2..5: downsampled colour, 6: settings, 7: near sun map, 8: char map, 9: far sun map, 10: far char map, 11: shadow history
+    for (uint32_t i = 0; i < kBloomLevels; ++i) // FIX-ATMO2: 5-level R16G16B16A16_SFLOAT bloom chain
+    {
+        fx.bloomW[i] = std::max(1u, s_vk.targetW >> (i + 1));
+        fx.bloomH[i] = std::max(1u, s_vk.targetH >> (i + 1));
+        if (!createImageAndView(fx.bloomW[i], fx.bloomH[i], VK_FORMAT_R16G16B16A16_SFLOAT, VK_SAMPLE_COUNT_1_BIT,
+                                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                                VK_IMAGE_ASPECT_COLOR_BIT, fx.bloomImg[i], fx.bloomMem[i], fx.bloomView[i]))
+            return false;
+    }
+
+    // 0: colour copy, 1: depth, 2..5: downsampled colour, 6: settings, 7: near sun map, 8: char map, 9: far sun map, 10: far char map, 11: shadow history, 12: bloom
     constexpr uint32_t kImages = 2 + kEnhLevels;
     constexpr uint32_t kUboBinding = kImages; // 6
     constexpr uint32_t kSunBinding = kImages + 1; // 7 FEAT-SCN4
@@ -1547,7 +1626,8 @@ bool enhCreateEffects()
     constexpr uint32_t kFarBinding = kImages + 3; // 9 FIX-SCN14
     constexpr uint32_t kCharFarBinding = kImages + 4; // 10 FIX-SCN16
     constexpr uint32_t kShadowHistBinding = kImages + 5; // 11 FIX-SCN22
-    VkDescriptorSetLayoutBinding bindings[kImages + 6]{}; // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22
+    constexpr uint32_t kBloomBinding = kImages + 6; // 12 FIX-ATMO2
+    VkDescriptorSetLayoutBinding bindings[kImages + 7]{}; // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22 FIX-ATMO2
     for (uint32_t i = 0; i < kImages; ++i)
         bindings[i] = {i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
     bindings[kUboBinding] = {kUboBinding, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
@@ -1556,9 +1636,10 @@ bool enhCreateEffects()
     bindings[kFarBinding] = {kFarBinding, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}; // FIX-SCN14
     bindings[kCharFarBinding] = {kCharFarBinding, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}; // FIX-SCN16
     bindings[kShadowHistBinding] = {kShadowHistBinding, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}; // FIX-SCN22
+    bindings[kBloomBinding] = {kBloomBinding, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}; // FIX-ATMO2
     VkDescriptorSetLayoutCreateInfo dslci{};
     dslci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-    dslci.bindingCount = kImages + 6; // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22
+    dslci.bindingCount = kImages + 7; // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22 FIX-ATMO2
     dslci.pBindings = bindings;
     if (vkCreateDescriptorSetLayout(s_vk.device, &dslci, nullptr, &fx.setLayout) != VK_SUCCESS)
         return false;
@@ -1571,7 +1652,7 @@ bool enhCreateEffects()
         return false;
 
     const VkDescriptorPoolSize poolSizes[2] = {
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, (kImages + 5u) * s_vk.framesInFlight}, // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, (kImages + 6u) * s_vk.framesInFlight}, // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22 FIX-ATMO2
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, s_vk.framesInFlight}};
     VkDescriptorPoolCreateInfo dpci{};
     dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
@@ -1614,10 +1695,11 @@ bool enhCreateEffects()
         const VkDescriptorImageInfo farImg{scenerySunSampler(), sceneryFarView(), VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL}; // FIX-SCN14
         const VkDescriptorImageInfo charFarImg{scenerySunSampler(), sceneryCharFarView(), VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL}; // FIX-SCN16
         const VkDescriptorImageInfo shistInitImg{nearest, fx.shistView[0], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}; // FIX-SCN22
+        const VkDescriptorImageInfo bloomInitImg{linear, fx.bloomView[0], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}; // FIX-ATMO2
         const VkDescriptorBufferInfo ubo{fx.ubos[f].buffer, 0, sizeof(EnhFxUniforms)};
 
-        VkWriteDescriptorSet writes[kImages + 6]{}; // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22
-        for (uint32_t i = 0; i <= kImages + 5; ++i) // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22
+        VkWriteDescriptorSet writes[kImages + 7]{}; // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22 FIX-ATMO2
+        for (uint32_t i = 0; i <= kImages + 6; ++i) // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22 FIX-ATMO2
         {
             writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             writes[i].dstSet = fx.sets[f];
@@ -1653,13 +1735,18 @@ bool enhCreateEffects()
                 writes[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
                 writes[i].pImageInfo = &charFarImg;
             }
-            else // FIX-SCN22
+            else if (i == kShadowHistBinding) // FIX-SCN22
             {
                 writes[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
                 writes[i].pImageInfo = &shistInitImg;
             }
+            else // FIX-ATMO2
+            {
+                writes[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                writes[i].pImageInfo = &bloomInitImg;
+            }
         }
-        vkUpdateDescriptorSets(s_vk.device, kImages + 6, writes, 0, nullptr); // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22
+        vkUpdateDescriptorSets(s_vk.device, kImages + 7, writes, 0, nullptr); // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22 FIX-ATMO2
     }
 
     // FIX-SCN22: shadow history pass descriptor layout, pool, sets, and RG16F pipeline
@@ -1726,6 +1813,44 @@ bool enhCreateEffects()
         sw[4].pBufferInfo = &sUbo;
         vkUpdateDescriptorSets(s_vk.device, 5, sw, 0, nullptr);
     }
+
+    // FIX-ATMO2: 5-level bloom chain descriptor layout, pool, 9 sets/frame, and R16G16B16A16F pipelines
+    const VkDescriptorSetLayoutBinding bloomBind{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+    VkDescriptorSetLayoutCreateInfo bdsl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 1, &bloomBind};
+    if (vkCreateDescriptorSetLayout(s_vk.device, &bdsl, nullptr, &fx.bloomSetLayout) != VK_SUCCESS)
+        return false;
+    const VkPushConstantRange bpcr{VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(EnhBloomPush)};
+    VkPipelineLayoutCreateInfo bplci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &fx.bloomSetLayout, 1, &bpcr};
+    if (vkCreatePipelineLayout(s_vk.device, &bplci, nullptr, &fx.bloomPipeLayout) != VK_SUCCESS)
+        return false;
+    const uint32_t bloomSetsTotal = 9u * s_vk.framesInFlight;
+    const VkDescriptorPoolSize bpool{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, bloomSetsTotal};
+    VkDescriptorPoolCreateInfo bdp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, bloomSetsTotal, 1, &bpool};
+    if (vkCreateDescriptorPool(s_vk.device, &bdp, nullptr, &fx.bloomDescPool) != VK_SUCCESS)
+        return false;
+    fx.bloomSets.assign(bloomSetsTotal, VK_NULL_HANDLE);
+    for (uint32_t f = 0; f < s_vk.framesInFlight; ++f)
+    {
+        const VkImageView views[9] = {
+            s_enh.copyView,
+            fx.bloomView[0], fx.bloomView[1], fx.bloomView[2], fx.bloomView[3],
+            fx.bloomView[1], fx.bloomView[2], fx.bloomView[3], fx.bloomView[4]};
+        for (uint32_t s = 0; s < 9u; ++s)
+        {
+            const uint32_t idx = f * 9u + s;
+            VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, fx.bloomDescPool, 1, &fx.bloomSetLayout};
+            if (vkAllocateDescriptorSets(s_vk.device, &dsai, &fx.bloomSets[idx]) != VK_SUCCESS)
+                return false;
+            const VkDescriptorImageInfo img{linear, views[s], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            const VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, fx.bloomSets[idx], 0, 0, 1,
+                                         VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &img, nullptr, nullptr};
+            vkUpdateDescriptorSets(s_vk.device, 1, &w, 0, nullptr);
+        }
+    }
+    const VkFormat bloomFmt = VK_FORMAT_R16G16B16A16_SFLOAT;
+    if (!enhLoadPipeline("fx_bloom.frag.spv", fx.bloomPipeLayout, VK_FORMAT_UNDEFINED, fx.bloomDownPipe, &bloomFmt, 1u, false) ||
+        !enhLoadPipeline("fx_bloom.frag.spv", fx.bloomPipeLayout, VK_FORMAT_UNDEFINED, fx.bloomUpPipe, &bloomFmt, 1u, true))
+        return false;
 
     // No depth attachment: the depth image is sampled while this pipeline draws.
     const bool ms = s_vk.msaaSamples > VK_SAMPLE_COUNT_1_BIT;
@@ -1949,6 +2074,99 @@ VkImageView enhRunShadowHist(const EnhFxUniforms &u, const std::string &stage,
     return fx.shistView[writeIdx];
 }
 
+void enhRunBloom(const EnhFxUniforms &u) // FIX-ATMO2: 5-level bright+downsample+upsample bloom chain
+{
+    EnhFx &fx = s_enh.fx;
+    const uint32_t baseSet = s_vk.curFrame * 9u;
+    const float minU = u.viewport[0] * u.target[2];
+    const float minV = u.viewport[1] * u.target[3];
+    const float maxU = (u.viewport[0] + u.viewport[2]) * u.target[2];
+    const float maxV = (u.viewport[1] + u.viewport[3]) * u.target[3];
+
+    auto drawBloomPass = [&](VkPipeline pipe, VkImage dstImg, VkImageView dstView,
+                             uint32_t srcW, uint32_t srcH, uint32_t dstW, uint32_t dstH,
+                             VkDescriptorSet set, float mode, bool loadDst)
+    {
+        if (loadDst)
+        {
+            imageBarrier(s_vk.cmd, dstImg, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+                         VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                         VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        }
+        else
+        {
+            imageBarrier(s_vk.cmd, dstImg, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0,
+                         VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                         VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        }
+        VkRenderingAttachmentInfo att{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        att.imageView = dstView;
+        att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        att.loadOp = loadDst ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+        ri.renderArea = {{0, 0}, {dstW, dstH}};
+        ri.layerCount = 1;
+        ri.colorAttachmentCount = 1;
+        ri.pColorAttachments = &att;
+
+        const float sx = 1.0f / static_cast<float>(srcW);
+        const float sy = 1.0f / static_cast<float>(srcH);
+        EnhBloomPush pc{};
+        pc.clampUv[0] = std::min(maxU, minU + 0.5f * sx);
+        pc.clampUv[1] = std::min(maxV, minV + 0.5f * sy);
+        pc.clampUv[2] = std::max(minU, maxU - 0.5f * sx);
+        pc.clampUv[3] = std::max(minV, maxV - 0.5f * sy);
+        pc.srcTexel[0] = sx;
+        pc.srcTexel[1] = sy;
+        pc.srcTexel[2] = 1.0f / static_cast<float>(dstW);
+        pc.srcTexel[3] = 1.0f / static_cast<float>(dstH);
+        pc.bloom[0] = mode;
+        pc.bloom[1] = u.bloom[1];       // threshold
+        pc.bloom[2] = u.fogSunParam[1]; // knee
+        pc.bloom[3] = u.bloom[2];       // radius
+
+        const VkViewport vp{0.0f, 0.0f, static_cast<float>(dstW), static_cast<float>(dstH), 0.0f, 1.0f};
+        const VkRect2D sc{{0, 0}, {dstW, dstH}};
+        vkCmdBeginRendering(s_vk.cmd, &ri);
+        vkCmdBindPipeline(s_vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+        vkCmdSetViewport(s_vk.cmd, 0, 1, &vp);
+        vkCmdSetScissor(s_vk.cmd, 0, 1, &sc);
+        vkCmdBindDescriptorSets(s_vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, fx.bloomPipeLayout, 0, 1, &set, 0, nullptr);
+        vkCmdPushConstants(s_vk.cmd, fx.bloomPipeLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), &pc);
+        vkCmdDraw(s_vk.cmd, 3, 1, 0, 0);
+        vkCmdEndRendering(s_vk.cmd);
+
+        imageBarrier(s_vk.cmd, dstImg, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                     VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                     VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+                     VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    };
+
+    // Mode 0: bright pass (copyImage -> bloomImg[0])
+    drawBloomPass(fx.bloomDownPipe, fx.bloomImg[0], fx.bloomView[0],
+                  s_vk.targetW, s_vk.targetH, fx.bloomW[0], fx.bloomH[0],
+                  fx.bloomSets[baseSet + 0u], 0.0f, false);
+    // Mode 1: downsample (bloomImg[i] -> bloomImg[i+1])
+    for (uint32_t i = 0; i + 1u < kBloomLevels; ++i)
+    {
+        drawBloomPass(fx.bloomDownPipe, fx.bloomImg[i + 1u], fx.bloomView[i + 1u],
+                      fx.bloomW[i], fx.bloomH[i], fx.bloomW[i + 1u], fx.bloomH[i + 1u],
+                      fx.bloomSets[baseSet + 1u + i], 1.0f, false);
+    }
+    // Mode 2: additive upsample (bloomImg[i+1] -> bloomImg[i])
+    for (int i = static_cast<int>(kBloomLevels) - 2; i >= 0; --i)
+    {
+        const uint32_t ui = static_cast<uint32_t>(i);
+        drawBloomPass(fx.bloomUpPipe, fx.bloomImg[ui], fx.bloomView[ui],
+                      fx.bloomW[ui + 1u], fx.bloomH[ui + 1u], fx.bloomW[ui], fx.bloomH[ui],
+                      fx.bloomSets[baseSet + 5u + ui], 2.0f, true);
+    }
+}
+
 // True: the effects were drawn. False: nothing was recorded, the caller draws the plain composite.
 bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome *outGap = nullptr)
 {
@@ -2058,6 +2276,32 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
     vkUpdateDescriptorSets(s_vk.device, 5, mapWrites, 0, nullptr); // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22
 
     enhBuildChain();
+    if (settings.shafts.on && u.shafts[1] > 0.0f) // FIX-ATMO2: diagnostic log for lightShafts()
+    {
+        static auto s_shaftLast = std::chrono::steady_clock::now();
+        static bool s_shaftHasLog = false;
+        const auto nowSh = std::chrono::steady_clock::now();
+        if (!s_shaftHasLog || std::chrono::duration_cast<std::chrono::seconds>(nowSh - s_shaftLast).count() >= 1)
+        {
+            s_shaftHasLog = true;
+            s_shaftLast = nowSh;
+            float clip[4]{};
+            for (int r = 0; r < 4; ++r)
+                clip[r] = u.clipFromWorld[0 * 4 + r] * u.sunDir[0] +
+                          u.clipFromWorld[1 * 4 + r] * u.sunDir[1] +
+                          u.clipFromWorld[2 * 4 + r] * u.sunDir[2];
+            const float ndcX = (clip[3] > 1e-6f) ? (clip[0] / clip[3]) : 0.0f;
+            const float ndcY = (clip[3] > 1e-6f) ? (clip[1] / clip[3]) : 0.0f;
+            const float ndcLen = std::sqrt(ndcX * ndcX + ndcY * ndcY);
+            const float t = std::clamp((ndcLen - 1.0f) / 1.5f, 0.0f, 1.0f);
+            const float visible = (clip[3] > 1e-6f) ? (1.0f - t * t * (3.0f - 2.0f * t)) : 0.0f;
+            ps2xSafeLog("[shafts] clipw=%.4f ndc=%.3f,%.3f visible=%.3f str=%.3f len=%.3f decay=%.3f sundir=%.3f,%.3f,%.3f\n",
+                        clip[3], ndcX, ndcY, visible, u.shafts[1], u.shafts[2], u.shafts[3],
+                        u.sunDir[0], u.sunDir[1], u.sunDir[2]);
+        }
+    }
+    if (u.bloom[0] > 0.0f) // FIX-ATMO2
+        enhRunBloom(u);
     enhUploadUniforms(u);
     enhDrawWithDepth(s_enh.fx.pipeline, s_enh.fx.pipeLayout, s_enh.fx.sets[s_vk.curFrame], nullptr, useMsaa);
     if (outGap) // FIX-SCN17

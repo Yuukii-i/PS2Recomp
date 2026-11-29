@@ -2263,6 +2263,7 @@ namespace
             slider("Contrast", s.grade.contrast, 0.0f, 2.0f);
             slider("Saturation", s.grade.saturation, 0.0f, 2.0f);
             color("Tint", s.grade.tint);
+            slider("Shoulder", s.grade.shoulder, 0.0f, 1.0f); // FEAT-ATMO
         }
         ImGui::PopID();
 
@@ -2272,6 +2273,7 @@ namespace
             slider("Strength", s.bloom.strength, 0.0f, 1.0f);
             slider("Threshold", s.bloom.threshold, 0.0f, 4.0f);
             slider("Radius", s.bloom.radius, 0.0f, 8.0f);
+            slider("Knee", s.bloom.knee, 0.0f, 0.5f); // FEAT-ATMO
         }
         ImGui::PopID();
 
@@ -2285,6 +2287,9 @@ namespace
             slider("Height", s.fog.height, -20000.0f, 20000.0f);
             slider("Falloff", s.fog.falloff, 0.0f, 10.0f);
             slider("Sky", s.fog.sky, 0.0f, 1.0f);
+            color("Sun color", s.fog.sunColor); // FEAT-ATMO
+            slider("Sun amount", s.fog.sunAmount, 0.0f, 1.0f); // FEAT-ATMO
+            slider("Sun power", s.fog.sunPower, 1.0f, 32.0f); // FEAT-ATMO
         }
         ImGui::PopID();
 
@@ -2313,6 +2318,20 @@ namespace
             slider("Strength", s.shafts.strength, 0.0f, 1.0f);
             slider("Length", s.shafts.length, 0.0f, 4.0f);
             slider("Decay", s.shafts.decay, 0.0f, 1.0f);
+            slider("Near cut", s.shafts.nearCut, 0.0f, 3000.0f); // FIX-SHAFT2
+        }
+        ImGui::PopID();
+
+        if (group("Light rays")) // FEAT-ATMO
+        {
+            changed |= ImGui::Checkbox("On", &s.rays.on);
+            slider("Strength", s.rays.strength, 0.0f, 2.0f);
+            slider("Distance", s.rays.distance, 500.0f, 12000.0f);
+            color("Color", s.rays.color);
+            slider("Focus", s.rays.focus, 1.0f, 32.0f); // FIX-ATMO2
+            slider("Sky", s.rays.sky, 0.0f, 1.0f);      // FIX-ATMO2
+            slider("Side", s.rays.side, 0.0f, 1.0f);         // FIX-SHAFT2
+            slider("Contrast", s.rays.contrast, 1.0f, 6.0f); // FIX-SHAFT2
         }
         ImGui::PopID();
 

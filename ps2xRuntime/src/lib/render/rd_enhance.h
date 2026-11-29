@@ -20,6 +20,7 @@ struct RdEnhanceSettings {
         float contrast = 1.0f;
         float saturation = 1.0f;
         float tint[3] = {1.0f, 1.0f, 1.0f};
+        float shoulder = 0.0f; // FEAT-ATMO
     } grade;
 
     struct Bloom {
@@ -27,6 +28,7 @@ struct RdEnhanceSettings {
         float strength = 0.0f;
         float threshold = 1.0f;
         float radius = 1.0f;
+        float knee = 0.0f; // FEAT-ATMO
     } bloom;
 
     struct Fog {
@@ -38,6 +40,9 @@ struct RdEnhanceSettings {
         float height = 0.0f;
         float falloff = 1.0f;
         float sky = 0.0f;
+        float sunColor[3] = {0.0f, 0.0f, 0.0f}; // FEAT-ATMO
+        float sunAmount = 0.0f;                  // FEAT-ATMO
+        float sunPower = 0.0f;                   // FEAT-ATMO
     } fog;
 
     struct Ao {
@@ -60,7 +65,20 @@ struct RdEnhanceSettings {
         float strength = 0.0f;
         float length = 1.0f;
         float decay = 0.95f;
+        float nearCut = 0.0f; // FIX-SHAFT2
     } shafts;
+
+    // FEAT-ATMO
+    struct Rays {
+        bool on = false;
+        float strength = 0.0f;
+        float distance = 0.0f;
+        float color[3] = {0.0f, 0.0f, 0.0f};
+        float focus = 0.0f; // FIX-ATMO2
+        float sky = 0.0f;   // FIX-ATMO2
+        float side = 0.0f;     // FIX-SHAFT2
+        float contrast = 1.0f; // FIX-SHAFT2
+    } rays;
 
     // FEAT-ENH4
     struct Shadows {
