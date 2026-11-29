@@ -15,6 +15,7 @@
 #include <vulkan/vulkan.h>
 
 #include "../render/rd_enhance.h" // FEAT-FSR2
+#include "../render/rd_lamps.h" // FEAT-LAMP
 #include "../dev/free_cam.h" // FEAT-FREECAM
 
 #if defined(PS2X_HAS_IMGUI) // DBG1
@@ -1510,6 +1511,13 @@ namespace // FIX-RDG4Q
                 if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat && ev.key.scancode == SDL_SCANCODE_F2 && !ps2xSdlImGuiWantsKeyboard()) // FEAT-FREECAM
                 {
                     ps2xFreeCamToggle();
+                }
+                if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat && ev.key.scancode == SDL_SCANCODE_L &&
+                    !ps2xSdlImGuiWantsKeyboard() && ps2xFreeCamActive()) // FEAT-LAMP
+                {
+                    const Ps2FreeCamInfo fc = ps2xFreeCamGetInfo();
+                    if (fc.active)
+                        ps2xLampsAddAt(fc.pos);
                 }
                 if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat) // PROBE-AN1b
                 {

@@ -58,8 +58,11 @@ struct EnhFxUniforms // FEAT-ENH4: std140, matches shaders/fx_effects.frag
     float rays[4];              // FEAT-ATMO: rgb, w = strength (0 when off)
     float raysParam[4];         // FEAT-ATMO FIX-ATMO2 FIX-SHAFT2: x = distance, y = focus, z = sky, w = shafts.near
     float raysExtra[4];         // FIX-SHAFT2: x = side, y = contrast
+    float lampInfo[4];          // FEAT-LAMP: x = count, y = markers (0/1), z = selected
+    float lampPosRadius[32][4]; // FEAT-LAMP: xyz = pos, w = radius
+    float lampColor[32][4];     // FEAT-LAMP: rgb = color, w = intensity
 };
-static_assert(sizeof(EnhFxUniforms) == (6 * 16 + 27 * 4) * sizeof(float), "std140 layout"); // FEAT-ENH4 FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FEAT-LIGHT1 FEAT-ATMO FIX-SHAFT2
+static_assert(sizeof(EnhFxUniforms) == (6 * 16 + 92 * 4) * sizeof(float), "std140 layout"); // FEAT-ENH4 FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FEAT-LIGHT1 FEAT-ATMO FIX-SHAFT2 FEAT-LAMP
 
 struct EnhShistUniforms // FIX-SCN22: std140, matches shaders/fx_shist.frag
 {
@@ -2174,7 +2177,9 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
     const std::string stage = ps2xEnhanceStageName();
     const RdEnhanceSettings settings = ps2xEnhanceSettings();
     const int debugView = ps2xEnhanceDebugView(); // FIX-SCN16
-    if (stage.empty() || (!enhAnyEffect(settings) && debugView != 6)) // FIX-SCN16
+    const RdLampSnapshot lampSnap = ps2xLampsSnapshot(); // FEAT-LAMP
+    const bool hasLamps = !lampSnap.lamps.empty(); // FEAT-LAMP
+    if (stage.empty() || (!enhAnyEffect(settings) && !hasLamps && debugView != 6)) // FIX-SCN16 FEAT-LAMP
     {
         s_loggedStage.clear();
         if (outGap) *outGap = kFxGapOther; // FIX-SCN17
@@ -2193,6 +2198,25 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
             *outGap = camOk ? kFxGapOther : kFxGapNoCam;
         }
         return false;
+    }
+    { // FEAT-LAMP
+        const uint32_t nLamps = std::min<uint32_t>(static_cast<uint32_t>(lampSnap.lamps.size()), kRdMaxLamps);
+        u.lampInfo[0] = static_cast<float>(nLamps);
+        u.lampInfo[1] = ps2xFreeCamActive() ? 1.0f : 0.0f;
+        u.lampInfo[2] = static_cast<float>(lampSnap.selected);
+        u.lampInfo[3] = 0.0f;
+        for (uint32_t i = 0; i < nLamps; ++i)
+        {
+            const RdLamp &l = lampSnap.lamps[i];
+            u.lampPosRadius[i][0] = l.pos[0];
+            u.lampPosRadius[i][1] = l.pos[1];
+            u.lampPosRadius[i][2] = l.pos[2];
+            u.lampPosRadius[i][3] = l.radius;
+            u.lampColor[i][0] = l.color[0];
+            u.lampColor[i][1] = l.color[1];
+            u.lampColor[i][2] = l.color[2];
+            u.lampColor[i][3] = l.intensity;
+        }
     }
     if (!enhEnsureEffects())
     {

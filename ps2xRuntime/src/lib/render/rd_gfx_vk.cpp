@@ -2,7 +2,9 @@
 
 #include "rd_gfx_vk.h"
 #include "rd_enhance.h" // FEAT-ENH1
+#include "rd_lamps.h" // FEAT-LAMP
 #include "rd_scenery.h" // FEAT-SCN2
+#include "../dev/free_cam.h" // FEAT-LAMP
 
 #if defined(PS2X_HAS_SDL3)
 

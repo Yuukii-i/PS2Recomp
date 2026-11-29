@@ -4,6 +4,7 @@
 #include "ps2_log.h"
 #include "runtime/ee_scheduler.h"
 #include "dev/free_cam.h" // FEAT-FREECAM
+#include "render/rd_lamps.h" // FEAT-LAMP
 
 #include <atomic> // FIX-WS3
 #include <unordered_set>
@@ -2395,6 +2396,67 @@ namespace
         {
             ps2xEnhanceSetSettings(s);
         }
+
+        if (group("Lamps")) // FEAT-LAMP
+        {
+            const RdLampSnapshot snap = ps2xLampsSnapshot();
+            const Ps2FreeCamInfo fc = ps2xFreeCamGetInfo();
+            ImGui::BeginDisabled(!fc.active || snap.lamps.size() >= kRdMaxLamps);
+            if (ImGui::Button("Add at camera"))
+            {
+                ps2xLampsAddAt(fc.pos);
+            }
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+            ImGui::BeginDisabled(snap.stage.empty());
+            if (ImGui::Button("Save lamps"))
+            {
+                ps2xLampsSave();
+            }
+            ImGui::EndDisabled();
+            if (snap.unsaved)
+            {
+                ImGui::SameLine();
+                ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.2f, 1.0f), "unsaved");
+            }
+            for (int i = 0; i < static_cast<int>(snap.lamps.size()); ++i)
+            {
+                char label[96];
+                std::snprintf(label, sizeof(label), "Lamp %d (%.0f, %.0f, %.0f)##lamp%d",
+                              i + 1, snap.lamps[i].pos[0], snap.lamps[i].pos[1], snap.lamps[i].pos[2], i);
+                if (ImGui::Selectable(label, i == snap.selected))
+                {
+                    ps2xLampsSelect(i);
+                }
+            }
+            if (snap.selected >= 0 && snap.selected < static_cast<int>(snap.lamps.size()))
+            {
+                RdLamp cur = snap.lamps[snap.selected];
+                bool lampChanged = false;
+                lampChanged |= ImGui::ColorEdit3("Color##lamp", cur.color, ImGuiColorEditFlags_Float);
+                lampChanged |= ImGui::SliderFloat("Intensity##lamp", &cur.intensity, 0.0f, 8.0f);
+                lampChanged |= ImGui::SliderFloat("Radius##lamp", &cur.radius, 20.0f, 3000.0f, "%.1f", ImGuiSliderFlags_Logarithmic);
+                if (lampChanged)
+                {
+                    ps2xLampsUpdate(snap.selected, cur);
+                }
+                ImGui::BeginDisabled(!fc.active);
+                if (ImGui::Button("Move to camera"))
+                {
+                    cur.pos[0] = fc.pos[0];
+                    cur.pos[1] = fc.pos[1];
+                    cur.pos[2] = fc.pos[2];
+                    ps2xLampsUpdate(snap.selected, cur);
+                }
+                ImGui::EndDisabled();
+                ImGui::SameLine();
+                if (ImGui::Button("Delete##lamp"))
+                {
+                    ps2xLampsDelete(snap.selected);
+                }
+            }
+        }
+        ImGui::PopID();
     }
 
     // FIX-P3

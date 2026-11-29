@@ -1,5 +1,6 @@
 // FEAT-ENH3
 #include "rd_enhance.h"
+#include "rd_lamps.h" // FEAT-LAMP
 
 #include <algorithm>
 #include <array>
@@ -470,10 +471,12 @@ void ps2xEnhanceProfileTick(const uint8_t *rdram) {
 
         if (stageChanged) {
             reloadProfiles(g_stageName, true);
+            ps2xLampsTick(g_stageName); // FEAT-LAMP
             return;
         }
 
         if (timeToCheck) {
+            ps2xLampsTick(g_stageName); // FEAT-LAMP
             std::filesystem::path baseDir = getEnhDir();
             std::filesystem::path defaultFile = baseDir / "default.ini";
 

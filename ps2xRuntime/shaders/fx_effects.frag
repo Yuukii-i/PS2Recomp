@@ -48,6 +48,9 @@ layout(std140, set = 0, binding = 6) uniform Settings {
     vec4 uRays;             // FEAT-ATMO: rgb, w = strength (0 when off)
     vec4 uRaysParam;        // FEAT-ATMO FIX-ATMO2 FIX-SHAFT2: x = distance, y = focus, z = sky, w = shafts.near
     vec4 uRaysExtra;        // FIX-SHAFT2: x = side, y = contrast
+    vec4 uLampInfo;         // FEAT-LAMP: x = count, y = markers (0/1), z = selected
+    vec4 uLampPosRadius[32];// FEAT-LAMP: xyz = pos, w = radius
+    vec4 uLampColor[32];    // FEAT-LAMP: rgb = color, w = intensity
 };
 
 layout(set = 0, binding = 7) uniform sampler2DShadow uSunMap; // FEAT-SCN4
@@ -531,11 +534,13 @@ void main()
     float shade = 1.0;
     float vShadow = 1.0; // FEAT-LIGHT1
     vec3 nSurf = vec3(0.0, 1.0, 0.0); // FEAT-LIGHT1
+    bool hasNormal = false; // FEAT-LAMP
 
     if (!s.sky && (uAo.x > 0.0 || uShadow.x > 0.0))
     {
         vec3 n = normalAt(s, p);
         nSurf = n; // FEAT-LIGHT1
+        hasNormal = true; // FEAT-LAMP
         float error = depthError(s, p);
         if (uAo.x > 0.0)
             shade *= ambientOcclusion(s, n, p, error);
@@ -551,6 +556,32 @@ void main()
     {
         float lit = clamp((vShadow - (1.0 - uShadow.x)) / uShadow.x, 0.0, 1.0) * smoothstep(0.0, 0.35, dot(nSurf, uSunDir.xyz));
         color *= mix(vec3(1.0), mix(uLightShade.rgb, uLightSun.rgb, lit), uLightSun.w);
+    }
+
+    int lampCount = clamp(int(uLampInfo.x + 0.5), 0, 32); // FEAT-LAMP
+    if (!s.sky && lampCount > 0)
+    {
+        if (!hasNormal)
+        {
+            nSurf = normalAt(s, p);
+            hasNormal = true;
+        }
+        vec3 lampSum = vec3(0.0);
+        for (int i = 0; i < lampCount; ++i)
+        {
+            vec3 v = uLampPosRadius[i].xyz - s.world;
+            float r = uLampPosRadius[i].w;
+            float d = length(v);
+            if (d < r && d > 1e-5 && r > 1e-5)
+            {
+                float t = d / r;
+                float f = 1.0 - t * t;
+                f *= f;
+                float k = max(dot(nSurf, v / d), 0.0) * 0.8 + 0.2;
+                lampSum += source.rgb * uLampColor[i].rgb * uLampColor[i].w * f * k;
+            }
+        }
+        color += lampSum;
     }
 
     vec3 viewDir = vec3(0.0, 1.0, 0.0); // FEAT-ATMO
@@ -650,6 +681,27 @@ void main()
         vec3 sCol = k + (1.0 - k) * (1.0 - exp(-over / (1.0 - k)));
         vec3 mask = step(vec3(k), color);
         color = mix(color, mix(color, sCol, mask), shoulder);
+    }
+
+    if (uLampInfo.y > 0.5 && lampCount > 0) // FEAT-LAMP: markers over final colour
+    {
+        int selIdx = int(uLampInfo.z + (uLampInfo.z >= 0.0 ? 0.5 : -0.5));
+        for (int i = 0; i < lampCount; ++i)
+        {
+            vec4 clip = uClipFromWorld * vec4(uLampPosRadius[i].xyz, 1.0);
+            if (clip.w > 0.0)
+            {
+                vec2 mp = (clip.xy / clip.w * 0.5 + 0.5) * uViewport.zw + uViewport.xy;
+                float distPx = length(p - mp);
+                bool isSel = (i == selIdx);
+                float coreR = isSel ? 5.0 : 3.0;
+                float rimR = coreR + 1.5;
+                if (distPx <= coreR)
+                    color = uLampColor[i].rgb;
+                else if (distPx <= rimR)
+                    color = isSel ? vec3(1.0) : vec3(0.05);
+            }
+        }
     }
 
     oColor = vec4(clamp(color, 0.0, 1.0), source.a);
