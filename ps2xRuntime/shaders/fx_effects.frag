@@ -68,6 +68,8 @@ layout(std140, set = 0, binding = 6) uniform Settings {
     vec4 uFormSky;          // FEAT-FORM: rgb = skycolor, w = strength
     vec4 uFormGround;       // FEAT-FORM: rgb = groundcolor, w = smooth
     vec4 uFormExtra;        // FEAT-FORM: x = sun
+    vec4 uBrushPreview;     // FIX-PREVIEW: xyz = hit point, w = brush radius
+    vec4 uBrushShape;       // FEAT-GRASS2: x = centre height, y = edge height, z = show
 };
 
 layout(set = 0, binding = 7) uniform sampler2DShadow uSunMap; // FEAT-SCN4
@@ -700,15 +702,22 @@ void main()
     float fog = uFogColor.a > 0.0 ? fogAmount(s) : 0.0;
     color = mix(color, fogCol, fog);
 
-    int puffCount = clamp(int(uMistInfo.x + 0.5), 0, 128); // FEAT-MIST: painted fog volumes
+    int puffCount = clamp(int(uMistInfo.x + 0.5), 0, 128); // FEAT-MIST FIX-MISTPERF: painted fog volumes
     if (puffCount > 0)
     {
         float surfT = s.sky ? 1e6 : raySurfDist;
         int mistSteps = clamp(int(uMistInfo.w + 0.5), 4, 16);
+        int totalSteps = mistSteps * 2;
         float mJitter = noiseAt(p);
-        float totalOd = 0.0;
-        vec3 mistColSum = vec3(0.0);
-        for (int i = 0; i < puffCount; ++i)
+
+        int keptIdx[16];
+        float keptT0[16];
+        float keptT1[16];
+        int keptCount = 0;
+        float tmin = 1e30;
+        float tmax = 0.0;
+
+        for (int i = 0; i < puffCount && keptCount < 16; ++i)
         {
             float dens = uMistDens[i >> 2][i & 3];
             if (dens <= 0.0)
@@ -730,49 +739,82 @@ void main()
             float t1 = min(surfT, (-bQ + sq) / aQ);
             if (t1 <= t0)
                 continue;
+            keptIdx[keptCount] = i;
+            keptT0[keptCount] = t0;
+            keptT1[keptCount] = t1;
+            ++keptCount;
+            tmin = min(tmin, t0);
+            tmax = max(tmax, t1);
+        }
 
-            float segLen = t1 - t0;
-            float dtStep = segLen / float(mistSteps);
-            float puffOd = 0.0;
-            float breathMul = 1.0 + uMistDrift.w * sin(uMistInfo.y * 0.35 + float(i) * 1.7);
+        if (keptCount > 0 && tmax > tmin)
+        {
+            float dtStep = (tmax - tmin) / float(totalSteps);
+            float refRad = max(uMistPosR[keptIdx[0]].w, 1.0);
             vec3 driftOff = uMistDrift.xyz * uMistInfo.y;
             vec3 slowOff = vec3(uMistInfo.y * 0.04, uMistInfo.y * 0.025, -uMistInfo.y * 0.03);
-            for (int k = 0; k < mistSteps; ++k)
+            float totalOd = 0.0;
+            vec3 mistColSum = vec3(0.0);
+            vec3 meanPosSum = vec3(0.0);
+
+            for (int k = 0; k < totalSteps; ++k)
             {
-                float tSample = t0 + (float(k) + mJitter) * dtStep;
+                float tSample = tmin + (float(k) + mJitter) * dtStep;
                 vec3 wp = uCamPos.xyz + viewDir * tSample;
-                vec3 dS = (wp - p0) * sScale;
-                float r2 = clamp(dot(dS, dS) / (rad * rad), 0.0, 1.0);
-                float falloff = (1.0 - r2) * (1.0 - r2);
-                float n = mistNoise((wp - driftOff) / (rad * 0.6) + slowOff);
-                float wispTerm = mix(1.0, smoothstep(0.3, 0.7, n) * 2.0, uMistInfo.z);
-                float d = dens * falloff * wispTerm * breathMul;
-                puffOd += d * dtStep / 120.0;
+                float stepDens = 0.0;
+                vec3 stepColSum = vec3(0.0);
+
+                for (int j = 0; j < keptCount; ++j)
+                {
+                    if (tSample < keptT0[j] || tSample > keptT1[j])
+                        continue;
+                    int idx = keptIdx[j];
+                    float dens = uMistDens[idx >> 2][idx & 3];
+                    vec3 p0 = uMistPosR[idx].xyz;
+                    float rad = max(uMistPosR[idx].w, 1.0);
+                    float hgt = max(uMistColH[idx].w, 1.0);
+                    vec3 sScale = vec3(1.0, rad / hgt, 1.0);
+                    vec3 dS = (wp - p0) * sScale;
+                    float r2 = clamp(dot(dS, dS) / (rad * rad), 0.0, 1.0);
+                    float falloff = (1.0 - r2) * (1.0 - r2);
+                    float breathMul = 1.0 + uMistDrift.w * sin(uMistInfo.y * 0.35 + float(idx) * 1.7);
+                    float d = dens * falloff * breathMul;
+                    stepDens += d;
+                    stepColSum += uMistColH[idx].rgb * d;
+                }
+
+                if (stepDens > 0.0)
+                {
+                    float n = mistNoise((wp - driftOff) / (refRad * 0.6) + slowOff);
+                    float wispTerm = mix(1.0, smoothstep(0.3, 0.7, n) * 2.0, uMistInfo.z);
+                    float stepOd = stepDens * wispTerm * dtStep / 120.0;
+                    totalOd += stepOd;
+                    mistColSum += (stepColSum / stepDens) * stepOd;
+                    meanPosSum += wp * stepOd;
+                    if (1.0 - exp(-totalOd) > 0.97)
+                        break;
+                }
             }
-            if (puffOd > 0.0)
+
+            if (totalOd > 0.0)
             {
-                vec3 pCol = uMistColH[i].rgb;
-                vec3 midWp = uCamPos.xyz + viewDir * (0.5 * (t0 + t1));
+                vec3 mistCol = mistColSum / totalOd;
+                vec3 meanWp = meanPosSum / totalOd;
                 for (int li = 0; li < lampCount; ++li)
                 {
                     float lr = uLampPosRadius[li].w;
-                    float ld = length(uLampPosRadius[li].xyz - midWp);
+                    float ld = length(uLampPosRadius[li].xyz - meanWp);
                     if (ld < lr && lr > 1e-5)
                     {
                         float lt = ld / lr;
                         float lf = 1.0 - lt * lt;
                         lf *= lf;
-                        pCol += uLampColor[li].rgb * uLampColor[li].w * lf;
+                        mistCol += uLampColor[li].rgb * uLampColor[li].w * lf;
                     }
                 }
-                totalOd += puffOd;
-                mistColSum += pCol * puffOd;
+                mistCol *= worldFactor;
+                color = mix(color, mistCol, 1.0 - exp(-totalOd));
             }
-        }
-        if (totalOd > 0.0)
-        {
-            vec3 mistCol = (mistColSum / totalOd) * worldFactor;
-            color = mix(color, mistCol, 1.0 - exp(-totalOd));
         }
     }
 
@@ -902,6 +944,52 @@ void main()
         color = mix(color, mix(color, sCol, mask), shoulder);
     }
 
+    if (!s.sky && uLampInfo.y > 0.5 && uBrushPreview.w > 0.0) // FIX-PREVIEW: world-size brush preview
+    {
+        float r = length(s.world - uBrushPreview.xyz);
+        float radius = uBrushPreview.w;
+        float lw = max(1.5, s.dist * 0.002);
+        vec3 bCol = (uLampPreview.w > 3.5) ? vec3(0.25, 0.95, 0.35) :
+                    (uLampPreview.w > 2.5) ? vec3(1.0, 0.2, 0.2) :
+                                             vec3(0.4, 0.9, 1.0);
+        if (r < radius)
+            color = mix(color, bCol, 0.12);
+        if (abs(r - radius) < lw)
+            color = mix(color, bCol, 0.85);
+        else if (abs(r - radius * 0.5) < lw * 0.75)
+            color = mix(color, bCol, 0.35);
+
+        if (uBrushShape.z > 0.5) // FEAT-GRASS2: 13 height-profile dots
+        {
+            vec4 hNearC = uWorldFromNdc * vec4(0.0, 0.0, 0.2, 1.0);
+            vec4 hFarC = uWorldFromNdc * vec4(0.0, 0.0, 0.8, 1.0);
+            vec3 camRight = vec3(1.0, 0.0, 0.0);
+            if (abs(hNearC.w) > 1e-20 && abs(hFarC.w) > 1e-20)
+            {
+                vec3 fwd = normalize((hFarC.xyz / hFarC.w) - (hNearC.xyz / hNearC.w));
+                vec3 cr = cross(fwd, vec3(0.0, 1.0, 0.0));
+                if (length(cr) > 1e-5)
+                    camRight = normalize(cr);
+            }
+            for (int k = -6; k <= 6; ++k)
+            {
+                float fk = float(k) / 6.0;
+                float hDot = mix(uBrushShape.x, uBrushShape.y, smoothstep(0.0, 1.0, abs(fk)));
+                vec3 dotPos = uBrushPreview.xyz + camRight * (fk * radius) + vec3(0.0, hDot, 0.0);
+                vec4 clipD = uClipFromWorld * vec4(dotPos, 1.0);
+                if (clipD.w > 0.0)
+                {
+                    vec2 dp = (clipD.xy / clipD.w * 0.5 + 0.5) * uViewport.zw + uViewport.xy;
+                    float distPx = length(p - dp);
+                    if (distPx <= 3.0)
+                        color = vec3(0.25, 0.95, 0.35);
+                    else if (distPx <= 4.5)
+                        color = vec3(0.05);
+                }
+            }
+        }
+    }
+
     if (uLampInfo.y > 0.5 && lampCount > 0) // FEAT-LAMP: markers over final colour
     {
         int selIdx = int(uLampInfo.z + (uLampInfo.z >= 0.0 ? 0.5 : -0.5));
@@ -931,7 +1019,9 @@ void main()
             float dRing = abs(length(p - pp) - 7.0);
             if (dRing <= 1.5)
             {
-                if (uLampPreview.w > 2.5)
+                if (uLampPreview.w > 3.5)
+                    color = vec3(0.25, 0.95, 0.35); // FIX-PREVIEW: grass brush
+                else if (uLampPreview.w > 2.5)
                     color = vec3(1.0, 0.2, 0.2); // FEAT-MIST: erasing
                 else if (uLampPreview.w > 1.5)
                     color = vec3(0.4, 0.9, 1.0); // FEAT-MIST: brush paint

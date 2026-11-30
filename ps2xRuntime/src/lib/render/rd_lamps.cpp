@@ -80,13 +80,15 @@ bool puffEqual(const RdPuff &a, const RdPuff &b) // FEAT-UNDO
            a.color[0] == b.color[0] && a.color[1] == b.color[1] && a.color[2] == b.color[2];
 }
 
-bool grassEqual(const RdGrassStroke &a, const RdGrassStroke &b) // FEAT-GRASS
+bool grassEqual(const RdGrassStroke &a, const RdGrassStroke &b) // FEAT-GRASS FEAT-GRASS2
 {
-    return a.pos[0] == b.pos[0] && a.pos[1] == b.pos[1] && a.pos[2] == b.pos[2] &&
+    return a.isMod == b.isMod &&
+           a.pos[0] == b.pos[0] && a.pos[1] == b.pos[1] && a.pos[2] == b.pos[2] &&
            a.normal[0] == b.normal[0] && a.normal[1] == b.normal[1] && a.normal[2] == b.normal[2] &&
-           a.radius == b.radius && a.height == b.height && a.density == b.density &&
+           a.radius == b.radius && a.height == b.height && a.edgeHeight == b.edgeHeight &&
+           a.softEdge == b.softEdge && a.density == b.density &&
            a.color[0] == b.color[0] && a.color[1] == b.color[1] && a.color[2] == b.color[2] &&
-           a.seed == b.seed;
+           a.seed == b.seed && a.tool == b.tool && a.strength == b.strength;
 }
 
 bool statesEqual(const RdUndoState &a, const RdUndoState &b) // FEAT-UNDO
@@ -241,19 +243,40 @@ void loadLampsLocked(const std::filesystem::path &path)
                     g_puffs.push_back(p);
                 }
             }
-            else if (key == "grass" && g_grassStrokes.size() < kRdMaxGrassStrokes) // FEAT-GRASS
+            else if (key == "grass" && g_grassStrokes.size() < kRdMaxGrassStrokes) // FEAT-GRASS FEAT-GRASS2
             {
                 RdGrassStroke g;
-                if (std::sscanf(val.c_str(), "%f,%f,%f,%f,%f,%f,%f,%f,%f,%f,%f,%f,%u",
-                                &g.pos[0], &g.pos[1], &g.pos[2],
-                                &g.normal[0], &g.normal[1], &g.normal[2],
-                                &g.radius, &g.height, &g.density,
-                                &g.color[0], &g.color[1], &g.color[2],
-                                &g.seed) == 13)
+                const int n = std::sscanf(val.c_str(), "%f,%f,%f,%f,%f,%f,%f,%f,%f,%f,%f,%f,%u,%f,%f",
+                                          &g.pos[0], &g.pos[1], &g.pos[2],
+                                          &g.normal[0], &g.normal[1], &g.normal[2],
+                                          &g.radius, &g.height, &g.density,
+                                          &g.color[0], &g.color[1], &g.color[2],
+                                          &g.seed, &g.edgeHeight, &g.softEdge);
+                if (n >= 13)
                 {
+                    if (n < 15) // existing 13-value lines: edge = centre, soft = 0
+                    {
+                        g.edgeHeight = g.height;
+                        g.softEdge = 0.0f;
+                    }
+                    g.isMod = false;
+                    g.tool = kGrassPlant;
                     g_grassStrokes.push_back(g);
                     if (g.seed >= g_grassNextSeed)
                         g_grassNextSeed = g.seed + 1u;
+                }
+            }
+            else if (key == "gmod" && g_grassStrokes.size() < kRdMaxGrassStrokes) // FEAT-GRASS2
+            {
+                RdGrassStroke g;
+                if (std::sscanf(val.c_str(), "%f,%f,%f,%f,%d,%f,%f,%f,%f",
+                                &g.pos[0], &g.pos[1], &g.pos[2],
+                                &g.radius, &g.tool, &g.strength,
+                                &g.color[0], &g.color[1], &g.color[2]) == 9)
+                {
+                    g.isMod = true;
+                    g.seed = g_grassNextSeed++;
+                    g_grassStrokes.push_back(g);
                 }
             }
         }
@@ -410,15 +433,25 @@ bool ps2xLampsSave()
                       p.color[0], p.color[1], p.color[2]);
         f << buf;
     }
-    for (const RdGrassStroke &g : g_grassStrokes) // FEAT-GRASS
+    for (const RdGrassStroke &g : g_grassStrokes) // FEAT-GRASS FEAT-GRASS2
     {
-        char buf[320];
-        std::snprintf(buf, sizeof(buf), "grass=%.3f,%.3f,%.3f,%.5f,%.5f,%.5f,%.2f,%.2f,%.2f,%.4f,%.4f,%.4f,%u\n",
-                      g.pos[0], g.pos[1], g.pos[2],
-                      g.normal[0], g.normal[1], g.normal[2],
-                      g.radius, g.height, g.density,
-                      g.color[0], g.color[1], g.color[2],
-                      g.seed);
+        char buf[384];
+        if (g.isMod)
+        {
+            std::snprintf(buf, sizeof(buf), "gmod=%.3f,%.3f,%.3f,%.2f,%d,%.3f,%.4f,%.4f,%.4f\n",
+                          g.pos[0], g.pos[1], g.pos[2],
+                          g.radius, g.tool, g.strength,
+                          g.color[0], g.color[1], g.color[2]);
+        }
+        else
+        {
+            std::snprintf(buf, sizeof(buf), "grass=%.3f,%.3f,%.3f,%.5f,%.5f,%.5f,%.2f,%.2f,%.2f,%.4f,%.4f,%.4f,%u,%.2f,%.3f\n",
+                          g.pos[0], g.pos[1], g.pos[2],
+                          g.normal[0], g.normal[1], g.normal[2],
+                          g.radius, g.height, g.density,
+                          g.color[0], g.color[1], g.color[2],
+                          g.seed, g.edgeHeight, g.softEdge);
+        }
         f << buf;
     }
     f.flush();
@@ -725,24 +758,61 @@ void ps2xGrassBrushScaleRadius(float mul) // FEAT-GRASS
     g_grassBrush.radius = r;
 }
 
-int ps2xGrassAddStroke(const float pos[3], const float normal[3]) // FEAT-GRASS
+int ps2xGrassAddStroke(const float pos[3], const float normal[3]) // FEAT-GRASS FEAT-GRASS2
 {
     std::lock_guard<std::mutex> lock(g_lampsMutex);
     if (g_grassStrokes.size() >= kRdMaxGrassStrokes)
+    {
+        ps2xSafeLog("[grass] full cap=%u\n", kRdMaxGrassStrokes);
         return -1;
+    }
     recordUndoBeforeChangeLocked();
     RdGrassStroke g;
+    g.isMod = false;
     g.pos[0] = pos[0]; g.pos[1] = pos[1]; g.pos[2] = pos[2];
     g.normal[0] = normal[0]; g.normal[1] = normal[1]; g.normal[2] = normal[2];
     g.radius = g_grassBrush.radius;
     g.height = g_grassBrush.height;
+    g.edgeHeight = g_grassBrush.edgeHeight;
+    g.softEdge = g_grassBrush.softEdge;
     g.density = g_grassBrush.density;
+    g.color[0] = g_grassBrush.color[0]; g.color[1] = g_grassBrush.color[1]; g.color[2] = g_grassBrush.color[2];
+    g.seed = g_grassNextSeed++;
+    g.tool = kGrassPlant;
+    g_grassStrokes.push_back(g);
+    ++g_grassGen;
+    g_unsaved = true;
+    return static_cast<int>(g_grassStrokes.size()) - 1;
+}
+
+int ps2xGrassAddMod(const float pos[3], int tool, float strength) // FEAT-GRASS2
+{
+    std::lock_guard<std::mutex> lock(g_lampsMutex);
+    if (g_grassStrokes.size() >= kRdMaxGrassStrokes)
+    {
+        ps2xSafeLog("[grass] full cap=%u\n", kRdMaxGrassStrokes);
+        return -1;
+    }
+    recordUndoBeforeChangeLocked();
+    RdGrassStroke g;
+    g.isMod = true;
+    g.pos[0] = pos[0]; g.pos[1] = pos[1]; g.pos[2] = pos[2];
+    g.radius = g_grassBrush.radius;
+    g.tool = (tool < kGrassTaller || tool > kGrassRecolour) ? kGrassTaller : tool;
+    g.strength = (strength < 0.05f) ? 0.05f : (strength > 1.0f ? 1.0f : strength);
     g.color[0] = g_grassBrush.color[0]; g.color[1] = g_grassBrush.color[1]; g.color[2] = g_grassBrush.color[2];
     g.seed = g_grassNextSeed++;
     g_grassStrokes.push_back(g);
     ++g_grassGen;
     g_unsaved = true;
     return static_cast<int>(g_grassStrokes.size()) - 1;
+}
+
+void ps2xGrassSetTool(int tool) // FEAT-GRASS2
+{
+    std::lock_guard<std::mutex> lock(g_lampsMutex);
+    if (tool >= kGrassPlant && tool <= kGrassRecolour)
+        g_grassBrush.tool = tool;
 }
 
 int ps2xGrassEraseNear(const float pos[3], float radius) // FEAT-GRASS

@@ -7,7 +7,7 @@
 #include <memory>
 #include <vector>
 
-constexpr uint32_t kRdMaxGrassBlades = 200000u;
+constexpr uint32_t kRdMaxGrassBlades = 300000u; // FEAT-GRASS2
 
 struct RdGrassBlade
 {

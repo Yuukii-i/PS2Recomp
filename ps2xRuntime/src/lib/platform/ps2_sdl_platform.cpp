@@ -101,6 +101,7 @@ namespace
         bool framebufferResized = false;
         std::atomic<int32_t> presentDstX{0}, presentDstY{0}, presentDstW{0}, presentDstH{0}; // FEAT-PICK
         std::atomic<uint32_t> presentSwapW{0}, presentSwapH{0}; // FEAT-PICK
+        std::atomic<bool> rdPresenting{false}; // FIX-PICKMAP
 
         SDL_Window *window = nullptr;
         SDL_Gamepad *gamepad = nullptr;
@@ -1557,6 +1558,12 @@ namespace // FIX-RDG4Q
                     }
                 }
                 if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat &&
+                    !ps2xSdlImGuiWantsKeyboard() && ps2xFreeCamActive() && ps2xGrassBrushActive()) // FEAT-GRASS2
+                {
+                    if (ev.key.scancode >= SDL_SCANCODE_1 && ev.key.scancode <= SDL_SCANCODE_6)
+                        ps2xGrassSetTool(1 + static_cast<int>(ev.key.scancode - SDL_SCANCODE_1));
+                }
+                if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat &&
                     !ps2xSdlImGuiWantsKeyboard() && ps2xFreeCamActive() &&
                     (ev.key.mod & SDL_KMOD_CTRL) != 0) // FEAT-UNDO
                 {
@@ -1664,7 +1671,22 @@ namespace // FIX-RDG4Q
                 const uint32_t swapH = g_sdl.presentSwapH.load(std::memory_order_relaxed);
                 int winW = 0, winH = 0;
                 SDL_GetWindowSize(g_sdl.window, &winW, &winH);
-                if (dstW > 0 && dstH > 0 && winW > 0 && winH > 0 && swapW > 0 && swapH > 0)
+                if (g_sdl.rdPresenting.load(std::memory_order_relaxed)) // FIX-PICKMAP
+                {
+                    if (winW > 0 && winH > 0)
+                    {
+                        float mx = 0.0f, my = 0.0f;
+                        SDL_GetMouseState(&mx, &my);
+                        const float u = mx / static_cast<float>(winW);
+                        const float v = my / static_cast<float>(winH);
+                        ps2xLampsSetPointer(u >= 0.0f && u <= 1.0f && v >= 0.0f && v <= 1.0f, u, v);
+                    }
+                    else
+                    {
+                        ps2xLampsSetPointer(false, 0.0f, 0.0f);
+                    }
+                }
+                else if (dstW > 0 && dstH > 0 && winW > 0 && winH > 0 && swapW > 0 && swapH > 0)
                 {
                     float mx = 0.0f, my = 0.0f;
                     SDL_GetMouseState(&mx, &my);
@@ -1797,6 +1819,7 @@ void ps2xSdlPresent()
     {
         return;
     }
+    g_sdl.rdPresenting.store(false, std::memory_order_relaxed); // FIX-PICKMAP
 
     if (g_sdl.framebufferResized || g_sdl.swapchainExtent.width == 0 || g_sdl.swapchainExtent.height == 0)
     {
@@ -2361,6 +2384,7 @@ bool ps2xSdlVkBeginRdFrame(VkCommandBuffer *cb, VkImage *swapImage, uint32_t *w,
     }
 
     const uint32_t curFrame = g_sdl.frameInFlight;
+    g_sdl.rdPresenting.store(true, std::memory_order_relaxed); // FIX-PICKMAP
     ps2xFsrVkMark("frame fence wait"); // FEAT-FSR2
     vkWaitForFences(g_sdl.device, 1, &g_sdl.inFlightFences[curFrame], VK_TRUE, UINT64_MAX);
     ps2xFsrVkMark(nullptr); // FEAT-FSR2

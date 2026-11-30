@@ -78,8 +78,10 @@ struct EnhFxUniforms // FEAT-ENH4: std140, matches shaders/fx_effects.frag
     float formSky[4];           // FEAT-FORM: rgb = skycolor, w = strength
     float formGround[4];        // FEAT-FORM: rgb = groundcolor, w = smooth
     float formExtra[4];         // FEAT-FORM: x = sun
+    float brushPreview[4];      // FIX-PREVIEW: xyz = hit point, w = brush radius
+    float brushShape[4];        // FEAT-GRASS2: x = centre height, y = edge height, z = show, w = 0
 };
-static_assert(sizeof(EnhFxUniforms) == (6 * 16 + 485 * 4) * sizeof(float), "std140 layout"); // FEAT-ENH4 FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FEAT-LIGHT1 FEAT-ATMO FIX-SHAFT2 FEAT-LAMP FEAT-NIGHT FEAT-PICK FEAT-BEAM FEAT-MIST FEAT-GLOW FEAT-FORM
+static_assert(sizeof(EnhFxUniforms) == (6 * 16 + 487 * 4) * sizeof(float), "std140 layout"); // FEAT-ENH4 FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FEAT-LIGHT1 FEAT-ATMO FIX-SHAFT2 FEAT-LAMP FEAT-NIGHT FEAT-PICK FEAT-BEAM FEAT-MIST FEAT-GLOW FEAT-FORM FIX-PREVIEW FEAT-GRASS2
 
 struct EnhShistUniforms // FIX-SCN22: std140, matches shaders/fx_shist.frag
 {
@@ -2392,7 +2394,18 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
                                 u.lampPreview[0] = hitPt[0];
                                 u.lampPreview[1] = hitPt[1];
                                 u.lampPreview[2] = hitPt[2];
-                                u.lampPreview[3] = erasing ? 3.0f : 2.0f;
+                                u.lampPreview[3] = erasing ? 3.0f : (grassBrushOn ? 4.0f : 2.0f); // FIX-PREVIEW
+                                u.brushPreview[0] = hitPt[0]; // FIX-PREVIEW
+                                u.brushPreview[1] = hitPt[1];
+                                u.brushPreview[2] = hitPt[2];
+                                u.brushPreview[3] = grassBrushOn ? lampSnap.grassBrush.radius : lampSnap.brush.radius;
+                                if (grassBrushOn && !erasing && lampSnap.grassBrush.tool == kGrassPlant) // FEAT-GRASS2
+                                {
+                                    u.brushShape[0] = lampSnap.grassBrush.height;
+                                    u.brushShape[1] = lampSnap.grassBrush.edgeHeight;
+                                    u.brushShape[2] = 1.0f;
+                                    u.brushShape[3] = 0.0f;
+                                }
                             }
                             else
                             {
@@ -2443,18 +2456,38 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
                             hitPt[0],
                             grassBrushOn ? hitPt[1] : (hitPt[1] + 0.5f * lampSnap.brush.height),
                             hitPt[2]};
-                        const float minStep = (grassBrushOn ? lampSnap.grassBrush.radius : lampSnap.brush.radius) * 0.5f;
-                        bool shouldAdd = pressed || !s_hasLastPaint;
-                        if (!shouldAdd)
+                        const bool isGrassSculpt = grassBrushOn && (lampSnap.grassBrush.tool != kGrassPlant);
+                        const float minStep = grassBrushOn
+                                                  ? (lampSnap.grassBrush.radius * (isGrassSculpt ? 0.35f : 0.5f))
+                                                  : (lampSnap.brush.radius * 0.5f);
+                        bool shouldAdd = pressed;
+                        if (!shouldAdd && !(grassBrushOn && !isGrassSculpt && lampSnap.grassBrush.placeOnce))
                         {
-                            const float dx = paintPos[0] - s_lastPaintPos[0];
-                            const float dy = paintPos[1] - s_lastPaintPos[1];
-                            const float dz = paintPos[2] - s_lastPaintPos[2];
-                            shouldAdd = (dx * dx + dy * dy + dz * dz) >= (minStep * minStep);
+                            if (!s_hasLastPaint)
+                            {
+                                shouldAdd = true;
+                            }
+                            else
+                            {
+                                const float dx = paintPos[0] - s_lastPaintPos[0];
+                                const float dy = paintPos[1] - s_lastPaintPos[1];
+                                const float dz = paintPos[2] - s_lastPaintPos[2];
+                                shouldAdd = (dx * dx + dy * dy + dz * dz) >= (minStep * minStep);
+                            }
                         }
                         if (shouldAdd)
                         {
-                            const int added = grassBrushOn ? ps2xGrassAddStroke(paintPos, hitN) : ps2xMistAddPuff(paintPos);
+                            int added = -1;
+                            if (grassBrushOn)
+                            {
+                                added = isGrassSculpt
+                                            ? ps2xGrassAddMod(paintPos, lampSnap.grassBrush.tool, lampSnap.grassBrush.strength)
+                                            : ps2xGrassAddStroke(paintPos, hitN);
+                            }
+                            else
+                            {
+                                added = ps2xMistAddPuff(paintPos);
+                            }
                             if (added >= 0)
                             {
                                 s_lastPaintPos[0] = paintPos[0]; s_lastPaintPos[1] = paintPos[1]; s_lastPaintPos[2] = paintPos[2];

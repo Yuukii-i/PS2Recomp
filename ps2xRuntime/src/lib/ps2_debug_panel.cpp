@@ -2462,13 +2462,27 @@ namespace
             RdGrassBrush gb = gSnap.grassBrush;
             bool gbChanged = false;
             gbChanged |= ImGui::Checkbox("Brush mode (H)", &gb.active);
+            static const char *const kGrassTools[] = {
+                "1 Plant", "2 Taller", "3 Shorter", "4 Thicker", "5 Thinner", "6 Recolour"
+            }; // FEAT-GRASS2
+            int toolIdx = std::clamp(gb.tool - 1, 0, 5);
+            if (ImGui::Combo("Tool (1-6)", &toolIdx, kGrassTools, 6))
+            {
+                gb.tool = toolIdx + 1;
+                gbChanged = true;
+            }
+            if (gb.tool != kGrassPlant)
+                gbChanged |= ImGui::SliderFloat("Strength", &gb.strength, 0.05f, 1.0f, "%.2f");
             gbChanged |= ImGui::SliderFloat("Brush radius", &gb.radius, 30.0f, 1500.0f, "%.0f");
-            gbChanged |= ImGui::SliderFloat("Brush height", &gb.height, 5.0f, 150.0f, "%.0f");
-            gbChanged |= ImGui::SliderFloat("Brush density", &gb.density, 1.0f, 200.0f, "%.0f");
+            gbChanged |= ImGui::SliderFloat("Centre height", &gb.height, 5.0f, 200.0f, "%.0f");
+            gbChanged |= ImGui::SliderFloat("Edge height", &gb.edgeHeight, 0.0f, 200.0f, "%.0f");
+            gbChanged |= ImGui::SliderFloat("Soft edge", &gb.softEdge, 0.0f, 1.0f, "%.2f");
+            gbChanged |= ImGui::SliderFloat("Density", &gb.density, 10.0f, 1500.0f, "%.0f", ImGuiSliderFlags_Logarithmic);
             gbChanged |= ImGui::ColorEdit3("Brush colour", gb.color, ImGuiColorEditFlags_Float);
+            gbChanged |= ImGui::Checkbox("Place once", &gb.placeOnce);
             if (gbChanged)
                 ps2xGrassBrushSet(gb);
-            ImGui::Text("Strokes: %zu / %u", gSnap.grassStrokes.size(), kRdMaxGrassStrokes);
+            ImGui::Text("Entries: %zu / %u", gSnap.grassStrokes.size(), kRdMaxGrassStrokes);
             static bool s_confirmClearGrass = false;
             if (!s_confirmClearGrass)
             {

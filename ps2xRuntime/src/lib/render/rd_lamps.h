@@ -7,26 +7,46 @@
 constexpr uint32_t kRdMaxLamps = 32u;
 constexpr uint32_t kRdMaxBeams = 16u; // FEAT-BEAM
 constexpr uint32_t kRdMaxPuffs = 128u; // FEAT-MIST
-constexpr uint32_t kRdMaxGrassStrokes = 512u; // FEAT-GRASS
+constexpr uint32_t kRdMaxGrassStrokes = 2048u; // FEAT-GRASS FEAT-GRASS2
 
-struct RdGrassStroke // FEAT-GRASS
+enum RdGrassTool // FEAT-GRASS2
 {
+    kGrassPlant = 1,
+    kGrassTaller = 2,
+    kGrassShorter = 3,
+    kGrassThicker = 4,
+    kGrassThinner = 5,
+    kGrassRecolour = 6
+};
+
+struct RdGrassStroke // FEAT-GRASS FEAT-GRASS2
+{
+    bool isMod = false;
     float pos[3] = {0.0f, 0.0f, 0.0f};
     float normal[3] = {0.0f, 1.0f, 0.0f};
     float radius = 150.0f;
     float height = 35.0f;
-    float density = 40.0f;
+    float edgeHeight = 21.0f;
+    float softEdge = 0.4f;
+    float density = 300.0f;
     float color[3] = {0.36f, 0.55f, 0.18f};
     uint32_t seed = 1u;
+    int tool = kGrassPlant;
+    float strength = 0.25f;
 };
 
-struct RdGrassBrush // FEAT-GRASS
+struct RdGrassBrush // FEAT-GRASS FEAT-GRASS2
 {
     bool active = false;
     float radius = 150.0f;
     float height = 35.0f;
-    float density = 40.0f;
+    float edgeHeight = 21.0f;
+    float softEdge = 0.4f;
+    float density = 300.0f;
     float color[3] = {0.36f, 0.55f, 0.18f};
+    bool placeOnce = false;
+    int tool = kGrassPlant;
+    float strength = 0.25f;
 };
 
 struct RdPuff // FEAT-MIST
@@ -128,5 +148,7 @@ bool ps2xGrassBrushActive(); // FEAT-GRASS
 void ps2xGrassBrushSet(const RdGrassBrush &b); // FEAT-GRASS
 void ps2xGrassBrushScaleRadius(float mul); // FEAT-GRASS
 int ps2xGrassAddStroke(const float pos[3], const float normal[3]); // FEAT-GRASS
+int ps2xGrassAddMod(const float pos[3], int tool, float strength); // FEAT-GRASS2
+void ps2xGrassSetTool(int tool); // FEAT-GRASS2
 int ps2xGrassEraseNear(const float pos[3], float radius); // FEAT-GRASS
 void ps2xGrassClearAll(); // FEAT-GRASS
