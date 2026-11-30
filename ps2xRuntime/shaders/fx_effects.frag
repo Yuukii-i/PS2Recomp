@@ -72,6 +72,9 @@ layout(std140, set = 0, binding = 6) uniform Settings {
     vec4 uBrushShape;       // FEAT-GRASS2 FEAT-AIDS: z=0 off, z=1 grass (x=centreH, y=edgeH), z=2 fog (x=h), w=highlightMist
     vec4 uSkySun;           // FEAT-OURSUN: rgb = color, w = size (rad, 0 = off)
     vec4 uSkySunExtra;      // FEAT-OURSUN: x = glow, y = showOurSun (0/1)
+    vec4 uShapeInfo;        // FEAT-SHAPE: x = shape (0/1/2), y = angle (rad), z = aspect
+    vec4 uAreaInfo;         // FEAT-AREA: x = count, y = closed (0/1)
+    vec4 uAreaPts[32];      // FEAT-AREA: xyz = point pos
 };
 
 layout(set = 0, binding = 7) uniform sampler2DShadow uSunMap; // FEAT-SCN4
@@ -962,39 +965,73 @@ void main()
         color = mix(color, mix(color, sCol, mask), shoulder);
     }
 
-    if (!s.sky && uLampInfo.y > 0.5 && uBrushPreview.w > 0.0) // FIX-PREVIEW: world-size brush preview
+    if (!s.sky && uLampInfo.y > 0.5 && uBrushPreview.w > 0.0) // FIX-PREVIEW FEAT-SHAPE: world-size brush preview
     {
-        float r = length(s.world - uBrushPreview.xyz);
         float radius = uBrushPreview.w;
         float lw = max(1.5, s.dist * 0.002);
         vec3 bCol = (uLampPreview.w > 4.5) ? vec3(0.55, 0.55, 0.55) : // FEAT-GRASS3: blocked steep/height
                     (uLampPreview.w > 3.5) ? vec3(0.25, 0.95, 0.35) :
                     (uLampPreview.w > 2.5) ? vec3(1.0, 0.2, 0.2) :
                                              vec3(0.4, 0.9, 1.0);
-        if (r < radius)
+        float dx = s.world.x - uBrushPreview.x;
+        float dz = s.world.z - uBrushPreview.z;
+        bool inside = false;
+        bool onOuter = false;
+        bool onInner = false;
+        if (uShapeInfo.x < 0.5) // Circle
+        {
+            float r = length(s.world - uBrushPreview.xyz);
+            inside = (r < radius);
+            onOuter = (abs(r - radius) < lw);
+            onInner = (abs(r - radius * 0.5) < lw * 0.75);
+        }
+        else // Square (1) or Rectangle (2)
+        {
+            float c = cos(uShapeInfo.y);
+            float sn = sin(uShapeInfo.y);
+            float lx = dx * c + dz * sn;
+            float lz = -dx * sn + dz * c;
+            float hx = radius;
+            float asp = (uShapeInfo.x > 1.5) ? max(uShapeInfo.z, 1.0) : 1.0;
+            float hz = radius / asp;
+            float alx = abs(lx);
+            float alz = abs(lz);
+            inside = (alx < hx && alz < hz);
+            onOuter = (abs(alx - hx) < lw && alz <= hz + lw) || (abs(alz - hz) < lw && alx <= hx + lw);
+            onInner = (abs(alx - hx * 0.5) < lw * 0.75 && alz <= hz * 0.5 + lw) ||
+                      (abs(alz - hz * 0.5) < lw * 0.75 && alx <= hx * 0.5 + lw);
+        }
+        if (inside)
             color = mix(color, bCol, 0.12);
-        if (abs(r - radius) < lw)
+        if (onOuter)
             color = mix(color, bCol, 0.85);
-        else if (abs(r - radius * 0.5) < lw * 0.75)
+        else if (onInner)
             color = mix(color, bCol, 0.35);
 
-        if (uBrushShape.z > 0.5 && uBrushShape.z < 1.5) // FEAT-GRASS2: 13 height-profile dots
+        if (uBrushShape.z > 0.5 && uBrushShape.z < 1.5) // FEAT-GRASS2 FEAT-SHAPE: 13 height-profile dots
         {
-            vec4 hNearC = uWorldFromNdc * vec4(0.0, 0.0, 0.2, 1.0);
-            vec4 hFarC = uWorldFromNdc * vec4(0.0, 0.0, 0.8, 1.0);
-            vec3 camRight = vec3(1.0, 0.0, 0.0);
-            if (abs(hNearC.w) > 1e-20 && abs(hFarC.w) > 1e-20)
+            vec3 axisDir = vec3(1.0, 0.0, 0.0);
+            if (uShapeInfo.x >= 0.5)
             {
-                vec3 fwd = normalize((hFarC.xyz / hFarC.w) - (hNearC.xyz / hNearC.w));
-                vec3 cr = cross(fwd, vec3(0.0, 1.0, 0.0));
-                if (length(cr) > 1e-5)
-                    camRight = normalize(cr);
+                axisDir = vec3(cos(uShapeInfo.y), 0.0, sin(uShapeInfo.y));
+            }
+            else
+            {
+                vec4 hNearC = uWorldFromNdc * vec4(0.0, 0.0, 0.2, 1.0);
+                vec4 hFarC = uWorldFromNdc * vec4(0.0, 0.0, 0.8, 1.0);
+                if (abs(hNearC.w) > 1e-20 && abs(hFarC.w) > 1e-20)
+                {
+                    vec3 fwd = normalize((hFarC.xyz / hFarC.w) - (hNearC.xyz / hNearC.w));
+                    vec3 cr = cross(fwd, vec3(0.0, 1.0, 0.0));
+                    if (length(cr) > 1e-5)
+                        axisDir = normalize(cr);
+                }
             }
             for (int k = -6; k <= 6; ++k)
             {
                 float fk = float(k) / 6.0;
                 float hDot = mix(uBrushShape.x, uBrushShape.y, smoothstep(0.0, 1.0, abs(fk)));
-                vec3 dotPos = uBrushPreview.xyz + camRight * (fk * radius) + vec3(0.0, hDot, 0.0);
+                vec3 dotPos = uBrushPreview.xyz + axisDir * (fk * radius) + vec3(0.0, hDot, 0.0);
                 vec4 clipD = uClipFromWorld * vec4(dotPos, 1.0);
                 if (clipD.w > 0.0)
                 {
@@ -1060,6 +1097,48 @@ void main()
                 if (distTop <= 5.0)
                     color = vec3(0.4, 0.9, 1.0);
                 else if (distTop <= 6.5)
+                    color = vec3(0.05);
+            }
+        }
+    }
+
+    if (!s.sky && uLampInfo.y > 0.5 && uAreaInfo.x > 0.5) // FEAT-AREA: polygon selector preview
+    {
+        int nPts = clamp(int(uAreaInfo.x + 0.5), 0, 32);
+        float lw = max(2.0, s.dist * 0.0025);
+        vec3 lineCol = vec3(0.35, 1.0, 0.55);
+        for (int i = 0; i + 1 < nPts; ++i)
+        {
+            vec2 a = uAreaPts[i].xz;
+            vec2 b = uAreaPts[i + 1].xz;
+            vec2 ab = b - a;
+            float ab2 = dot(ab, ab);
+            float t = (ab2 > 1e-6) ? clamp(dot(s.world.xz - a, ab) / ab2, 0.0, 1.0) : 0.0;
+            float d = length(s.world.xz - (a + ab * t));
+            if (d < lw)
+                color = mix(color, lineCol, 0.85);
+        }
+        if (uAreaInfo.y > 0.5 && nPts >= 3)
+        {
+            vec2 a = uAreaPts[nPts - 1].xz;
+            vec2 b = uAreaPts[0].xz;
+            vec2 ab = b - a;
+            float segLen = length(ab);
+            float t = (segLen > 1e-4) ? clamp(dot(s.world.xz - a, ab) / (segLen * segLen), 0.0, 1.0) : 0.0;
+            float d = length(s.world.xz - (a + ab * t));
+            if (d < lw && fract((t * segLen) / (lw * 6.0)) < 0.5)
+                color = mix(color, lineCol, 0.75);
+        }
+        for (int i = 0; i < nPts; ++i)
+        {
+            vec4 clipP = uClipFromWorld * vec4(uAreaPts[i].xyz, 1.0);
+            if (clipP.w > 0.0)
+            {
+                vec2 dp = (clipP.xy / clipP.w * 0.5 + 0.5) * uViewport.zw + uViewport.xy;
+                float distPx = length(p - dp);
+                if (distPx <= 4.0)
+                    color = lineCol;
+                else if (distPx <= 5.5)
                     color = vec3(0.05);
             }
         }

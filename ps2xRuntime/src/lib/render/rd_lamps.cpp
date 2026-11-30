@@ -27,6 +27,9 @@ uint64_t g_grassGen = 0;                   // FEAT-GRASS
 uint32_t g_grassNextSeed = 1u;             // FEAT-GRASS
 bool g_ctrlDown = false;     // FEAT-MIST
 bool g_highlightMist = false; // FEAT-AIDS
+bool g_areaMode = false;      // FEAT-AREA
+std::vector<float> g_areaPts; // FEAT-AREA
+bool g_areaFillPending = false; // FEAT-AREA
 bool g_unsaved = false;
 std::string g_stage;
 std::string g_filePath;
@@ -81,9 +84,9 @@ bool puffEqual(const RdPuff &a, const RdPuff &b) // FEAT-UNDO
            a.color[0] == b.color[0] && a.color[1] == b.color[1] && a.color[2] == b.color[2];
 }
 
-bool grassEqual(const RdGrassStroke &a, const RdGrassStroke &b) // FEAT-GRASS FEAT-GRASS2 FEAT-GRASS3
+bool grassEqual(const RdGrassStroke &a, const RdGrassStroke &b) // FEAT-GRASS FEAT-GRASS2 FEAT-GRASS3 FEAT-SHAPE FEAT-AREA
 {
-    return a.isMod == b.isMod &&
+    return a.isMod == b.isMod && a.isArea == b.isArea && a.areaPts == b.areaPts &&
            a.pos[0] == b.pos[0] && a.pos[1] == b.pos[1] && a.pos[2] == b.pos[2] &&
            a.normal[0] == b.normal[0] && a.normal[1] == b.normal[1] && a.normal[2] == b.normal[2] &&
            a.radius == b.radius && a.height == b.height && a.edgeHeight == b.edgeHeight &&
@@ -91,7 +94,7 @@ bool grassEqual(const RdGrassStroke &a, const RdGrassStroke &b) // FEAT-GRASS FE
            a.color[0] == b.color[0] && a.color[1] == b.color[1] && a.color[2] == b.color[2] &&
            a.seed == b.seed && a.tool == b.tool && a.strength == b.strength &&
            a.refY == b.refY && a.maxSlopeDeg == b.maxSlopeDeg && a.heightRange == b.heightRange &&
-           a.noStack == b.noStack; // FEAT-AIDS
+           a.noStack == b.noStack && a.shape == b.shape && a.angle == b.angle && a.aspect == b.aspect; // FEAT-AIDS FEAT-SHAPE
 }
 
 bool statesEqual(const RdUndoState &a, const RdUndoState &b) // FEAT-UNDO
@@ -246,17 +249,18 @@ void loadLampsLocked(const std::filesystem::path &path)
                     g_puffs.push_back(p);
                 }
             }
-            else if (key == "grass" && g_grassStrokes.size() < kRdMaxGrassStrokes) // FEAT-GRASS FEAT-GRASS2 FEAT-GRASS3 FEAT-AIDS
+            else if (key == "grass" && g_grassStrokes.size() < kRdMaxGrassStrokes) // FEAT-GRASS FEAT-GRASS2 FEAT-GRASS3 FEAT-AIDS FEAT-SHAPE
             {
                 RdGrassStroke g;
                 int noStackInt = 0;
-                const int n = std::sscanf(val.c_str(), "%f,%f,%f,%f,%f,%f,%f,%f,%f,%f,%f,%f,%u,%f,%f,%f,%f,%f,%d",
+                const int n = std::sscanf(val.c_str(), "%f,%f,%f,%f,%f,%f,%f,%f,%f,%f,%f,%f,%u,%f,%f,%f,%f,%f,%d,%d,%f,%f",
                                           &g.pos[0], &g.pos[1], &g.pos[2],
                                           &g.normal[0], &g.normal[1], &g.normal[2],
                                           &g.radius, &g.height, &g.density,
                                           &g.color[0], &g.color[1], &g.color[2],
                                           &g.seed, &g.edgeHeight, &g.softEdge,
-                                          &g.refY, &g.maxSlopeDeg, &g.heightRange, &noStackInt);
+                                          &g.refY, &g.maxSlopeDeg, &g.heightRange, &noStackInt,
+                                          &g.shape, &g.angle, &g.aspect);
                 if (n >= 13)
                 {
                     if (n < 15) // existing 13-value lines: edge = centre, soft = 0
@@ -271,6 +275,12 @@ void loadLampsLocked(const std::filesystem::path &path)
                         g.heightRange = 1e9f;
                     }
                     g.noStack = (n >= 19) ? (noStackInt != 0) : false;
+                    if (n < 22)
+                    {
+                        g.shape = kBrushCircle;
+                        g.angle = 0.0f;
+                        g.aspect = 1.0f;
+                    }
                     g.isMod = false;
                     g.tool = kGrassPlant;
                     g_grassStrokes.push_back(g);
@@ -278,17 +288,63 @@ void loadLampsLocked(const std::filesystem::path &path)
                         g_grassNextSeed = g.seed + 1u;
                 }
             }
-            else if (key == "gmod" && g_grassStrokes.size() < kRdMaxGrassStrokes) // FEAT-GRASS2
+            else if (key == "gmod" && g_grassStrokes.size() < kRdMaxGrassStrokes) // FEAT-GRASS2 FEAT-SHAPE
             {
                 RdGrassStroke g;
-                if (std::sscanf(val.c_str(), "%f,%f,%f,%f,%d,%f,%f,%f,%f",
-                                &g.pos[0], &g.pos[1], &g.pos[2],
-                                &g.radius, &g.tool, &g.strength,
-                                &g.color[0], &g.color[1], &g.color[2]) == 9)
+                const int n = std::sscanf(val.c_str(), "%f,%f,%f,%f,%d,%f,%f,%f,%f,%d,%f,%f",
+                                          &g.pos[0], &g.pos[1], &g.pos[2],
+                                          &g.radius, &g.tool, &g.strength,
+                                          &g.color[0], &g.color[1], &g.color[2],
+                                          &g.shape, &g.angle, &g.aspect);
+                if (n >= 9)
                 {
+                    if (n < 12)
+                    {
+                        g.shape = kBrushCircle;
+                        g.angle = 0.0f;
+                        g.aspect = 1.0f;
+                    }
                     g.isMod = true;
                     g.seed = g_grassNextSeed++;
                     g_grassStrokes.push_back(g);
+                }
+            }
+            else if (key == "garea" && g_grassStrokes.size() < kRdMaxGrassStrokes) // FEAT-AREA
+            {
+                const char *cur = val.c_str();
+                char *endp = nullptr;
+                const long nPtsL = std::strtol(cur, &endp, 10);
+                if (endp != cur && nPtsL >= 3 && nPtsL <= static_cast<long>(kRdMaxAreaPoints))
+                {
+                    RdGrassStroke g;
+                    g.isArea = true;
+                    g.tool = kGrassPlant;
+                    const size_t nPts = static_cast<size_t>(nPtsL);
+                    g.areaPts.resize(nPts * 3u);
+                    bool ok = true;
+                    cur = endp;
+                    for (size_t i = 0; i < nPts * 3u; ++i)
+                    {
+                        if (*cur == ',') ++cur;
+                        g.areaPts[i] = std::strtof(cur, &endp);
+                        if (endp == cur) { ok = false; break; }
+                        cur = endp;
+                    }
+                    if (ok)
+                    {
+                        if (*cur == ',') ++cur;
+                        int noStackInt = 0;
+                        if (std::sscanf(cur, "%f,%f,%f,%f,%f,%f,%f,%u,%f,%f,%d",
+                                        &g.height, &g.edgeHeight, &g.softEdge, &g.density,
+                                        &g.color[0], &g.color[1], &g.color[2],
+                                        &g.seed, &g.maxSlopeDeg, &g.heightRange, &noStackInt) == 11)
+                        {
+                            g.noStack = (noStackInt != 0);
+                            g_grassStrokes.push_back(std::move(g));
+                            if (g.seed >= g_grassNextSeed)
+                                g_grassNextSeed = g.seed + 1u;
+                        }
+                    }
                 }
             }
         }
@@ -338,6 +394,8 @@ RdLampSnapshot ps2xLampsSnapshot()
     out.grassBrush = g_grassBrush;     // FEAT-GRASS
     out.grassGen = g_grassGen;         // FEAT-GRASS
     out.highlightMist = g_highlightMist; // FEAT-AIDS
+    out.areaMode = g_areaMode;           // FEAT-AREA
+    out.areaPts = g_areaPts;             // FEAT-AREA
     out.undoCount = static_cast<int>(g_undoStack.size()); // FEAT-UNDO
     out.redoCount = static_cast<int>(g_redoStack.size()); // FEAT-UNDO
     out.unsaved = g_unsaved;
@@ -446,26 +504,46 @@ bool ps2xLampsSave()
                       p.color[0], p.color[1], p.color[2]);
         f << buf;
     }
-    for (const RdGrassStroke &g : g_grassStrokes) // FEAT-GRASS FEAT-GRASS2
+    for (const RdGrassStroke &g : g_grassStrokes) // FEAT-GRASS FEAT-GRASS2 FEAT-SHAPE
     {
         char buf[384];
         if (g.isMod)
         {
-            std::snprintf(buf, sizeof(buf), "gmod=%.3f,%.3f,%.3f,%.2f,%d,%.3f,%.4f,%.4f,%.4f\n",
+            std::snprintf(buf, sizeof(buf), "gmod=%.3f,%.3f,%.3f,%.2f,%d,%.3f,%.4f,%.4f,%.4f,%d,%.2f,%.2f\n",
                           g.pos[0], g.pos[1], g.pos[2],
                           g.radius, g.tool, g.strength,
-                          g.color[0], g.color[1], g.color[2]);
+                          g.color[0], g.color[1], g.color[2],
+                          g.shape, g.angle, g.aspect);
+        }
+        else if (g.isArea) // FEAT-AREA
+        {
+            const size_t n = std::min<size_t>(g.areaPts.size() / 3u, kRdMaxAreaPoints);
+            f << "garea=" << n;
+            char pbuf[96];
+            for (size_t k = 0; k < n; ++k)
+            {
+                std::snprintf(pbuf, sizeof(pbuf), ",%.3f,%.3f,%.3f",
+                              g.areaPts[k * 3u + 0u], g.areaPts[k * 3u + 1u], g.areaPts[k * 3u + 2u]);
+                f << pbuf;
+            }
+            std::snprintf(buf, sizeof(buf), ",%.2f,%.2f,%.3f,%.2f,%.4f,%.4f,%.4f,%u,%.2f,%.2f,%d\n",
+                          g.height, g.edgeHeight, g.softEdge, g.density,
+                          g.color[0], g.color[1], g.color[2], g.seed,
+                          g.maxSlopeDeg, g.heightRange, g.noStack ? 1 : 0);
+            f << buf;
+            continue;
         }
         else
         {
-            std::snprintf(buf, sizeof(buf), "grass=%.3f,%.3f,%.3f,%.5f,%.5f,%.5f,%.2f,%.2f,%.2f,%.4f,%.4f,%.4f,%u,%.2f,%.3f,%.3f,%.2f,%.2f,%d\n",
+            std::snprintf(buf, sizeof(buf), "grass=%.3f,%.3f,%.3f,%.5f,%.5f,%.5f,%.2f,%.2f,%.2f,%.4f,%.4f,%.4f,%u,%.2f,%.3f,%.3f,%.2f,%.2f,%d,%d,%.2f,%.2f\n",
                           g.pos[0], g.pos[1], g.pos[2],
                           g.normal[0], g.normal[1], g.normal[2],
                           g.radius, g.height, g.density,
                           g.color[0], g.color[1], g.color[2],
                           g.seed, g.edgeHeight, g.softEdge,
                           g.refY, g.maxSlopeDeg, g.heightRange,
-                          g.noStack ? 1 : 0);
+                          g.noStack ? 1 : 0,
+                          g.shape, g.angle, g.aspect);
         }
         f << buf;
     }
@@ -669,17 +747,15 @@ int ps2xMistAddPuff(const float pos[3]) // FEAT-MIST FEAT-AIDS
     return static_cast<int>(g_puffs.size()) - 1;
 }
 
-int ps2xMistEraseNear(const float pos[3], float radius) // FEAT-MIST
+int ps2xMistEraseNear(const float pos[3], float radius) // FEAT-MIST FEAT-SHAPE
 {
     std::lock_guard<std::mutex> lock(g_lampsMutex);
-    const float r2 = radius * radius;
     int erased = 0;
     for (size_t i = 0; i < g_puffs.size();)
     {
         const float dx = g_puffs[i].pos[0] - pos[0];
-        const float dy = g_puffs[i].pos[1] - pos[1];
         const float dz = g_puffs[i].pos[2] - pos[2];
-        if (dx * dx + dy * dy + dz * dz <= r2)
+        if (rdBrushInside(g_brush.shape, g_brush.angle, g_brush.aspect, radius, dx, dz))
         {
             if (erased == 0)
                 recordUndoBeforeChangeLocked(); // FEAT-UNDO
@@ -825,13 +901,16 @@ int ps2xGrassAddStroke(const float pos[3], const float normal[3], float refY) //
         g.heightRange = 1e9f;
     }
     g.noStack = g_grassBrush.noStack; // FEAT-AIDS
+    g.shape = g_grassBrush.shape;     // FEAT-SHAPE
+    g.angle = g_grassBrush.angle;     // FEAT-SHAPE
+    g.aspect = g_grassBrush.aspect;   // FEAT-SHAPE
     g_grassStrokes.push_back(g);
     ++g_grassGen;
     g_unsaved = true;
     return static_cast<int>(g_grassStrokes.size()) - 1;
 }
 
-int ps2xGrassAddMod(const float pos[3], int tool, float strength) // FEAT-GRASS2 FEAT-GRASS3
+int ps2xGrassAddMod(const float pos[3], int tool, float strength) // FEAT-GRASS2 FEAT-GRASS3 FEAT-SHAPE
 {
     std::lock_guard<std::mutex> lock(g_lampsMutex);
     if (g_grassStrokes.size() >= kRdMaxGrassStrokes)
@@ -848,6 +927,9 @@ int ps2xGrassAddMod(const float pos[3], int tool, float strength) // FEAT-GRASS2
     g.strength = (strength < 0.05f) ? 0.05f : (strength > 1.0f ? 1.0f : strength);
     g.color[0] = g_grassBrush.color[0]; g.color[1] = g_grassBrush.color[1]; g.color[2] = g_grassBrush.color[2];
     g.seed = g_grassNextSeed++;
+    g.shape = g_grassBrush.shape;   // FEAT-SHAPE
+    g.angle = g_grassBrush.angle;   // FEAT-SHAPE
+    g.aspect = g_grassBrush.aspect; // FEAT-SHAPE
     g_grassStrokes.push_back(g);
     ++g_grassGen;
     g_unsaved = true;
@@ -906,17 +988,20 @@ void ps2xMistSetHighlight(bool on) // FEAT-AIDS
     g_highlightMist = on;
 }
 
-int ps2xGrassEraseNear(const float pos[3], float radius) // FEAT-GRASS
+int ps2xGrassEraseNear(const float pos[3], float radius) // FEAT-GRASS FEAT-SHAPE
 {
     std::lock_guard<std::mutex> lock(g_lampsMutex);
-    const float r2 = radius * radius;
     int erased = 0;
     for (size_t i = 0; i < g_grassStrokes.size();)
     {
+        if (g_grassStrokes[i].isArea) // FEAT-AREA
+        {
+            ++i;
+            continue;
+        }
         const float dx = g_grassStrokes[i].pos[0] - pos[0];
-        const float dy = g_grassStrokes[i].pos[1] - pos[1];
         const float dz = g_grassStrokes[i].pos[2] - pos[2];
-        if (dx * dx + dy * dy + dz * dz <= r2)
+        if (rdBrushInside(g_grassBrush.shape, g_grassBrush.angle, g_grassBrush.aspect, radius, dx, dz))
         {
             if (erased == 0)
                 recordUndoBeforeChangeLocked();
@@ -936,6 +1021,29 @@ int ps2xGrassEraseNear(const float pos[3], float radius) // FEAT-GRASS
     return erased;
 }
 
+void ps2xBrushCycleShape() // FEAT-SHAPE
+{
+    std::lock_guard<std::mutex> lock(g_lampsMutex);
+    if (g_grassBrush.active)
+        g_grassBrush.shape = (g_grassBrush.shape + 1) % 3;
+    else if (g_brush.active)
+        g_brush.shape = (g_brush.shape + 1) % 3;
+}
+
+void ps2xBrushRotate(float deltaDeg) // FEAT-SHAPE
+{
+    std::lock_guard<std::mutex> lock(g_lampsMutex);
+    auto wrapAngle = [](float a) -> float {
+        a = std::fmod(a, 360.0f);
+        if (a < 0.0f) a += 360.0f;
+        return a;
+    };
+    if (g_grassBrush.active)
+        g_grassBrush.angle = wrapAngle(g_grassBrush.angle + deltaDeg);
+    else if (g_brush.active)
+        g_brush.angle = wrapAngle(g_brush.angle + deltaDeg);
+}
+
 void ps2xGrassClearAll() // FEAT-GRASS
 {
     std::lock_guard<std::mutex> lock(g_lampsMutex);
@@ -946,4 +1054,175 @@ void ps2xGrassClearAll() // FEAT-GRASS
         ++g_grassGen;
         g_unsaved = true;
     }
+}
+
+bool ps2xAreaMode() // FEAT-AREA
+{
+    std::lock_guard<std::mutex> lock(g_lampsMutex);
+    return g_areaMode;
+}
+
+void ps2xAreaSetMode(bool on) // FEAT-AREA
+{
+    std::lock_guard<std::mutex> lock(g_lampsMutex);
+    g_areaMode = on;
+    if (!on)
+    {
+        g_areaPts.clear();
+        g_areaFillPending = false;
+    }
+}
+
+void ps2xAreaToggleMode() // FEAT-AREA
+{
+    std::lock_guard<std::mutex> lock(g_lampsMutex);
+    g_areaMode = !g_areaMode;
+    if (!g_areaMode)
+    {
+        g_areaPts.clear();
+        g_areaFillPending = false;
+    }
+}
+
+bool ps2xAreaAddPoint(const float pt[3]) // FEAT-AREA
+{
+    std::lock_guard<std::mutex> lock(g_lampsMutex);
+    if (!g_areaMode || (g_areaPts.size() / 3u) >= kRdMaxAreaPoints)
+        return false;
+    g_areaPts.push_back(pt[0]);
+    g_areaPts.push_back(pt[1]);
+    g_areaPts.push_back(pt[2]);
+    return true;
+}
+
+void ps2xAreaPopPoint() // FEAT-AREA
+{
+    std::lock_guard<std::mutex> lock(g_lampsMutex);
+    if (g_areaPts.size() >= 3u)
+        g_areaPts.resize(g_areaPts.size() - 3u);
+}
+
+void ps2xAreaClearPoints() // FEAT-AREA
+{
+    std::lock_guard<std::mutex> lock(g_lampsMutex);
+    g_areaPts.clear();
+    g_areaFillPending = false;
+}
+
+void ps2xAreaRequestFill() // FEAT-AREA
+{
+    std::lock_guard<std::mutex> lock(g_lampsMutex);
+    if (g_areaMode && (g_areaPts.size() / 3u) >= 3u)
+        g_areaFillPending = true;
+}
+
+bool ps2xAreaTakeFillRequest(std::vector<float> &outPts) // FEAT-AREA
+{
+    std::lock_guard<std::mutex> lock(g_lampsMutex);
+    if (!g_areaFillPending)
+        return false;
+    g_areaFillPending = false;
+    if ((g_areaPts.size() / 3u) < 3u)
+        return false;
+    outPts = std::move(g_areaPts);
+    g_areaPts.clear();
+    return true;
+}
+
+int ps2xGrassAddArea(const std::vector<float> &pts) // FEAT-AREA
+{
+    std::lock_guard<std::mutex> lock(g_lampsMutex);
+    const size_t n = pts.size() / 3u;
+    if (n < 3u)
+        return -1;
+    recordUndoBeforeChangeLocked();
+    float cx = 0.0f, cy = 0.0f, cz = 0.0f;
+    for (size_t i = 0; i < n; ++i)
+    {
+        cx += pts[i * 3u + 0u];
+        cy += pts[i * 3u + 1u];
+        cz += pts[i * 3u + 2u];
+    }
+    cx /= static_cast<float>(n);
+    cy /= static_cast<float>(n);
+    cz /= static_cast<float>(n);
+
+    RdGrassStroke st{};
+    st.isArea = true;
+    st.areaPts = pts;
+    st.pos[0] = cx;
+    st.pos[1] = cy;
+    st.pos[2] = cz;
+    st.normal[0] = 0.0f;
+    st.normal[1] = 1.0f;
+    st.normal[2] = 0.0f;
+    st.height = g_grassBrush.height;
+    st.edgeHeight = g_grassBrush.edgeHeight;
+    st.softEdge = g_grassBrush.softEdge;
+    st.density = g_grassBrush.density;
+    st.color[0] = g_grassBrush.color[0];
+    st.color[1] = g_grassBrush.color[1];
+    st.color[2] = g_grassBrush.color[2];
+    st.refY = cy;
+    st.maxSlopeDeg = g_grassBrush.maxSlopeDeg;
+    st.heightRange = g_grassBrush.heightRange;
+    st.noStack = g_grassBrush.noStack;
+    st.seed = 0x5A17C3E1u ^
+              (static_cast<uint32_t>(g_grassStrokes.size()) * 2654435761u) ^
+              (static_cast<uint32_t>(std::round(cx * 10.0f)) * 73856093u) ^
+              (static_cast<uint32_t>(std::round(cz * 10.0f)) * 19349663u);
+    g_grassStrokes.push_back(std::move(st));
+    ++g_grassGen;
+    g_unsaved = true;
+    return static_cast<int>(g_grassStrokes.size()) - 1;
+}
+
+bool ps2xGrassDeleteEntry(int index) // FEAT-AREA
+{
+    std::lock_guard<std::mutex> lock(g_lampsMutex);
+    if (index < 0 || index >= static_cast<int>(g_grassStrokes.size()))
+        return false;
+    recordUndoBeforeChangeLocked();
+    g_grassStrokes.erase(g_grassStrokes.begin() + index);
+    ++g_grassGen;
+    g_unsaved = true;
+    return true;
+}
+
+bool ps2xGrassDeleteAreaAt(float px, float pz) // FEAT-AREA
+{
+    std::lock_guard<std::mutex> lock(g_lampsMutex);
+    for (int i = static_cast<int>(g_grassStrokes.size()) - 1; i >= 0; --i)
+    {
+        const RdGrassStroke &g = g_grassStrokes[static_cast<size_t>(i)];
+        const size_t n = g.areaPts.size() / 3u;
+        if (g.isArea && n >= 3u && rdPolyPointInXZ(g.areaPts.data(), n, px, pz))
+        {
+            recordUndoBeforeChangeLocked();
+            g_grassStrokes.erase(g_grassStrokes.begin() + i);
+            ++g_grassGen;
+            g_unsaved = true;
+            return true;
+        }
+    }
+    return false;
+}
+
+int ps2xMistFillPuffs(const std::vector<RdPuff> &newPuffs) // FEAT-AREA
+{
+    std::lock_guard<std::mutex> lock(g_lampsMutex);
+    if (newPuffs.empty())
+        return 0;
+    recordUndoBeforeChangeLocked();
+    int added = 0;
+    for (const RdPuff &p : newPuffs)
+    {
+        if (g_puffs.size() >= kRdMaxPuffs)
+            break;
+        g_puffs.push_back(p);
+        ++added;
+    }
+    if (added > 0)
+        g_unsaved = true;
+    return added;
 }

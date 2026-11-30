@@ -5,6 +5,7 @@
 #include "runtime/ee_scheduler.h"
 #include "dev/free_cam.h" // FEAT-FREECAM
 #include "render/rd_lamps.h" // FEAT-LAMP
+#include "render/rd_grass.h" // FEAT-AREA
 
 #include <atomic> // FIX-WS3
 #include <unordered_set>
@@ -2476,10 +2477,29 @@ namespace
             RdMistBrush br = mSnap.brush;
             bool brChanged = false;
             brChanged |= ImGui::Checkbox("Brush mode (G)", &br.active);
+            if (br.active) // FEAT-AREA
+            {
+                bool areaOn = mSnap.areaMode;
+                ImGui::SameLine();
+                if (ImGui::Checkbox("Area mode (P)##fogArea", &areaOn))
+                    ps2xAreaSetMode(areaOn);
+            }
             brChanged |= ImGui::SliderFloat("Brush radius", &br.radius, 30.0f, 1500.0f, "%.0f");
             brChanged |= ImGui::SliderFloat("Brush height", &br.height, 10.0f, 800.0f, "%.0f");
             brChanged |= ImGui::SliderFloat("Brush density", &br.density, 0.0f, 1.0f);
             brChanged |= ImGui::ColorEdit3("Brush colour", br.color, ImGuiColorEditFlags_Float);
+            static const char *const kShapes[] = {"Circle", "Square", "Rectangle"}; // FEAT-SHAPE
+            int fogShape = std::clamp(br.shape, 0, 2);
+            if (ImGui::Combo("Shape (R)", &fogShape, kShapes, 3))
+            {
+                br.shape = fogShape;
+                brChanged = true;
+            }
+            if (br.shape != kBrushCircle)
+                brChanged |= ImGui::SliderFloat("Angle", &br.angle, 0.0f, 360.0f, "%.0f deg");
+            if (br.shape == kBrushRectangle)
+                brChanged |= ImGui::SliderFloat("Aspect", &br.aspect, 1.0f, 8.0f, "%.2f");
+            ImGui::TextDisabled("Note: fog puffs are always round; shape affects erase only.");
             brChanged |= ImGui::Checkbox("No stacking (N)", &br.noStack); // FEAT-AIDS
             if (brChanged)
                 ps2xMistBrushSet(br);
@@ -2518,6 +2538,13 @@ namespace
             RdGrassBrush gb = gSnap.grassBrush;
             bool gbChanged = false;
             gbChanged |= ImGui::Checkbox("Brush mode (H)", &gb.active);
+            if (gb.active) // FEAT-AREA
+            {
+                bool areaOn = gSnap.areaMode;
+                ImGui::SameLine();
+                if (ImGui::Checkbox("Area mode (P)##grassArea", &areaOn))
+                    ps2xAreaSetMode(areaOn);
+            }
             static const char *const kGrassTools[] = {
                 "1 Plant", "2 Taller", "3 Shorter", "4 Thicker", "5 Thinner", "6 Recolour", "7 Trim"
             }; // FEAT-GRASS2 FEAT-GRASS3
@@ -2530,6 +2557,17 @@ namespace
             if (gb.tool != kGrassPlant && gb.tool != kGrassTrim)
                 gbChanged |= ImGui::SliderFloat("Strength", &gb.strength, 0.05f, 1.0f, "%.2f");
             gbChanged |= ImGui::SliderFloat("Brush radius", &gb.radius, 3.0f, 1500.0f, "%.1f", ImGuiSliderFlags_Logarithmic); // FEAT-GRASS3
+            static const char *const kGrassShapes[] = {"Circle", "Square", "Rectangle"}; // FEAT-SHAPE
+            int grassShape = std::clamp(gb.shape, 0, 2);
+            if (ImGui::Combo("Shape (R)", &grassShape, kGrassShapes, 3))
+            {
+                gb.shape = grassShape;
+                gbChanged = true;
+            }
+            if (gb.shape != kBrushCircle)
+                gbChanged |= ImGui::SliderFloat("Angle", &gb.angle, 0.0f, 360.0f, "%.0f deg");
+            if (gb.shape == kBrushRectangle)
+                gbChanged |= ImGui::SliderFloat("Aspect", &gb.aspect, 1.0f, 8.0f, "%.2f");
             gbChanged |= ImGui::SliderFloat("Centre height", &gb.height, 5.0f, 200.0f, "%.0f");
             gbChanged |= ImGui::SliderFloat("Edge height", &gb.edgeHeight, 0.0f, 200.0f, "%.0f");
             gbChanged |= ImGui::SliderFloat("Soft edge", &gb.softEdge, 0.0f, 1.0f, "%.2f");
@@ -2546,6 +2584,22 @@ namespace
             if (gbChanged)
                 ps2xGrassBrushSet(gb);
             ImGui::Text("Entries: %zu / %u", gSnap.grassStrokes.size(), kRdMaxGrassStrokes);
+            { // FEAT-AREA: list grass area entries with blade count and Delete button
+                int areaNum = 0;
+                for (size_t i = 0; i < gSnap.grassStrokes.size(); ++i)
+                {
+                    if (!gSnap.grassStrokes[i].isArea)
+                        continue;
+                    ++areaNum;
+                    const uint32_t blades = ps2xGrassGetAreaBlades(i);
+                    ImGui::PushID(static_cast<int>(i));
+                    ImGui::Text("Area %d (%u blades)", areaNum, blades);
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("Delete"))
+                        ps2xGrassDeleteEntry(static_cast<int>(i));
+                    ImGui::PopID();
+                }
+            }
             static bool s_confirmClearGrass = false;
             if (!s_confirmClearGrass)
             {
@@ -3177,28 +3231,43 @@ void PS2DebugPanel::draw(PS2Runtime &runtime)
                                                 ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings;
         if (ImGui::Begin("##BrushHint", nullptr, kHintFlags))
         {
+            static const char *const kShapeNames[] = {"Circle", "Square", "Rect"}; // FEAT-SHAPE
             if (hudBrushSnap.grassBrush.active)
             {
                 static const char *const kNames[] = {
                     "1 Plant", "2 Taller", "3 Shorter", "4 Thicker", "5 Thinner", "6 Recolour", "7 Trim"
                 };
                 const int ti = std::clamp(hudBrushSnap.grassBrush.tool - 1, 0, 6);
-                ImGui::Text("Grass: %s  R=%.0f  D=%.0f  H=%.0f  Soft=%.2f%s%s%s",
-                            kNames[ti], hudBrushSnap.grassBrush.radius, hudBrushSnap.grassBrush.density,
+                const int si = std::clamp(hudBrushSnap.grassBrush.shape, 0, 2);
+                ImGui::Text("Grass: %s  Shape=%s(%.0f deg)  R=%.0f  D=%.0f  H=%.0f  Soft=%.2f%s%s%s%s",
+                            kNames[ti], kShapeNames[si], hudBrushSnap.grassBrush.angle,
+                            hudBrushSnap.grassBrush.radius, hudBrushSnap.grassBrush.density,
                             hudBrushSnap.grassBrush.height, hudBrushSnap.grassBrush.softEdge,
                             hudBrushSnap.grassBrush.placeOnce ? "  [Once]" : "",
                             hudBrushSnap.grassBrush.stayLevel ? "  [Level]" : "",
-                            hudBrushSnap.grassBrush.noStack ? "  [NoStack]" : "");
-                ImGui::Text("LMB paint  Ctrl+LMB erase  1-7 tool  F size  Shift+F dens  [/] size  Shift+[/] soft  Ctrl+Whl size  Alt+Whl H  T once  V level  N no-stack  M highlight");
+                            hudBrushSnap.grassBrush.noStack ? "  [NoStack]" : "",
+                            hudBrushSnap.areaMode ? "  [AREA]" : "");
+                if (hudBrushSnap.areaMode) // FEAT-AREA
+                    ImGui::Text("Area (%zu/%u pts): LMB add  Backspace undo pt  Enter fill  Esc clear  Ctrl+LMB del area  P exit",
+                                hudBrushSnap.areaPts.size() / 3u, kRdMaxAreaPoints);
+                else
+                    ImGui::Text("LMB paint  Ctrl+LMB erase  1-7 tool  R shape  Shift+Whl rot  F size  Shift+F dens  [/] size  Shift+[/] soft  Ctrl+Whl size  Alt+Whl H  T once  V level  N no-stack  M highlight  P area");
             }
             else if (hudBrushSnap.brush.active)
             {
-                ImGui::Text("Fog brush  R=%.0f  H=%.0f (top = %.0f units above ground)  D=%.2f%s%s",
+                const int si = std::clamp(hudBrushSnap.brush.shape, 0, 2);
+                ImGui::Text("Fog brush  Shape=%s(%.0f deg)  R=%.0f  H=%.0f (top = %.0f units above ground)  D=%.2f%s%s%s",
+                            kShapeNames[si], hudBrushSnap.brush.angle,
                             hudBrushSnap.brush.radius, hudBrushSnap.brush.height, hudBrushSnap.brush.height * 1.5f,
                             hudBrushSnap.brush.density,
                             hudBrushSnap.brush.noStack ? "  [NoStack]" : "",
-                            hudBrushSnap.highlightMist ? "  [Highlight]" : "");
-                ImGui::Text("LMB paint  Ctrl+LMB erase  F size  Shift+F dens  [/] size  Ctrl+Whl size  Alt+Whl H  N no-stack  M highlight");
+                            hudBrushSnap.highlightMist ? "  [Highlight]" : "",
+                            hudBrushSnap.areaMode ? "  [AREA]" : "");
+                if (hudBrushSnap.areaMode) // FEAT-AREA
+                    ImGui::Text("Area (%zu/%u pts): LMB add  Backspace undo pt  Enter fill  Esc clear  P exit",
+                                hudBrushSnap.areaPts.size() / 3u, kRdMaxAreaPoints);
+                else
+                    ImGui::Text("LMB paint  Ctrl+LMB erase  R shape  Shift+Whl rot  F size  Shift+F dens  [/] size  Ctrl+Whl size  Alt+Whl H  N no-stack  M highlight  P area");
             }
             if (showOurSunHint) // FEAT-OURSUN
             {

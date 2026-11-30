@@ -25,6 +25,8 @@ struct RdGrassBatch
     uint32_t bladeCount = 0;
     float refY = 0.0f;        // FEAT-GRASS3
     float heightRange = 1e9f; // FEAT-GRASS3
+    bool isArea = false;      // FEAT-AREA
+    uint32_t strokeIndex = 0; // FEAT-AREA
 };
 
 struct RdGrassField
@@ -41,3 +43,4 @@ void ps2xGrassBuildIfNeeded(const std::vector<RdGrassStroke> &strokes,
                             const std::shared_ptr<const RdScenery> &scn,
                             uint64_t scnGen,
                             const RdGrassField *&outField);
+uint32_t ps2xGrassGetAreaBlades(size_t strokeIndex); // FEAT-AREA

@@ -1591,6 +1591,10 @@ namespace // FIX-RDG4Q
                     {
                         ps2xToggleShowOurSun();
                     }
+                    else if (ev.key.scancode == SDL_SCANCODE_R && (ps2xMistBrushActive() || ps2xGrassBrushActive())) // FEAT-SHAPE
+                    {
+                        ps2xBrushCycleShape();
+                    }
                 }
                 if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat && !ps2xSdlImGuiWantsKeyboard()) // FEAT-GRASS3: F/Shift+F modal
                 {
@@ -1634,6 +1638,19 @@ namespace // FIX-RDG4Q
                             ps2xMistBrushSet(snap.brush);
                         }
                         s_brushModal = kBrushModalNone;
+                    }
+                    else if (brushAny && ev.key.scancode == SDL_SCANCODE_P) // FEAT-AREA
+                    {
+                        ps2xAreaToggleMode();
+                    }
+                    else if (brushAny && ps2xAreaMode()) // FEAT-AREA
+                    {
+                        if (ev.key.scancode == SDL_SCANCODE_BACKSPACE)
+                            ps2xAreaPopPoint();
+                        else if (ev.key.scancode == SDL_SCANCODE_RETURN || ev.key.scancode == SDL_SCANCODE_KP_ENTER)
+                            ps2xAreaRequestFill();
+                        else if (ev.key.scancode == SDL_SCANCODE_ESCAPE && s_brushModal == kBrushModalNone)
+                            ps2xAreaClearPoints();
                     }
                 }
                 if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat &&
@@ -1731,6 +1748,10 @@ namespace // FIX-RDG4Q
                             snap.brush.height = std::clamp(snap.brush.height + ev.wheel.y * 10.0f, 10.0f, 800.0f);
                             ps2xMistBrushSet(snap.brush);
                         }
+                    }
+                    else if (brushAny && (mods & SDL_KMOD_SHIFT) != 0) // FEAT-SHAPE
+                    {
+                        ps2xBrushRotate(ev.wheel.y * 15.0f);
                     }
                     else
                     {

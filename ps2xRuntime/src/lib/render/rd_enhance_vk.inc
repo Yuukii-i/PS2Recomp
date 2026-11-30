@@ -82,8 +82,11 @@ struct EnhFxUniforms // FEAT-ENH4: std140, matches shaders/fx_effects.frag
     float brushShape[4];        // FEAT-GRASS2: x = centre height, y = edge height, z = show, w = 0
     float skySun[4];            // FEAT-OURSUN: rgb = color, w = size (rad, 0 = off)
     float skySunExtra[4];       // FEAT-OURSUN: x = glow, y = showOurSun (0/1)
+    float shapeInfo[4];         // FEAT-SHAPE: x = shape (0/1/2), y = angle (rad), z = aspect
+    float areaInfo[4];          // FEAT-AREA: x = count, y = closed (0/1)
+    float areaPts[32][4];       // FEAT-AREA: xyz = point pos
 };
-static_assert(sizeof(EnhFxUniforms) == (6 * 16 + 489 * 4) * sizeof(float), "std140 layout"); // FEAT-ENH4 FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FEAT-LIGHT1 FEAT-ATMO FIX-SHAFT2 FEAT-LAMP FEAT-NIGHT FEAT-PICK FEAT-BEAM FEAT-MIST FEAT-GLOW FEAT-FORM FIX-PREVIEW FEAT-GRASS2 FEAT-OURSUN
+static_assert(sizeof(EnhFxUniforms) == (6 * 16 + 523 * 4) * sizeof(float), "std140 layout"); // FEAT-ENH4 FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FEAT-LIGHT1 FEAT-ATMO FIX-SHAFT2 FEAT-LAMP FEAT-NIGHT FEAT-PICK FEAT-BEAM FEAT-MIST FEAT-GLOW FEAT-FORM FIX-PREVIEW FEAT-GRASS2 FEAT-OURSUN FEAT-SHAPE FEAT-AREA
 
 struct EnhShistUniforms // FIX-SCN22: std140, matches shaders/fx_shist.frag
 {
@@ -2427,25 +2430,39 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
                             }
                             if (brushOn || grassBrushOn)
                             {
-                                u.lampPreview[0] = hitPt[0];
-                                u.lampPreview[1] = hitPt[1];
-                                u.lampPreview[2] = hitPt[2];
-                                u.lampPreview[3] = erasing ? 3.0f : (grassBrushOn ? (levelOk ? 4.0f : 5.0f) : 2.0f); // FIX-PREVIEW FEAT-GRASS3
-                                u.brushPreview[0] = hitPt[0]; // FIX-PREVIEW
-                                u.brushPreview[1] = hitPt[1];
-                                u.brushPreview[2] = hitPt[2];
-                                u.brushPreview[3] = grassBrushOn ? lampSnap.grassBrush.radius : lampSnap.brush.radius;
-                                if (grassBrushOn && !erasing && lampSnap.grassBrush.tool == kGrassPlant && levelOk) // FEAT-GRASS2 FEAT-GRASS3
+                                if (lampSnap.areaMode) // FEAT-AREA
                                 {
-                                    u.brushShape[0] = lampSnap.grassBrush.height;
-                                    u.brushShape[1] = lampSnap.grassBrush.edgeHeight;
-                                    u.brushShape[2] = 1.0f;
+                                    u.lampPreview[0] = hitPt[0];
+                                    u.lampPreview[1] = hitPt[1];
+                                    u.lampPreview[2] = hitPt[2];
+                                    u.lampPreview[3] = 1.0f;
                                 }
-                                else if (brushOn && !erasing) // FEAT-AIDS: fog ellipsoid preview (x = h, z = 2)
+                                else
                                 {
-                                    u.brushShape[0] = std::max(lampSnap.brush.height, 1.0f);
-                                    u.brushShape[1] = 0.0f;
-                                    u.brushShape[2] = 2.0f;
+                                    u.lampPreview[0] = hitPt[0];
+                                    u.lampPreview[1] = hitPt[1];
+                                    u.lampPreview[2] = hitPt[2];
+                                    u.lampPreview[3] = erasing ? 3.0f : (grassBrushOn ? (levelOk ? 4.0f : 5.0f) : 2.0f); // FIX-PREVIEW FEAT-GRASS3
+                                    u.brushPreview[0] = hitPt[0]; // FIX-PREVIEW
+                                    u.brushPreview[1] = hitPt[1];
+                                    u.brushPreview[2] = hitPt[2];
+                                    u.brushPreview[3] = grassBrushOn ? lampSnap.grassBrush.radius : lampSnap.brush.radius;
+                                    u.shapeInfo[0] = static_cast<float>(grassBrushOn ? lampSnap.grassBrush.shape : lampSnap.brush.shape); // FEAT-SHAPE
+                                    u.shapeInfo[1] = (grassBrushOn ? lampSnap.grassBrush.angle : lampSnap.brush.angle) * (3.14159265358979323846f / 180.0f);
+                                    u.shapeInfo[2] = std::clamp(grassBrushOn ? lampSnap.grassBrush.aspect : lampSnap.brush.aspect, 1.0f, 8.0f);
+                                    u.shapeInfo[3] = 0.0f;
+                                    if (grassBrushOn && !erasing && lampSnap.grassBrush.tool == kGrassPlant && levelOk) // FEAT-GRASS2 FEAT-GRASS3
+                                    {
+                                        u.brushShape[0] = lampSnap.grassBrush.height;
+                                        u.brushShape[1] = lampSnap.grassBrush.edgeHeight;
+                                        u.brushShape[2] = 1.0f;
+                                    }
+                                    else if (brushOn && !erasing) // FEAT-AIDS: fog ellipsoid preview (x = h, z = 2)
+                                    {
+                                        u.brushShape[0] = std::max(lampSnap.brush.height, 1.0f);
+                                        u.brushShape[1] = 0.0f;
+                                        u.brushShape[2] = 2.0f;
+                                    }
                                 }
                             }
                             else
@@ -2470,7 +2487,29 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
                     s_hasLastDragPos = false;
                     ps2xLampsEndUndoGroup();
                 }
-                if (held && hitValid)
+                if (lampSnap.areaMode) // FEAT-AREA: point-by-point selection; no painting or dragging
+                {
+                    if (s_brushing)
+                    {
+                        s_brushing = false;
+                        ps2xLampsEndUndoGroup();
+                    }
+                    s_hasLastPaint = false;
+                    if (pressed && hitValid)
+                    {
+                        if (grassBrushOn && ps2xMistCtrlDown())
+                        {
+                            if (ps2xGrassDeleteAreaAt(hitPt[0], hitPt[2]))
+                                lampSnap = ps2xLampsSnapshot();
+                        }
+                        else
+                        {
+                            if (ps2xAreaAddPoint(hitPt))
+                                lampSnap = ps2xLampsSnapshot();
+                        }
+                    }
+                }
+                else if (held && hitValid)
                 {
                     if (!s_brushing) // FEAT-UNDO
                     {
@@ -2498,9 +2537,13 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
                             grassBrushOn ? hitPt[1] : (hitPt[1] + 0.5f * lampSnap.brush.height),
                             hitPt[2]};
                         const bool isGrassSculpt = grassBrushOn && (lampSnap.grassBrush.tool != kGrassPlant);
-                        const float minStep = grassBrushOn
-                                                  ? (lampSnap.grassBrush.radius * (isGrassSculpt ? 0.35f : 0.5f))
-                                                  : (lampSnap.brush.radius * 0.5f);
+                        const int bShape = grassBrushOn ? lampSnap.grassBrush.shape : lampSnap.brush.shape; // FEAT-SHAPE
+                        const float bRad = grassBrushOn ? lampSnap.grassBrush.radius : lampSnap.brush.radius;
+                        const float bAsp = grassBrushOn ? lampSnap.grassBrush.aspect : lampSnap.brush.aspect;
+                        const float halfMin = (bShape == kBrushRectangle)
+                                                  ? (bRad / std::clamp(bAsp, 1.0f, 8.0f))
+                                                  : bRad;
+                        const float minStep = halfMin * (isGrassSculpt ? 0.35f : 0.5f);
                         bool shouldAdd = pressed;
                         if (!shouldAdd && !(grassBrushOn && !isGrassSculpt && lampSnap.grassBrush.placeOnce))
                         {
@@ -2619,6 +2662,184 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
                 ps2xLampsEndUndoGroup();
             }
             s_hasLastDragPos = false;
+        }
+    }
+    if (!freeCamOn || (!lampSnap.brush.active && !lampSnap.grassBrush.active)) // FEAT-AREA
+    {
+        if (lampSnap.areaMode || !lampSnap.areaPts.empty())
+        {
+            ps2xAreaClearPoints();
+            ps2xAreaSetMode(false);
+            lampSnap.areaMode = false;
+            lampSnap.areaPts.clear();
+        }
+    }
+    else if (lampSnap.areaMode) // FEAT-AREA
+    {
+        std::vector<float> fillPts;
+        if (ps2xAreaTakeFillRequest(fillPts))
+        {
+            const size_t nPts = fillPts.size() / 3u;
+            if (!lampSnap.brush.active && lampSnap.grassBrush.active)
+            {
+                const int idx = ps2xGrassAddArea(fillPts);
+                lampSnap = ps2xLampsSnapshot();
+                if (idx >= 0)
+                {
+                    uint64_t scnGen = 0;
+                    const std::shared_ptr<const RdScenery> scn = ps2xSceneryCurrent(scnGen);
+                    const RdGrassField *field = nullptr;
+                    ps2xGrassBuildIfNeeded(lampSnap.grassStrokes, lampSnap.grassGen, settings.grass.density, scn, scnGen, field);
+                    ps2xSafeLog("[area] grass pts=%zu blades=%u\n", nPts, ps2xGrassGetAreaBlades(static_cast<size_t>(idx)));
+                }
+            }
+            else if (lampSnap.brush.active)
+            {
+                uint64_t scnGen = 0;
+                const std::shared_ptr<const RdScenery> scn = ps2xSceneryCurrent(scnGen);
+                float minX = 1e30f, maxX = -1e30f, minY = 1e30f, maxY = -1e30f, minZ = 1e30f, maxZ = -1e30f;
+                for (size_t k = 0; k < nPts; ++k)
+                {
+                    const float x = fillPts[k * 3u + 0u];
+                    const float y = fillPts[k * 3u + 1u];
+                    const float z = fillPts[k * 3u + 2u];
+                    minX = std::min(minX, x); maxX = std::max(maxX, x);
+                    minY = std::min(minY, y); maxY = std::max(maxY, y);
+                    minZ = std::min(minZ, z); maxZ = std::max(maxZ, z);
+                }
+                const size_t freeSlots = (kRdMaxPuffs > lampSnap.puffs.size()) ? (kRdMaxPuffs - lampSnap.puffs.size()) : 0u;
+                if (freeSlots == 0u)
+                {
+                    ps2xSafeLog("[area] fog pts=%zu puffs=0 (no free slots)\n", nPts);
+                    lampSnap = ps2xLampsSnapshot();
+                }
+                else
+                {
+                    float puffRadius = std::max(lampSnap.brush.radius, 1.0f);
+                    std::vector<std::pair<float, float>> gridXZ;
+                    for (int iter = 0; iter < 32; ++iter)
+                    {
+                        gridXZ.clear();
+                        const float spacing = 0.9f * puffRadius;
+                        const float rowStep = spacing * 0.8660254f;
+                        int row = 0;
+                        for (float z = minZ; z <= maxZ + 1e-3f; z += rowStep, ++row)
+                        {
+                            const float xOff = (row & 1) ? (0.5f * spacing) : 0.0f;
+                            for (float x = minX + xOff; x <= maxX + 1e-3f; x += spacing)
+                            {
+                                if (rdPolyPointInXZ(fillPts.data(), nPts, x, z))
+                                    gridXZ.emplace_back(x, z);
+                            }
+                        }
+                        if (gridXZ.size() <= freeSlots)
+                            break;
+                        puffRadius *= 1.25f;
+                    }
+                    if (puffRadius > lampSnap.brush.radius * 1.001f)
+                        ps2xSafeLog("[area] fog enlarged radius=%.1f->%.1f (free=%zu)\n",
+                                    lampSnap.brush.radius, puffRadius, freeSlots);
+
+                    std::vector<RdPuff> newPuffs;
+                    if (scn && !gridXZ.empty())
+                    {
+                        const float rayY0 = maxY + 300.0f;
+                        const float yMinOk = minY - 300.0f;
+                        const float yMaxOk = maxY + 300.0f;
+                        const float noStackR2 = (0.5f * puffRadius) * (0.5f * puffRadius);
+                        for (const auto &pt : gridXZ)
+                        {
+                            const float gx = pt.first;
+                            const float gz = pt.second;
+                            float bestT = 1e30f;
+                            for (const RdSceneryPiece &pc : scn->pieces)
+                            {
+                                const size_t nv = pc.positions.size() / 3u;
+                                for (size_t ii = 0; ii + 2u < pc.indices.size(); ii += 3u)
+                                {
+                                    const uint32_t i0 = pc.indices[ii], i1 = pc.indices[ii + 1u], i2 = pc.indices[ii + 2u];
+                                    if (i0 >= nv || i1 >= nv || i2 >= nv) continue;
+                                    const float *v0 = &pc.positions[i0 * 3u];
+                                    const float *v1 = &pc.positions[i1 * 3u];
+                                    const float *v2 = &pc.positions[i2 * 3u];
+                                    const float minTriX = std::min({v0[0], v1[0], v2[0]});
+                                    const float maxTriX = std::max({v0[0], v1[0], v2[0]});
+                                    if (gx < minTriX || gx > maxTriX) continue;
+                                    const float minTriZ = std::min({v0[2], v1[2], v2[2]});
+                                    const float maxTriZ = std::max({v0[2], v1[2], v2[2]});
+                                    if (gz < minTriZ || gz > maxTriZ) continue;
+
+                                    const float e1[3] = {v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2]};
+                                    const float e2[3] = {v2[0] - v0[0], v2[1] - v0[1], v2[2] - v0[2]};
+                                    // rd = (0, -1, 0) => pvec = rd x e2 = (-e2[2], 0, e2[0])
+                                    const float det = -e1[0] * e2[2] + e1[2] * e2[0];
+                                    if (std::fabs(det) < 1e-7f) continue;
+                                    const float invDet = 1.0f / det;
+                                    const float tvec[3] = {gx - v0[0], rayY0 - v0[1], gz - v0[2]};
+                                    const float bu = (-tvec[0] * e2[2] + tvec[2] * e2[0]) * invDet;
+                                    if (bu < 0.0f || bu > 1.0f) continue;
+                                    const float qvec[3] = {
+                                        tvec[1] * e1[2] - tvec[2] * e1[1],
+                                        tvec[2] * e1[0] - tvec[0] * e1[2],
+                                        tvec[0] * e1[1] - tvec[1] * e1[0]};
+                                    const float bv = (-qvec[1]) * invDet;
+                                    if (bv < 0.0f || bu + bv > 1.0f) continue;
+                                    const float t = (e2[0] * qvec[0] + e2[1] * qvec[1] + e2[2] * qvec[2]) * invDet;
+                                    if (t > 0.0f && t < bestT)
+                                        bestT = t;
+                                }
+                            }
+                            if (bestT >= 1e29f)
+                                continue;
+                            const float hitY = rayY0 - bestT;
+                            if (hitY < yMinOk || hitY > yMaxOk)
+                                continue;
+                            const float py = hitY + 0.5f * lampSnap.brush.height;
+                            if (lampSnap.brush.noStack)
+                            {
+                                bool blocked = false;
+                                for (const RdPuff &ep : lampSnap.puffs)
+                                {
+                                    const float dx = gx - ep.pos[0];
+                                    const float dy = py - ep.pos[1];
+                                    const float dz = gz - ep.pos[2];
+                                    if (dx * dx + dy * dy + dz * dz < noStackR2)
+                                    {
+                                        blocked = true;
+                                        break;
+                                    }
+                                }
+                                if (blocked)
+                                    continue;
+                            }
+                            RdPuff puff{};
+                            puff.pos[0] = gx;
+                            puff.pos[1] = py;
+                            puff.pos[2] = gz;
+                            puff.radius = puffRadius;
+                            puff.height = lampSnap.brush.height;
+                            puff.density = lampSnap.brush.density;
+                            puff.color[0] = lampSnap.brush.color[0];
+                            puff.color[1] = lampSnap.brush.color[1];
+                            puff.color[2] = lampSnap.brush.color[2];
+                            newPuffs.push_back(puff);
+                        }
+                    }
+                    const int added = ps2xMistFillPuffs(newPuffs);
+                    ps2xSafeLog("[area] fog pts=%zu puffs=%d\n", nPts, added);
+                    lampSnap = ps2xLampsSnapshot();
+                }
+            }
+        }
+        const size_t nArea = std::min<size_t>(lampSnap.areaPts.size() / 3u, kRdMaxAreaPoints);
+        u.areaInfo[0] = static_cast<float>(nArea);
+        u.areaInfo[1] = (nArea >= 3u) ? 1.0f : 0.0f;
+        for (size_t k = 0; k < nArea; ++k)
+        {
+            u.areaPts[k][0] = lampSnap.areaPts[k * 3u + 0u];
+            u.areaPts[k][1] = lampSnap.areaPts[k * 3u + 1u];
+            u.areaPts[k][2] = lampSnap.areaPts[k * 3u + 2u];
+            u.areaPts[k][3] = 1.0f;
         }
     }
     static const auto s_mistT0 = std::chrono::steady_clock::now(); // FEAT-GLOW FEAT-MIST

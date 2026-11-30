@@ -1,5 +1,6 @@
 #pragma once
 // FEAT-LAMP
+#include <cmath> // FEAT-SHAPE
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -8,6 +9,7 @@ constexpr uint32_t kRdMaxLamps = 32u;
 constexpr uint32_t kRdMaxBeams = 16u; // FEAT-BEAM
 constexpr uint32_t kRdMaxPuffs = 128u; // FEAT-MIST
 constexpr uint32_t kRdMaxGrassStrokes = 2048u; // FEAT-GRASS FEAT-GRASS2
+constexpr uint32_t kRdMaxAreaPoints = 32u; // FEAT-AREA
 
 enum RdGrassTool // FEAT-GRASS2 FEAT-GRASS3
 {
@@ -20,9 +22,44 @@ enum RdGrassTool // FEAT-GRASS2 FEAT-GRASS3
     kGrassTrim = 7
 };
 
-struct RdGrassStroke // FEAT-GRASS FEAT-GRASS2 FEAT-GRASS3
+enum RdBrushShape // FEAT-SHAPE
+{
+    kBrushCircle = 0,
+    kBrushSquare = 1,
+    kBrushRectangle = 2
+};
+
+inline bool rdBrushInside(int shape, float angleDeg, float aspect, float radius,
+                          float dx, float dz, float *outEdgeFrac = nullptr) // FEAT-SHAPE
+{
+    const float r = (radius > 1.0f) ? radius : 1.0f;
+    if (shape == kBrushCircle)
+    {
+        const float d = std::sqrt(dx * dx + dz * dz);
+        const float ef = d / r;
+        if (outEdgeFrac) *outEdgeFrac = (ef > 1.0f) ? 1.0f : ef;
+        return d <= r;
+    }
+    const float rad = angleDeg * (3.14159265358979323846f / 180.0f);
+    const float c = std::cos(rad);
+    const float s = std::sin(rad);
+    const float lx = dx * c + dz * s;
+    const float lz = -dx * s + dz * c;
+    const float hx = r;
+    const float asp = (shape == kBrushRectangle) ? ((aspect < 1.0f) ? 1.0f : (aspect > 8.0f ? 8.0f : aspect)) : 1.0f;
+    const float hz = r / asp;
+    const float nx = std::fabs(lx) / hx;
+    const float nz = std::fabs(lz) / hz;
+    const float ef = (nx > nz) ? nx : nz;
+    if (outEdgeFrac) *outEdgeFrac = (ef > 1.0f) ? 1.0f : ef;
+    return ef <= 1.0f;
+}
+
+struct RdGrassStroke // FEAT-GRASS FEAT-GRASS2 FEAT-GRASS3 FEAT-SHAPE FEAT-AREA
 {
     bool isMod = false;
+    bool isArea = false; // FEAT-AREA
+    std::vector<float> areaPts; // FEAT-AREA: flattened x,y,z triples
     float pos[3] = {0.0f, 0.0f, 0.0f};
     float normal[3] = {0.0f, 1.0f, 0.0f};
     float radius = 150.0f;
@@ -38,9 +75,12 @@ struct RdGrassStroke // FEAT-GRASS FEAT-GRASS2 FEAT-GRASS3
     float maxSlopeDeg = 90.0f;
     float heightRange = 1e9f;
     bool noStack = false; // FEAT-AIDS
+    int shape = kBrushCircle; // FEAT-SHAPE
+    float angle = 0.0f;       // FEAT-SHAPE
+    float aspect = 1.0f;      // FEAT-SHAPE
 };
 
-struct RdGrassBrush // FEAT-GRASS FEAT-GRASS2 FEAT-GRASS3
+struct RdGrassBrush // FEAT-GRASS FEAT-GRASS2 FEAT-GRASS3 FEAT-SHAPE
 {
     bool active = false;
     float radius = 150.0f;
@@ -56,6 +96,9 @@ struct RdGrassBrush // FEAT-GRASS FEAT-GRASS2 FEAT-GRASS3
     float maxSlopeDeg = 45.0f;
     float heightRange = 40.0f;
     bool noStack = true; // FEAT-AIDS
+    int shape = kBrushCircle; // FEAT-SHAPE
+    float angle = 0.0f;       // FEAT-SHAPE
+    float aspect = 3.0f;      // FEAT-SHAPE
 };
 
 struct RdPuff // FEAT-MIST
@@ -67,7 +110,7 @@ struct RdPuff // FEAT-MIST
     float color[3] = {0.75f, 0.78f, 0.82f};
 };
 
-struct RdMistBrush // FEAT-MIST
+struct RdMistBrush // FEAT-MIST FEAT-SHAPE
 {
     bool active = false;
     float radius = 150.0f;
@@ -75,6 +118,9 @@ struct RdMistBrush // FEAT-MIST
     float density = 0.35f;
     float color[3] = {0.75f, 0.78f, 0.82f};
     bool noStack = true; // FEAT-AIDS
+    int shape = kBrushCircle; // FEAT-SHAPE
+    float angle = 0.0f;       // FEAT-SHAPE
+    float aspect = 3.0f;      // FEAT-SHAPE
 };
 
 struct RdLamp
@@ -112,6 +158,8 @@ struct RdLampSnapshot
     RdGrassBrush grassBrush;                 // FEAT-GRASS
     uint64_t grassGen = 0;                   // FEAT-GRASS
     bool highlightMist = false;              // FEAT-AIDS
+    bool areaMode = false;                   // FEAT-AREA
+    std::vector<float> areaPts;              // FEAT-AREA: flattened x,y,z triples
     int undoCount = 0;         // FEAT-UNDO
     int redoCount = 0;         // FEAT-UNDO
     bool unsaved = false;
@@ -168,5 +216,69 @@ void ps2xMistToggleNoStack(); // FEAT-AIDS
 void ps2xGrassToggleNoStack(); // FEAT-AIDS
 void ps2xMistToggleHighlight(); // FEAT-AIDS
 void ps2xMistSetHighlight(bool on); // FEAT-AIDS
+void ps2xBrushCycleShape(); // FEAT-SHAPE
+void ps2xBrushRotate(float deltaDeg); // FEAT-SHAPE
 int ps2xGrassEraseNear(const float pos[3], float radius); // FEAT-GRASS
 void ps2xGrassClearAll(); // FEAT-GRASS
+
+// FEAT-AREA: polygon helpers (XZ plane) & area selector
+inline bool rdPolyPointInXZ(const float *pts3, size_t n, float px, float pz)
+{
+    if (n < 3u) return false;
+    bool inside = false;
+    for (size_t i = 0, j = n - 1u; i < n; j = i++)
+    {
+        const float xi = pts3[i * 3u + 0u], zi = pts3[i * 3u + 2u];
+        const float xj = pts3[j * 3u + 0u], zj = pts3[j * 3u + 2u];
+        if (((zi > pz) != (zj > pz)) &&
+            (px < (xj - xi) * (pz - zi) / ((zj - zi) + 1e-20f) + xi))
+            inside = !inside;
+    }
+    return inside;
+}
+
+inline float rdPolyDistToEdgeXZ(const float *pts3, size_t n, float px, float pz)
+{
+    if (n < 2u) return 0.0f;
+    float bestD2 = 1e30f;
+    for (size_t i = 0, j = n - 1u; i < n; j = i++)
+    {
+        const float ax = pts3[j * 3u + 0u], az = pts3[j * 3u + 2u];
+        const float bx = pts3[i * 3u + 0u], bz = pts3[i * 3u + 2u];
+        const float abx = bx - ax, abz = bz - az;
+        const float ab2 = abx * abx + abz * abz;
+        float t = (ab2 > 1e-12f) ? (((px - ax) * abx + (pz - az) * abz) / ab2) : 0.0f;
+        if (t < 0.0f) t = 0.0f;
+        if (t > 1.0f) t = 1.0f;
+        const float dx = px - (ax + abx * t);
+        const float dz = pz - (az + abz * t);
+        const float d2 = dx * dx + dz * dz;
+        if (d2 < bestD2) bestD2 = d2;
+    }
+    return std::sqrt(bestD2);
+}
+
+inline float rdPolyAreaXZ(const float *pts3, size_t n)
+{
+    if (n < 3u) return 0.0f;
+    double sum = 0.0;
+    for (size_t i = 0, j = n - 1u; i < n; j = i++)
+    {
+        sum += static_cast<double>(pts3[j * 3u + 0u]) * static_cast<double>(pts3[i * 3u + 2u]) -
+               static_cast<double>(pts3[i * 3u + 0u]) * static_cast<double>(pts3[j * 3u + 2u]);
+    }
+    return static_cast<float>(std::fabs(sum) * 0.5);
+}
+
+bool ps2xAreaMode();
+void ps2xAreaSetMode(bool on);
+void ps2xAreaToggleMode();
+bool ps2xAreaAddPoint(const float pt[3]);
+void ps2xAreaPopPoint();
+void ps2xAreaClearPoints();
+void ps2xAreaRequestFill();
+bool ps2xAreaTakeFillRequest(std::vector<float> &outPts);
+int ps2xGrassAddArea(const std::vector<float> &pts);
+bool ps2xGrassDeleteEntry(int index);
+bool ps2xGrassDeleteAreaAt(float px, float pz);
+int ps2xMistFillPuffs(const std::vector<RdPuff> &newPuffs);

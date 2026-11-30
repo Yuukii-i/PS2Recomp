@@ -5,6 +5,8 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <mutex> // FEAT-AREA
+#include <unordered_map> // FEAT-AREA
 #include <unordered_set> // FEAT-AIDS
 
 extern void ps2xSafeLog(const char *fmt, ...);
@@ -74,6 +76,9 @@ void computeBatchSphere(const std::vector<RdGrassBlade> &blades, RdGrassBatch &b
     const float ez = 0.5f * (maxB[2] - minB[2]);
     batch.radius = std::sqrt(ex * ex + ey * ey + ez * ez) + padHeight;
 }
+
+std::mutex g_areaBladesMutex; // FEAT-AREA
+std::unordered_map<uint32_t, uint32_t> g_areaBladesMap; // FEAT-AREA
 } // namespace
 
 void ps2xGrassBuildIfNeeded(const std::vector<RdGrassStroke> &strokes,
@@ -157,13 +162,12 @@ void ps2xGrassBuildIfNeeded(const std::vector<RdGrassStroke> &strokes,
                     if (b.posH[3] <= 0.0f)
                         continue;
                     const float dx = b.posH[0] - st.pos[0];
-                    const float dy = b.posH[1] - st.pos[1];
                     const float dz = b.posH[2] - st.pos[2];
-                    const float d2 = dx * dx + dy * dy + dz * dz;
-                    if (d2 >= r2)
+                    float ef = 0.0f; // FEAT-SHAPE
+                    if (!rdBrushInside(st.shape, st.angle, st.aspect, r, dx, dz, &ef))
                         continue;
 
-                    const float w = 1.0f - d2 / r2;
+                    const float w = 1.0f - ef * ef;
                     const float sw = std::clamp(strength * w, 0.0f, 1.0f);
                     uint32_t modRng = st.seed ^ (idx * 2654435761u);
 
@@ -259,6 +263,40 @@ void ps2xGrassBuildIfNeeded(const std::vector<RdGrassStroke> &strokes,
                                       : -1.0f;
         const bool checkHeight = (st.heightRange < 1e8f); // FEAT-GRASS3
 
+        const size_t nAreaPts = st.isArea ? (st.areaPts.size() / 3u) : 0u; // FEAT-AREA
+        if (st.isArea && nAreaPts < 3u)
+            continue;
+        float aabbMinX = st.pos[0] - r, aabbMaxX = st.pos[0] + r;
+        float aabbMinY = st.pos[1] - r, aabbMaxY = st.pos[1] + r;
+        float aabbMinZ = st.pos[2] - r, aabbMaxZ = st.pos[2] + r;
+        float yLow = -1e30f, yHigh = 1e30f;
+        float maxInnerDist = 1.0f;
+        if (st.isArea)
+        {
+            snx = 0.0f; sny = 1.0f; snz = 0.0f;
+            aabbMinX = aabbMinZ = 1e30f;
+            aabbMaxX = aabbMaxZ = -1e30f;
+            float minY = 1e30f, maxY = -1e30f;
+            for (size_t k = 0; k < nAreaPts; ++k)
+            {
+                const float ax = st.areaPts[k * 3u + 0u];
+                const float ay = st.areaPts[k * 3u + 1u];
+                const float az = st.areaPts[k * 3u + 2u];
+                if (ax < aabbMinX) aabbMinX = ax;
+                if (ax > aabbMaxX) aabbMaxX = ax;
+                if (ay < minY) minY = ay;
+                if (ay > maxY) maxY = ay;
+                if (az < aabbMinZ) aabbMinZ = az;
+                if (az > aabbMaxZ) aabbMaxZ = az;
+            }
+            yLow = checkHeight ? (minY - st.heightRange) : -1e30f;
+            yHigh = checkHeight ? (maxY + st.heightRange) : 1e30f;
+            aabbMinY = yLow;
+            aabbMaxY = yHigh;
+            const float polyArea = rdPolyAreaXZ(st.areaPts.data(), nAreaPts);
+            maxInnerDist = std::max(std::sqrt(polyArea / 3.14159265358979323846f), 1.0f);
+        }
+
         for (size_t pi = 0; pi < scn->pieces.size(); ++pi)
         {
             if (s_field.blades.size() >= kRdMaxGrassBlades)
@@ -283,13 +321,13 @@ void ps2xGrassBuildIfNeeded(const std::vector<RdGrassStroke> &strokes,
 
                 const float minX = std::min({v0[0], v1[0], v2[0]});
                 const float maxX = std::max({v0[0], v1[0], v2[0]});
-                if (maxX < st.pos[0] - r || minX > st.pos[0] + r) continue;
+                if (maxX < aabbMinX || minX > aabbMaxX) continue;
                 const float minY = std::min({v0[1], v1[1], v2[1]});
                 const float maxY = std::max({v0[1], v1[1], v2[1]});
-                if (maxY < st.pos[1] - r || minY > st.pos[1] + r) continue;
+                if (maxY < aabbMinY || minY > aabbMaxY) continue;
                 const float minZ = std::min({v0[2], v1[2], v2[2]});
                 const float maxZ = std::max({v0[2], v1[2], v2[2]});
-                if (maxZ < st.pos[2] - r || minZ > st.pos[2] + r) continue;
+                if (maxZ < aabbMinZ || minZ > aabbMaxZ) continue;
 
                 const float e1[3] = {v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2]};
                 const float e2[3] = {v2[0] - v0[0], v2[1] - v0[1], v2[2] - v0[2]};
@@ -333,18 +371,27 @@ void ps2xGrassBuildIfNeeded(const std::vector<RdGrassStroke> &strokes,
                     const float py = v0[1] * b0 + v1[1] * b1 + v2[1] * b2;
                     const float pz = v0[2] * b0 + v1[2] * b1 + v2[2] * b2;
 
-                    const float dx = px - st.pos[0];
-                    const float dy = py - st.pos[1];
-                    const float dz = pz - st.pos[2];
-                    const float dist2 = dx * dx + dy * dy + dz * dz;
-                    if (dist2 > r2)
-                        continue;
-                    if (checkHeight && std::fabs(py - st.refY) > st.heightRange) // FEAT-GRASS3
-                        continue;
+                    float rn = 0.0f; // FEAT-SHAPE / FEAT-AREA
+                    if (st.isArea)
+                    {
+                        if (!rdPolyPointInXZ(st.areaPts.data(), nAreaPts, px, pz))
+                            continue;
+                        if (checkHeight && (py < yLow || py > yHigh))
+                            continue;
+                        const float dEdge = rdPolyDistToEdgeXZ(st.areaPts.data(), nAreaPts, px, pz);
+                        rn = std::clamp(1.0f - dEdge / maxInnerDist, 0.0f, 1.0f);
+                    }
+                    else
+                    {
+                        const float dx = px - st.pos[0];
+                        const float dz = pz - st.pos[2];
+                        if (!rdBrushInside(st.shape, st.angle, st.aspect, r, dx, dz, &rn))
+                            continue;
+                        if (checkHeight && std::fabs(py - st.refY) > st.heightRange) // FEAT-GRASS3
+                            continue;
+                    }
                     if (st.noStack && occupiedCells.count(packCell10(px, py, pz)) != 0u) // FEAT-AIDS
                         continue;
-
-                    const float rn = std::clamp(std::sqrt(dist2) / r, 0.0f, 1.0f);
                     if (soft > 0.0f)
                     {
                         const float skipProb = soft * smoothstep01(1.0f - soft, 1.0f, rn);
@@ -403,6 +450,8 @@ void ps2xGrassBuildIfNeeded(const std::vector<RdGrassStroke> &strokes,
             batch.bladeCount = strokeCount;
             batch.refY = st.refY;               // FEAT-GRASS3
             batch.heightRange = st.heightRange; // FEAT-GRASS3
+            batch.isArea = st.isArea;           // FEAT-AREA
+            batch.strokeIndex = static_cast<uint32_t>(si); // FEAT-AREA
             computeBatchSphere(s_field.blades, batch, std::max(st.height, st.edgeHeight) * 1.3f);
             s_field.batches.push_back(batch);
             if (anyNoStack && !cellsDirty) // FEAT-AIDS
@@ -439,7 +488,25 @@ void ps2xGrassBuildIfNeeded(const std::vector<RdGrassStroke> &strokes,
         s_field.blades.resize(writePos);
     }
 
+    { // FEAT-AREA: record final blade count per area stroke (after thinning/compaction)
+        std::unordered_map<uint32_t, uint32_t> areaCounts;
+        for (const RdGrassBatch &b : s_field.batches)
+        {
+            if (b.isArea)
+                areaCounts[b.strokeIndex] += b.bladeCount;
+        }
+        std::lock_guard<std::mutex> lk(g_areaBladesMutex);
+        g_areaBladesMap = std::move(areaCounts);
+    }
+
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     ps2xSafeLog("[grass] strokes=%zu blades=%zu ms=%.2f\n", strokes.size(), s_field.blades.size(), ms);
     outField = &s_field;
+}
+
+uint32_t ps2xGrassGetAreaBlades(size_t strokeIndex) // FEAT-AREA
+{
+    std::lock_guard<std::mutex> lk(g_areaBladesMutex);
+    auto it = g_areaBladesMap.find(static_cast<uint32_t>(strokeIndex));
+    return (it != g_areaBladesMap.end()) ? it->second : 0u;
 }
