@@ -47,11 +47,11 @@ inline float smoothstep01(float e0, float e1, float x)
     return t * t * (3.0f - 2.0f * t);
 }
 
-inline uint64_t packCell10(float x, float y, float z) // FEAT-AIDS: 10-unit 3D cell key
+inline uint64_t packCell10(float x, float y, float z) // FEAT-AIDS FEAT-GRASSSOFT: 3-unit 3D cell key
 {
-    const uint64_t ix = static_cast<uint64_t>(static_cast<int64_t>(std::floor(x / 10.0f)) + 1048576LL) & 0x1FFFFFULL;
-    const uint64_t iy = static_cast<uint64_t>(static_cast<int64_t>(std::floor(y / 10.0f)) + 1048576LL) & 0x1FFFFFULL;
-    const uint64_t iz = static_cast<uint64_t>(static_cast<int64_t>(std::floor(z / 10.0f)) + 1048576LL) & 0x1FFFFFULL;
+    const uint64_t ix = static_cast<uint64_t>(static_cast<int64_t>(std::floor(x / 3.0f)) + 1048576LL) & 0x1FFFFFULL;
+    const uint64_t iy = static_cast<uint64_t>(static_cast<int64_t>(std::floor(y / 3.0f)) + 1048576LL) & 0x1FFFFFULL;
+    const uint64_t iz = static_cast<uint64_t>(static_cast<int64_t>(std::floor(z / 3.0f)) + 1048576LL) & 0x1FFFFFULL;
     return (ix << 42) | (iy << 21) | iz;
 }
 
@@ -130,6 +130,7 @@ void ps2xGrassBuildIfNeeded(const std::vector<RdGrassStroke> &strokes,
     }
     std::unordered_set<uint64_t> occupiedCells; // FEAT-AIDS
     bool cellsDirty = false;                    // FEAT-AIDS
+    uint64_t statCand = 0, statOutside = 0, statSlope = 0, statHeight = 0, statStack = 0, statSoft = 0, statTrim = 0; // FEAT-GRASSSOFT
 
     for (size_t si = 0; si < strokes.size(); ++si)
     {
@@ -190,6 +191,7 @@ void ps2xGrassBuildIfNeeded(const std::vector<RdGrassStroke> &strokes,
                         if (st.tool == kGrassTrim || rand01(modRng) < sw)
                         {
                             b.posH[3] = 0.0f; // mark dead; compacted at end
+                            ++statTrim; // FEAT-GRASSSOFT
                             anyRemoved = true;
                             cellsDirty = true; // FEAT-AIDS
                         }
@@ -242,7 +244,7 @@ void ps2xGrassBuildIfNeeded(const std::vector<RdGrassStroke> &strokes,
             cellsDirty = false;
         }
 
-        const float bladesPerUnit2 = (std::clamp(st.density, 10.0f, 1500.0f) / 10000.0f) * clampedDens;
+        const float bladesPerUnit2 = (std::clamp(st.density, 10.0f, 4000.0f) / 10000.0f) * clampedDens; // FEAT-GRASSSOFT
         const uint32_t firstBlade = static_cast<uint32_t>(s_field.blades.size());
 
         float snx = st.normal[0], sny = st.normal[1], snz = st.normal[2];
@@ -357,11 +359,6 @@ void ps2xGrassBuildIfNeeded(const std::vector<RdGrassStroke> &strokes,
                     nx = -nx; ny = -ny; nz = -nz;
                     ndot = -ndot;
                 }
-                if (ndot <= 0.5f)
-                    continue;
-                if (checkSlope && ny < cosMaxSlope) // FEAT-GRASS3
-                    continue;
-
                 const float area = 0.5f * crossLen;
                 const float expected = area * bladesPerUnit2;
                 uint32_t rng = st.seed ^ (static_cast<uint32_t>(pi) * 73856093u) ^ (static_cast<uint32_t>(ii) * 19349663u);
@@ -369,10 +366,18 @@ void ps2xGrassBuildIfNeeded(const std::vector<RdGrassStroke> &strokes,
                 if (rand01(rng) < (expected - static_cast<float>(count)))
                     ++count;
 
+                if (ndot <= 0.5f || (checkSlope && ny < cosMaxSlope)) // FEAT-GRASS3 FEAT-GRASSSOFT
+                {
+                    statCand += static_cast<uint64_t>(count);
+                    statSlope += static_cast<uint64_t>(count);
+                    continue;
+                }
+
                 for (int bi = 0; bi < count; ++bi)
                 {
                     if (s_field.blades.size() >= kRdMaxGrassBlades)
                         break;
+                    ++statCand;
 
                     const float su = std::sqrt(rand01(rng));
                     const float b0 = 1.0f - su;
@@ -387,9 +392,15 @@ void ps2xGrassBuildIfNeeded(const std::vector<RdGrassStroke> &strokes,
                     if (st.isArea)
                     {
                         if (!rdPolyPointInXZ(st.areaPts.data(), nAreaPts, px, pz))
+                        {
+                            ++statOutside;
                             continue;
+                        }
                         if (checkHeight && (py < yLow || py > yHigh))
+                        {
+                            ++statHeight;
                             continue;
+                        }
                         const float dEdge = rdPolyDistToEdgeXZ(st.areaPts.data(), nAreaPts, px, pz);
                         rn = std::clamp(1.0f - dEdge / maxInnerDist, 0.0f, 1.0f);
                     }
@@ -398,17 +409,29 @@ void ps2xGrassBuildIfNeeded(const std::vector<RdGrassStroke> &strokes,
                         const float dx = px - st.pos[0];
                         const float dz = pz - st.pos[2];
                         if (!rdBrushInside(st.shape, st.angle, st.aspect, r, dx, dz, &rn))
+                        {
+                            ++statOutside;
                             continue;
+                        }
                         if (checkHeight && std::fabs(py - st.refY) > st.heightRange) // FEAT-GRASS3
+                        {
+                            ++statHeight;
                             continue;
+                        }
                     }
                     if (st.noStack && occupiedCells.count(packCell10(px, py, pz)) != 0u) // FEAT-AIDS
+                    {
+                        ++statStack;
                         continue;
+                    }
                     if (soft > 0.0f)
                     {
                         const float skipProb = soft * smoothstep01(1.0f - soft, 1.0f, rn);
                         if (rand01(rng) < skipProb)
+                        {
+                            ++statSoft;
                             continue;
+                        }
                     }
                     float baseR = st.color[0], baseG = st.color[1], baseB = st.color[2]; // FEAT-COLOR
                     float gRgb[3] = {baseR * 0.8f, baseG * 0.8f, baseB * 0.8f}; // FEAT-GRASSLOOK
@@ -416,7 +439,10 @@ void ps2xGrassBuildIfNeeded(const std::vector<RdGrassStroke> &strokes,
                     {
                         rdColorSampleGrid(st, px, pz, gRgb);
                         if (st.skipOtherGround && rdColorGroundDist(gRgb, st.refColor) > st.skipTolerance)
+                        {
+                            ++statSoft;
                             continue;
+                        }
                         if (st.matchGround)
                         {
                             const float ms = std::clamp(st.matchStrength, 0.0f, 1.0f);
@@ -458,8 +484,8 @@ void ps2xGrassBuildIfNeeded(const std::vector<RdGrassStroke> &strokes,
                         return ur | (ug << 8) | (ub << 16) | (ua << 24);
                     };
 
-                    const int pId = std::clamp(st.preset, 0, 2); // FEAT-GRASSPRESET
-                    const float pWidth = (pId == kGrassPresetMeadow) ? 0.05f : ((pId == kGrassPresetTallField) ? 0.045f : 0.08f);
+                    const int pId = std::clamp(st.preset, 0, 2); // FEAT-GRASSPRESET FEAT-GRASSSOFT
+                    const float pWidth = (pId == kGrassPresetMeadow) ? 0.11f : ((pId == kGrassPresetTallField) ? 0.045f : 0.08f);
                     const float pGroundLight = (pId == kGrassPresetMeadow) ? 0.92f : ((pId == kGrassPresetTallField) ? 0.70f : 0.15f);
                     const float pComb = (pId == kGrassPresetMeadow) ? 0.55f : ((pId == kGrassPresetTallField) ? 0.75f : 0.0f);
 
@@ -494,15 +520,36 @@ void ps2xGrassBuildIfNeeded(const std::vector<RdGrassStroke> &strokes,
                 const uint32_t j = xorshift32(shufRng) % (k + 1u);
                 std::swap(s_field.blades[firstBlade + k], s_field.blades[firstBlade + j]);
             }
-            RdGrassBatch batch{};
-            batch.firstBlade = firstBlade;
-            batch.bladeCount = strokeCount;
-            batch.refY = st.refY;               // FEAT-GRASS3
-            batch.heightRange = st.heightRange; // FEAT-GRASS3
-            batch.isArea = st.isArea;           // FEAT-AREA
-            batch.strokeIndex = static_cast<uint32_t>(si); // FEAT-AREA
-            computeBatchSphere(s_field.blades, batch, std::max(st.height, st.edgeHeight) * 1.3f);
-            s_field.batches.push_back(batch);
+            auto cellKey300 = [](const RdGrassBlade &bl) -> uint64_t { // FEAT-GRASSSOFT
+                const uint64_t cx = static_cast<uint64_t>(static_cast<int64_t>(std::floor(bl.posH[0] / 300.0f)) + 1048576LL) & 0xFFFFFFFFULL;
+                const uint64_t cz = static_cast<uint64_t>(static_cast<int64_t>(std::floor(bl.posH[2] / 300.0f)) + 1048576LL) & 0xFFFFFFFFULL;
+                return (cx << 32) | cz;
+            };
+            std::sort(s_field.blades.begin() + static_cast<ptrdiff_t>(firstBlade),
+                      s_field.blades.begin() + static_cast<ptrdiff_t>(endBlade),
+                      [&](const RdGrassBlade &a, const RdGrassBlade &b) {
+                          return cellKey300(a) < cellKey300(b);
+                      });
+            const float padH = std::max(st.height, st.edgeHeight) * 1.3f;
+            uint32_t runStart = firstBlade;
+            while (runStart < endBlade)
+            {
+                const uint64_t key = cellKey300(s_field.blades[runStart]);
+                uint32_t runEnd = runStart + 1u;
+                while (runEnd < endBlade && cellKey300(s_field.blades[runEnd]) == key)
+                    ++runEnd;
+                RdGrassBatch batch{};
+                batch.firstBlade = runStart;
+                batch.bladeCount = runEnd - runStart;
+                batch.refY = st.refY;               // FEAT-GRASS3
+                batch.heightRange = st.heightRange; // FEAT-GRASS3
+                batch.isArea = st.isArea;           // FEAT-AREA
+                batch.strokeIndex = static_cast<uint32_t>(si); // FEAT-AREA
+                batch.preset = st.preset;           // FEAT-GRASSSOFT
+                computeBatchSphere(s_field.blades, batch, padH);
+                s_field.batches.push_back(batch);
+                runStart = runEnd;
+            }
             if (anyNoStack && !cellsDirty) // FEAT-AIDS
             {
                 for (uint32_t k = firstBlade; k < endBlade; ++k)
@@ -551,6 +598,15 @@ void ps2xGrassBuildIfNeeded(const std::vector<RdGrassStroke> &strokes,
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     if (s_field.blades.size() >= kRdMaxGrassBlades) // FEAT-GRASSPRESET
         ps2xSafeLog("[grass] cap\n");
+    ps2xSafeLog("[grass] cand=%llu outside=%llu slope=%llu height=%llu stack=%llu soft=%llu trim=%llu kept=%zu\n",
+                static_cast<unsigned long long>(statCand),
+                static_cast<unsigned long long>(statOutside),
+                static_cast<unsigned long long>(statSlope),
+                static_cast<unsigned long long>(statHeight),
+                static_cast<unsigned long long>(statStack),
+                static_cast<unsigned long long>(statSoft),
+                static_cast<unsigned long long>(statTrim),
+                s_field.blades.size()); // FEAT-GRASSSOFT
     ps2xSafeLog("[grass] strokes=%zu blades=%zu ms=%.2f\n", strokes.size(), s_field.blades.size(), ms);
     outField = &s_field;
 }

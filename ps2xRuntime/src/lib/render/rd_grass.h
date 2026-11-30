@@ -7,7 +7,7 @@
 #include <memory>
 #include <vector>
 
-constexpr uint32_t kRdMaxGrassBlades = 300000u; // FEAT-GRASS2
+constexpr uint32_t kRdMaxGrassBlades = 800000u; // FEAT-GRASS2 FEAT-GRASSSOFT
 
 struct RdGrassBlade
 {
@@ -30,6 +30,7 @@ struct RdGrassBatch
     float heightRange = 1e9f; // FEAT-GRASS3
     bool isArea = false;      // FEAT-AREA
     uint32_t strokeIndex = 0; // FEAT-AREA
+    int preset = kGrassPresetTuft; // FEAT-GRASSSOFT
 };
 
 struct RdGrassField

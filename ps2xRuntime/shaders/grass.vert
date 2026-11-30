@@ -1,5 +1,5 @@
 #version 450
-// FEAT-GRASS FEAT-GRASSLOOK FEAT-GRASSPRESET
+// FEAT-GRASS FEAT-GRASSLOOK FEAT-GRASSPRESET FEAT-GRASSMASK FEAT-GRASSSOFT
 
 layout(location = 0) in vec4 inPosH;      // xyz = world pos, w = height
 layout(location = 1) in vec4 inNormYaw;   // xyz = surface normal, w = yaw
@@ -10,13 +10,21 @@ layout(location = 5) in vec4 inPreset;    // R=width/0.1, G=groundLight, B=comb,
 
 layout(set = 0, binding = 0) uniform GrassUniforms {
     mat4 clipFromWorld;
-    vec4 camPos;   // xyz = camera pos, w = time (s)
-    vec4 sunDir;   // xyz = toward sun, w = valid (>0.5)
-    vec4 sunColor; // rgb = s.light.sun
-    vec4 look;     // x = shine, y = gloss, z = translucency, w = rootBlend
-    vec4 wind;     // x = strength, y = speed, z = angle (rad), w = gust
-    vec4 extra;    // x = tipBright, y = windOffX, z = windOffZ
+    vec4 camPos;     // xyz = camera pos, w = time (s)
+    vec4 sunDir;     // xyz = toward sun, w = valid (>0.5)
+    vec4 sunColor;   // rgb = s.light.sun
+    vec4 look;       // x = shine, y = gloss, z = translucency, w = rootBlend
+    vec4 wind;       // x = strength, y = speed, z = angle (rad), w = gust
+    vec4 extra;      // x = tipBright, y = windOffX, z = windOffZ, w = maxDist
+    vec4 viewportUv; // xy = vp.xy / target, zw = vp.zw / target
 } uGrass;
+
+layout(set = 0, binding = 1) uniform sampler2D uGrassGround; // FEAT-GRASSSOFT: quarter-res linear colour
+#ifdef ENH_MSAA
+layout(set = 0, binding = 2) uniform sampler2DMS uGrassDepth; // FEAT-GRASSSOFT
+#else
+layout(set = 0, binding = 2) uniform sampler2D uGrassDepth;   // FEAT-GRASSSOFT
+#endif
 
 layout(push_constant) uniform Push {
     float widthScale;
@@ -29,6 +37,8 @@ layout(location = 3) out vec3 outBladeCol;
 layout(location = 4) out vec3 outGroundCol;
 layout(location = 5) out vec4 outPreset;
 layout(location = 6) out float outGust;
+layout(location = 7) out vec3 outSurfNormal; // FEAT-GRASSMASK
+layout(location = 8) out float outCamDist;   // FEAT-GRASSSOFT
 
 float hash21(vec2 p)
 {
@@ -58,14 +68,47 @@ vec3 bladeCenter(float t, float h, vec3 rootPos, vec3 growDir, vec3 leanDir, vec
     return rootPos + growDir * vert + lat;
 }
 
+vec3 sampleRootGround(vec3 rootPos) // FEAT-GRASSSOFT
+{
+    vec4 rc = uGrass.clipFromWorld * vec4(rootPos, 1.0);
+    if (rc.w <= 0.0)
+        return inGroundCol.rgb;
+    vec2 ndc = rc.xy / rc.w;
+    float rootDepth = rc.z / rc.w;
+    vec2 ruv = ndc * 0.5 + 0.5;
+    if (ruv.x < 0.0 || ruv.x > 1.0 || ruv.y < 0.0 || ruv.y > 1.0)
+        return inGroundCol.rgb;
+
+    vec2 uv = uGrass.viewportUv.xy + ruv * uGrass.viewportUv.zw;
+#ifdef ENH_MSAA
+    ivec2 dSize = textureSize(uGrassDepth); // FEAT-GRASSSOFT: sampler2DMS has no lod
+    ivec2 ip = clamp(ivec2(uv * vec2(dSize)), ivec2(0), dSize - ivec2(1));
+    float sceneDepth = texelFetch(uGrassDepth, ip, 0).r;
+#else
+    ivec2 dSize = textureSize(uGrassDepth, 0);
+    ivec2 ip = clamp(ivec2(uv * vec2(dSize)), ivec2(0), dSize - ivec2(1));
+    float sceneDepth = texelFetch(uGrassDepth, ip, 0).r;
+#endif
+    if (sceneDepth + 0.0005 < rootDepth)
+        return inGroundCol.rgb;
+
+    vec2 gTexel = vec2(1.5) / vec2(textureSize(uGrassGround, 0));
+    vec3 c0 = texture(uGrassGround, uv + vec2(-gTexel.x, -gTexel.y)).rgb;
+    vec3 c1 = texture(uGrassGround, uv + vec2( gTexel.x, -gTexel.y)).rgb;
+    vec3 c2 = texture(uGrassGround, uv + vec2(-gTexel.x,  gTexel.y)).rgb;
+    vec3 c3 = texture(uGrassGround, uv + vec2( gTexel.x,  gTexel.y)).rgb;
+    return (c0 + c1 + c2 + c3) * 0.25;
+}
+
 void main()
 {
-    int seg = gl_VertexIndex / 2; // 0..7 (7 segments)
-    float side = ((gl_VertexIndex & 1) == 0) ? -1.0 : 1.0;
-    float t = float(seg) / 7.0;
-
     int preset = (inPreset.w < 0.25) ? 0 : ((inPreset.w < 0.75) ? 1 : 2);
-    float widthRatio = inPreset.x * 0.1;
+    int maxSeg = (preset == 1) ? 3 : 7; // FEAT-GRASSSOFT: Meadow 3 segments (8 verts), others 7 (16 verts)
+    int seg = min(gl_VertexIndex / 2, maxSeg);
+    float side = ((gl_VertexIndex & 1) == 0) ? -1.0 : 1.0;
+    float t = float(seg) / float(maxSeg);
+
+    float widthRatio = (preset == 1) ? 0.11 : (inPreset.x * 0.1);
     float groundLight = inPreset.y;
     float comb = inPreset.z;
 
@@ -96,7 +139,11 @@ void main()
     float flutter = sin(time * 18.849556 + inPhase * 6.283185 + t * 2.5) * 0.035 * (0.3 + uGrass.wind.x) * flutterScale;
     vec3 flutterVec = (sideDir * 0.7 + windDir3 * 0.7) * flutter;
 
-    float h = inPosH.w;
+    float camDist = length(inPosH.xyz - uGrass.camPos.xyz);
+    float maxDist = max(uGrass.extra.w, 100.0);
+    float hShrink = 1.0 - smoothstep(0.75 * maxDist, maxDist, camDist); // FEAT-GRASSSOFT
+    float h = inPosH.w * hShrink;
+
     vec3 center = bladeCenter(t, h, inPosH.xyz, growDir, effectiveLean, windVec, flutterVec);
     float tA = max(0.0, t - 0.02);
     float tB = min(1.0, t + 0.02);
@@ -114,6 +161,7 @@ void main()
 
     gl_Position = uGrass.clipFromWorld * vec4(worldPos, 1.0);
 
+    vec3 groundCol = sampleRootGround(inPosH.xyz); // FEAT-GRASSSOFT
     vec3 bladeCol = inColorBend.rgb;
     if (preset == 0)
     {
@@ -123,24 +171,14 @@ void main()
         if (fract(inPhase * 9.17) > 0.85)
             bladeCol = mix(bladeCol, bladeCol * vec3(1.22, 1.15, 0.72), smoothstep(0.5, 1.0, t));
     }
-    else if (preset == 1)
-    {
-        float bVar = 0.97 + 0.06 * fract(inPhase * 4.31);
-        bladeCol *= bVar;
-        bladeCol = mix(bladeCol, inGroundCol.rgb * 1.15, smoothstep(0.4, 1.0, t) * 0.65);
-    }
-    else
-    {
-        float bVar = 0.96 + 0.08 * fract(inPhase * 4.31);
-        bladeCol *= bVar;
-        bladeCol = mix(bladeCol, vec3(0.85, 0.88, 0.72), smoothstep(0.5, 1.0, t) * 0.35);
-    }
 
     outWorldPos = worldPos;
     outNormal = N;
     outT = t;
     outBladeCol = bladeCol;
-    outGroundCol = inGroundCol.rgb;
+    outGroundCol = groundCol;
     outPreset = inPreset;
     outGust = n;
+    outSurfNormal = surfN; // FEAT-GRASSMASK
+    outCamDist = camDist;  // FEAT-GRASSSOFT
 }

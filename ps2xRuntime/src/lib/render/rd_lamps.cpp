@@ -1497,9 +1497,9 @@ void ps2xGrassSetPreset(int preset) // FEAT-GRASSPRESET
     g_grassBrush.preset = p;
     if (p == kGrassPresetMeadow)
     {
-        g_grassBrush.height = 18.0f;
-        g_grassBrush.edgeHeight = 14.0f;
-        g_grassBrush.density = 900.0f;
+        g_grassBrush.height = 14.0f; // FEAT-GRASSSOFT
+        g_grassBrush.edgeHeight = 11.0f;
+        g_grassBrush.density = 2000.0f;
         g_grassBrush.matchGround = true;
     }
     else if (p == kGrassPresetTallField)

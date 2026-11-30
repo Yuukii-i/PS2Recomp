@@ -1713,7 +1713,7 @@ namespace // FIX-RDG4Q
                             if (s_brushModal == kBrushModalSize)
                                 snap.grassBrush.radius = std::clamp(s_modalSavedVal * std::exp(dx * 0.006f), 3.0f, 1500.0f);
                             else
-                                snap.grassBrush.density = std::clamp(s_modalSavedVal * std::exp(dx * 0.006f), 10.0f, 1500.0f);
+                                snap.grassBrush.density = std::clamp(s_modalSavedVal * std::exp(dx * 0.006f), 10.0f, 4000.0f); // FEAT-GRASSSOFT
                             ps2xGrassBrushSet(snap.grassBrush);
                         }
                         else

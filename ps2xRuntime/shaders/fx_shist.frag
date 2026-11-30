@@ -10,6 +10,7 @@ layout(set = 0, binding = 0) uniform sampler2D uDepth;
 layout(set = 0, binding = 1) uniform sampler2D uPrevHist;
 layout(set = 0, binding = 2) uniform sampler2DShadow uSunMap;
 layout(set = 0, binding = 3) uniform sampler2DShadow uFarMap;
+layout(set = 0, binding = 5) uniform sampler2D uGrassMask; // FEAT-GRASSMASK
 
 layout(std140, set = 0, binding = 4) uniform ShistSettings {
     mat4 uWorldFromNdc;
@@ -213,6 +214,12 @@ void main()
     }
 
     vec3 n = normalAt(s, p);
+    vec4 gm = texelFetch(uGrassMask, ivec2(p), 0); // FEAT-GRASSMASK
+    if (gm.a > 0.0)
+    {
+        vec3 groundN = normalize(gm.rgb * 2.0 - 1.0);
+        n = normalize(mix(n, groundN, gm.a));
+    }
     vec2 jitter = tapJitter(int(uExtra.w));
     float cur = sceneryShadow(s, n, jitter);
 

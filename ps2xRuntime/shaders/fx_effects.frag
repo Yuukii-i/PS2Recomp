@@ -84,6 +84,7 @@ layout(set = 0, binding = 9) uniform sampler2DShadow uFarMap; // FIX-SCN14
 layout(set = 0, binding = 10) uniform sampler2DShadow uCharFarMap; // FIX-SCN16
 layout(set = 0, binding = 11) uniform sampler2D uShadowHist; // FIX-SCN22
 layout(set = 0, binding = 12) uniform sampler2D uBloomTex; // FIX-ATMO2
+layout(set = 0, binding = 13) uniform sampler2D uGrassMask; // FEAT-GRASSMASK
 
 layout(location = 0) out vec4 oColor;
 
@@ -620,15 +621,24 @@ void main()
     float vShadow = 1.0; // FEAT-LIGHT1
     vec3 nSurf = vec3(0.0, 1.0, 0.0); // FEAT-LIGHT1
     bool hasNormal = false; // FEAT-LAMP
+    vec4 gm = s.sky ? vec4(0.0) : texelFetch(uGrassMask, ivec2(p), 0); // FEAT-GRASSMASK
+    vec3 gmGroundN = (gm.a > 0.0) ? normalize(gm.rgb * 2.0 - 1.0) : vec3(0.0, 1.0, 0.0);
 
     if (!s.sky && (uAo.x > 0.0 || uShadow.x > 0.0))
     {
         vec3 n = normalAt(s, p);
+        if (gm.a > 0.0) // FEAT-GRASSMASK
+            n = normalize(mix(n, gmGroundN, gm.a));
         nSurf = n; // FEAT-LIGHT1
         hasNormal = true; // FEAT-LAMP
         float error = depthError(s, p);
         if (uAo.x > 0.0)
-            shade *= ambientOcclusion(s, n, p, error);
+        {
+            float ao = ambientOcclusion(s, n, p, error);
+            if (gm.a > 0.0) // FEAT-GRASSMASK
+                ao = mix(ao, 1.0, gm.a);
+            shade *= ao;
+        }
         if (uShadow.x > 0.0)
         {
             vShadow = (uScenery.x > 0.5) ? min(sceneryShadow(s, n), charShadow(s, n)) : sunShadow(s, n, error); // FEAT-SCN4 FEAT-SCN10
@@ -650,6 +660,8 @@ void main()
         if (!hasNormal)
         {
             nSurf = normalAt(s, p);
+            if (gm.a > 0.0) // FEAT-GRASSMASK
+                nSurf = normalize(mix(nSurf, gmGroundN, gm.a));
             hasNormal = true;
         }
         nUse = (uFormGround.w > 0.0) ? normalize(mix(nSurf, smoothNormal(s, p, nSurf), uFormGround.w)) : nSurf;

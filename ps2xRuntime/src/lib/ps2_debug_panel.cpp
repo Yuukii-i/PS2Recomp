@@ -2609,7 +2609,7 @@ namespace
             gbChanged |= ImGui::SliderFloat("Centre height", &gb.height, 5.0f, 200.0f, "%.0f");
             gbChanged |= ImGui::SliderFloat("Edge height", &gb.edgeHeight, 0.0f, 200.0f, "%.0f");
             gbChanged |= ImGui::SliderFloat("Soft edge", &gb.softEdge, 0.0f, 1.0f, "%.2f");
-            gbChanged |= ImGui::SliderFloat("Brush density##grassBrush", &gb.density, 10.0f, 1500.0f, "%.0f", ImGuiSliderFlags_Logarithmic); // FEAT-GRASS3
+            gbChanged |= ImGui::SliderFloat("Brush density##grassBrush", &gb.density, 10.0f, 4000.0f, "%.0f", ImGuiSliderFlags_Logarithmic); // FEAT-GRASS3 FEAT-GRASSSOFT
             gbChanged |= ImGui::ColorEdit3("Brush colour", gb.color, ImGuiColorEditFlags_Float);
             { // FEAT-COLOR
                 const ImVec4 pCol = gb.hasPickedColor
