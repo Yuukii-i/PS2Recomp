@@ -77,6 +77,85 @@ void computeBatchSphere(const std::vector<RdGrassBlade> &blades, RdGrassBatch &b
     batch.radius = std::sqrt(ex * ex + ey * ey + ez * ez) + padHeight;
 }
 
+struct PieceMotionMem // FEAT-GROUNDPIC2
+{
+    float verts[9]{};
+    bool moving = false;
+};
+
+static uint64_t hashMix64(uint64_t h, uint64_t v) // FEAT-GROUNDPIC2
+{
+    h ^= v;
+    h *= 0xbf58476d1ce4e5b9ULL;
+    h ^= h >> 30;
+    h *= 0x94d049bb133111ebULL;
+    return h ^ (h >> 31);
+}
+
+static uint64_t computePieceKey(const RdSceneryPiece &pc) // FEAT-GROUNDPIC2
+{
+    uint64_t h = hashMix64(0x9e3779b97f4a7c15ULL, pc.record);
+    h = hashMix64(h, pc.positions.size());
+    return hashMix64(h, pc.indices.size());
+}
+
+static void extractThreeVerts(const RdSceneryPiece &pc, float (&out)[9]) // FEAT-GROUNDPIC2
+{
+    const size_t nv = pc.positions.size() / 3u;
+    if (nv == 0u)
+    {
+        for (float &v : out) v = 0.0f;
+        return;
+    }
+    const size_t idx[3] = {0u, nv / 2u, nv - 1u};
+    for (int k = 0; k < 3; ++k)
+    {
+        out[k * 3 + 0] = pc.positions[idx[k] * 3u + 0u];
+        out[k * 3 + 1] = pc.positions[idx[k] * 3u + 1u];
+        out[k * 3 + 2] = pc.positions[idx[k] * 3u + 2u];
+    }
+}
+
+static void sampleSceneryTexture(const RdSceneryTexture &tex, float u, float v, float outRgb[3]) // FEAT-GRASSTEX
+{
+    if (tex.width == 0u || tex.height == 0u || tex.rgb.size() < static_cast<size_t>(tex.width) * tex.height * 3u)
+    {
+        outRgb[0] = outRgb[1] = outRgb[2] = 1.0f;
+        return;
+    }
+    u -= std::floor(u);
+    v -= std::floor(v);
+    const float fx = u * static_cast<float>(tex.width) - 0.5f;
+    const float fy = v * static_cast<float>(tex.height) - 0.5f;
+    const int x0 = static_cast<int>(std::floor(fx));
+    const int y0 = static_cast<int>(std::floor(fy));
+    const float tx = fx - static_cast<float>(x0);
+    const float ty = fy - static_cast<float>(y0);
+    const int w = static_cast<int>(tex.width);
+    const int h = static_cast<int>(tex.height);
+    auto wrap = [](int a, int m) -> uint32_t {
+        int r = a % m;
+        return static_cast<uint32_t>(r < 0 ? (r + m) : r);
+    };
+    const uint32_t wx0 = wrap(x0, w), wx1 = wrap(x0 + 1, w);
+    const uint32_t wy0 = wrap(y0, h), wy1 = wrap(y0 + 1, h);
+    const size_t i00 = (static_cast<size_t>(wy0) * tex.width + wx0) * 3u;
+    const size_t i10 = (static_cast<size_t>(wy0) * tex.width + wx1) * 3u;
+    const size_t i01 = (static_cast<size_t>(wy1) * tex.width + wx0) * 3u;
+    const size_t i11 = (static_cast<size_t>(wy1) * tex.width + wx1) * 3u;
+    const float inv255 = 1.0f / 255.0f;
+    for (int c = 0; c < 3; ++c)
+    {
+        const float c00 = static_cast<float>(tex.rgb[i00 + c]) * inv255;
+        const float c10 = static_cast<float>(tex.rgb[i10 + c]) * inv255;
+        const float c01 = static_cast<float>(tex.rgb[i01 + c]) * inv255;
+        const float c11 = static_cast<float>(tex.rgb[i11 + c]) * inv255;
+        const float cx0 = c00 + (c10 - c00) * tx;
+        const float cx1 = c01 + (c11 - c01) * tx;
+        outRgb[c] = cx0 + (cx1 - cx0) * ty;
+    }
+}
+
 std::mutex g_areaBladesMutex; // FEAT-AREA
 std::unordered_map<uint32_t, uint32_t> g_areaBladesMap; // FEAT-AREA
 } // namespace
@@ -90,12 +169,85 @@ void ps2xGrassBuildIfNeeded(const std::vector<RdGrassStroke> &strokes,
 {
     static RdGrassField s_field;
     static uint64_t s_lastGrassGen = ~0ULL;
-    static uint64_t s_lastScnGen = ~0ULL;
+    static uint64_t s_lastStaticSig = ~0ULL; // FEAT-GROUNDPIC2
     static float s_lastDensityMul = -1.0f;
     static bool s_hasBuilt = false;
 
+    static std::unordered_map<uint64_t, PieceMotionMem> s_pieceMem; // FEAT-GROUNDPIC2
+    static uint64_t s_lastCheckedScnGen = ~0ULL;                    // FEAT-GROUNDPIC2
+    static uint64_t s_curStaticSig = 0ULL;                          // FEAT-GROUNDPIC2
+    static uint32_t s_curMovingCount = 0u;                          // FEAT-GROUNDPIC2
+    static std::vector<uint8_t> s_pieceMoving;                      // FEAT-GROUNDPIC2
+
+    if (s_lastCheckedScnGen != scnGen) // FEAT-GROUNDPIC2
+    {
+        s_lastCheckedScnGen = scnGen;
+        s_pieceMoving.clear();
+        s_curMovingCount = 0u;
+        uint64_t sig = 0x517cc1b727220a95ULL;
+
+        if (scn && !scn->pieces.empty())
+        {
+            const size_t nPieces = scn->pieces.size();
+            std::vector<uint64_t> keys(nPieces);
+            size_t knownCount = 0u;
+            for (size_t pi = 0; pi < nPieces; ++pi)
+            {
+                keys[pi] = computePieceKey(scn->pieces[pi]);
+                if (s_pieceMem.find(keys[pi]) != s_pieceMem.end())
+                    ++knownCount;
+            }
+            if (!s_pieceMem.empty() && knownCount * 2u < nPieces)
+                s_pieceMem.clear();
+
+            s_pieceMoving.assign(nPieces, 0u);
+            for (size_t pi = 0; pi < nPieces; ++pi)
+            {
+                float curVerts[9]{};
+                extractThreeVerts(scn->pieces[pi], curVerts);
+                auto it = s_pieceMem.find(keys[pi]);
+                if (it == s_pieceMem.end())
+                {
+                    PieceMotionMem mem{};
+                    for (int k = 0; k < 9; ++k) mem.verts[k] = curVerts[k];
+                    s_pieceMem.emplace(keys[pi], mem);
+                }
+                else
+                {
+                    if (!it->second.moving)
+                    {
+                        for (int k = 0; k < 9; ++k)
+                        {
+                            if (std::fabs(curVerts[k] - it->second.verts[k]) > 0.5f)
+                            {
+                                it->second.moving = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (it->second.moving)
+                    {
+                        s_pieceMoving[pi] = 1u;
+                        ++s_curMovingCount;
+                    }
+                }
+                if (!s_pieceMoving[pi])
+                {
+                    sig = hashMix64(sig, keys[pi]);
+                    for (int k = 0; k < 9; ++k)
+                    {
+                        uint32_t bits = 0u;
+                        std::memcpy(&bits, &curVerts[k], sizeof(bits));
+                        sig = hashMix64(sig, bits);
+                    }
+                }
+            }
+        }
+        s_curStaticSig = sig;
+    }
+
     const float clampedDens = std::clamp(densityMul, 0.0f, 3.0f);
-    if (s_hasBuilt && s_lastGrassGen == grassGen && s_lastScnGen == scnGen && s_lastDensityMul == clampedDens)
+    if (s_hasBuilt && s_lastGrassGen == grassGen && s_lastStaticSig == s_curStaticSig && s_lastDensityMul == clampedDens) // FEAT-GROUNDPIC2
     {
         outField = &s_field;
         return;
@@ -105,7 +257,7 @@ void ps2xGrassBuildIfNeeded(const std::vector<RdGrassStroke> &strokes,
     s_field.blades.clear();
     s_field.batches.clear();
     s_lastGrassGen = grassGen;
-    s_lastScnGen = scnGen;
+    s_lastStaticSig = s_curStaticSig; // FEAT-GROUNDPIC2
     s_lastDensityMul = clampedDens;
     s_hasBuilt = true;
     ++s_field.version;
@@ -311,16 +463,30 @@ void ps2xGrassBuildIfNeeded(const std::vector<RdGrassStroke> &strokes,
             maxInnerDist = std::max(std::sqrt(polyArea / 3.14159265358979323846f), 1.0f);
         }
 
+        struct PendingStrokeBlade // FEAT-GRASSTEX
+        {
+            RdGrassBlade b{};
+            float px = 0.0f;
+            float pz = 0.0f;
+            float texRgb[3]{};
+            bool hasTex = false;
+            float cMul = 1.0f;
+        };
+        std::vector<PendingStrokeBlade> pendingBlades;
+        std::vector<float> ratioSamples[3];
+
         for (size_t pi = 0; pi < scn->pieces.size(); ++pi)
         {
-            if (s_field.blades.size() >= kRdMaxGrassBlades)
+            if (s_field.blades.size() + pendingBlades.size() >= kRdMaxGrassBlades)
                 break;
+            if (pi < s_pieceMoving.size() && s_pieceMoving[pi]) // FEAT-GROUNDPIC2
+                continue;
 
             const RdSceneryPiece &pc = scn->pieces[pi];
             const size_t nv = pc.positions.size() / 3u;
             for (size_t ii = 0; ii + 2u < pc.indices.size(); ii += 3u)
             {
-                if (s_field.blades.size() >= kRdMaxGrassBlades)
+                if (s_field.blades.size() + pendingBlades.size() >= kRdMaxGrassBlades)
                     break;
 
                 const uint32_t i0 = pc.indices[ii];
@@ -332,6 +498,14 @@ void ps2xGrassBuildIfNeeded(const std::vector<RdGrassStroke> &strokes,
                 const float *v0 = &pc.positions[i0 * 3u];
                 const float *v1 = &pc.positions[i1 * 3u];
                 const float *v2 = &pc.positions[i2 * 3u];
+                const size_t triIdx = ii / 3u; // FEAT-GRASSTEX
+                const RdSceneryTexture *triTexPtr = nullptr; // FEAT-GRASSTEX
+                if (triIdx < pc.triTex.size() && pc.triTex[triIdx] >= 0 &&
+                    static_cast<size_t>(pc.triTex[triIdx]) < scn->textures.size() &&
+                    triIdx * 6u + 5u < pc.uvs.size())
+                {
+                    triTexPtr = scn->textures[pc.triTex[triIdx]].get();
+                }
 
                 const float minX = std::min({v0[0], v1[0], v2[0]});
                 const float maxX = std::max({v0[0], v1[0], v2[0]});
@@ -375,7 +549,7 @@ void ps2xGrassBuildIfNeeded(const std::vector<RdGrassStroke> &strokes,
 
                 for (int bi = 0; bi < count; ++bi)
                 {
-                    if (s_field.blades.size() >= kRdMaxGrassBlades)
+                    if (s_field.blades.size() + pendingBlades.size() >= kRdMaxGrassBlades)
                         break;
                     ++statCand;
 
@@ -433,22 +607,23 @@ void ps2xGrassBuildIfNeeded(const std::vector<RdGrassStroke> &strokes,
                             continue;
                         }
                     }
-                    float baseR = st.color[0], baseG = st.color[1], baseB = st.color[2]; // FEAT-COLOR
-                    float gRgb[3] = {baseR * 0.8f, baseG * 0.8f, baseB * 0.8f}; // FEAT-GRASSLOOK
-                    if (st.hasColorGrid)
+
+                    PendingStrokeBlade pb{}; // FEAT-GRASSTEX
+                    pb.px = px;
+                    pb.pz = pz;
+                    if (triTexPtr)
                     {
-                        rdColorSampleGrid(st, px, pz, gRgb);
-                        if (st.skipOtherGround && rdColorGroundDist(gRgb, st.refColor) > st.skipTolerance)
+                        const float *uv = &pc.uvs[triIdx * 6u];
+                        const float bu = uv[0] * b0 + uv[2] * b1 + uv[4] * b2;
+                        const float bv = uv[1] * b0 + uv[3] * b1 + uv[5] * b2;
+                        sampleSceneryTexture(*triTexPtr, bu, bv, pb.texRgb);
+                        pb.hasTex = true;
+                        if (st.hasColorGrid && ratioSamples[0].size() < 256u)
                         {
-                            ++statSoft;
-                            continue;
-                        }
-                        if (st.matchGround)
-                        {
-                            const float ms = std::clamp(st.matchStrength, 0.0f, 1.0f);
-                            baseR = st.color[0] + (gRgb[0] - st.color[0]) * ms;
-                            baseG = st.color[1] + (gRgb[1] - st.color[1]) * ms;
-                            baseB = st.color[2] + (gRgb[2] - st.color[2]) * ms;
+                            float gridRgb[3]{};
+                            rdColorSampleGrid(st, px, pz, gridRgb);
+                            for (int c = 0; c < 3; ++c)
+                                ratioSamples[c].push_back(gridRgb[c] / std::max(pb.texRgb[c], 0.02f));
                         }
                     }
 
@@ -468,19 +643,13 @@ void ps2xGrassBuildIfNeeded(const std::vector<RdGrassStroke> &strokes,
                     const float yaw = rand01(rng) * kTwoPi;
                     const float bend = std::clamp(clumpBend + (rand01(rng) - 0.5f) * (lowVar ? 0.10f : 0.25f), 0.1f, 0.8f);
                     const float phase = rand01(rng) * kTwoPi;
-                    const float cMul = lowVar ? (0.94f + 0.12f * rand01(rng)) : (0.85f + 0.3f * rand01(rng));
-                    const float bR = baseR * cMul, bG = baseG * cMul, bB = baseB * cMul;
-                    if (!st.hasColorGrid) // FEAT-GRASSLOOK: fallback ground colour = blade colour * 0.8
-                    {
-                        gRgb[0] = bR * 0.8f;
-                        gRgb[1] = bG * 0.8f;
-                        gRgb[2] = bB * 0.8f;
-                    }
-                    auto packRgba8 = [](float r, float g, float b, float a) -> uint32_t {
-                        const uint32_t ur = static_cast<uint32_t>(std::clamp(std::round(r * 255.0f), 0.0f, 255.0f));
-                        const uint32_t ug = static_cast<uint32_t>(std::clamp(std::round(g * 255.0f), 0.0f, 255.0f));
-                        const uint32_t ub = static_cast<uint32_t>(std::clamp(std::round(b * 255.0f), 0.0f, 255.0f));
-                        const uint32_t ua = static_cast<uint32_t>(std::clamp(std::round(a * 255.0f), 0.0f, 255.0f));
+                    pb.cMul = lowVar ? (0.94f + 0.12f * rand01(rng)) : (0.85f + 0.3f * rand01(rng));
+
+                    auto packRgba8 = [](float cr, float cg, float cb, float ca) -> uint32_t {
+                        const uint32_t ur = static_cast<uint32_t>(std::clamp(std::round(cr * 255.0f), 0.0f, 255.0f));
+                        const uint32_t ug = static_cast<uint32_t>(std::clamp(std::round(cg * 255.0f), 0.0f, 255.0f));
+                        const uint32_t ub = static_cast<uint32_t>(std::clamp(std::round(cb * 255.0f), 0.0f, 255.0f));
+                        const uint32_t ua = static_cast<uint32_t>(std::clamp(std::round(ca * 255.0f), 0.0f, 255.0f));
                         return ur | (ug << 8) | (ub << 16) | (ua << 24);
                     };
 
@@ -489,25 +658,90 @@ void ps2xGrassBuildIfNeeded(const std::vector<RdGrassStroke> &strokes,
                     const float pGroundLight = (pId == kGrassPresetMeadow) ? 0.92f : ((pId == kGrassPresetTallField) ? 0.70f : 0.15f);
                     const float pComb = (pId == kGrassPresetMeadow) ? 0.55f : ((pId == kGrassPresetTallField) ? 0.75f : 0.0f);
 
-                    RdGrassBlade b{};
-                    b.posH[0] = px;
-                    b.posH[1] = py;
-                    b.posH[2] = pz;
-                    b.posH[3] = bladeH;
-                    b.normYaw[0] = nx;
-                    b.normYaw[1] = ny;
-                    b.normYaw[2] = nz;
-                    b.normYaw[3] = yaw;
-                    b.colorBend[0] = bR;
-                    b.colorBend[1] = bG;
-                    b.colorBend[2] = bB;
-                    b.colorBend[3] = bend;
-                    b.phase = phase; // FEAT-GRASSLOOK
-                    b.groundRgba = packRgba8(gRgb[0], gRgb[1], gRgb[2], 1.0f); // FEAT-GRASSLOOK
-                    b.presetRgba = packRgba8(pWidth / 0.1f, pGroundLight, pComb, static_cast<float>(pId) * 0.5f); // FEAT-GRASSPRESET
-                    s_field.blades.push_back(b);
+                    pb.b.posH[0] = px;
+                    pb.b.posH[1] = py;
+                    pb.b.posH[2] = pz;
+                    pb.b.posH[3] = bladeH;
+                    pb.b.normYaw[0] = nx;
+                    pb.b.normYaw[1] = ny;
+                    pb.b.normYaw[2] = nz;
+                    pb.b.normYaw[3] = yaw;
+                    pb.b.colorBend[3] = bend;
+                    pb.b.phase = phase; // FEAT-GRASSLOOK
+                    pb.b.presetRgba = packRgba8(pWidth / 0.1f, pGroundLight, pComb, static_cast<float>(pId) * 0.5f); // FEAT-GRASSPRESET
+                    pendingBlades.push_back(pb);
                 }
             }
+        }
+
+        float tint[3] = {1.0f, 1.0f, 1.0f}; // FEAT-GRASSTEX
+        if (st.hasColorGrid && !ratioSamples[0].empty())
+        {
+            const size_t mid = ratioSamples[0].size() / 2u;
+            for (int c = 0; c < 3; ++c)
+            {
+                std::nth_element(ratioSamples[c].begin(), ratioSamples[c].begin() + static_cast<ptrdiff_t>(mid), ratioSamples[c].end());
+                tint[c] = std::clamp(ratioSamples[c][mid], 0.25f, 2.0f);
+            }
+        }
+        auto packRgba8 = [](float cr, float cg, float cb, float ca) -> uint32_t {
+            const uint32_t ur = static_cast<uint32_t>(std::clamp(std::round(cr * 255.0f), 0.0f, 255.0f));
+            const uint32_t ug = static_cast<uint32_t>(std::clamp(std::round(cg * 255.0f), 0.0f, 255.0f));
+            const uint32_t ub = static_cast<uint32_t>(std::clamp(std::round(cb * 255.0f), 0.0f, 255.0f));
+            const uint32_t ua = static_cast<uint32_t>(std::clamp(std::round(ca * 255.0f), 0.0f, 255.0f));
+            return ur | (ug << 8) | (ub << 16) | (ua << 24);
+        };
+        for (PendingStrokeBlade &pb : pendingBlades) // FEAT-GRASSTEX
+        {
+            if (s_field.blades.size() >= kRdMaxGrassBlades)
+                break;
+            float baseR = st.color[0], baseG = st.color[1], baseB = st.color[2];
+            float gRgb[3] = {baseR * 0.8f, baseG * 0.8f, baseB * 0.8f};
+            if (pb.hasTex)
+            {
+                for (int c = 0; c < 3; ++c)
+                    gRgb[c] = std::clamp(pb.texRgb[c] * tint[c], 0.0f, 1.0f);
+                if (st.skipOtherGround && rdColorGroundDist(gRgb, st.refColor) > st.skipTolerance)
+                {
+                    ++statSoft;
+                    continue;
+                }
+                if (st.matchGround)
+                {
+                    const float ms = std::clamp(st.matchStrength, 0.0f, 1.0f);
+                    baseR = st.color[0] + (gRgb[0] - st.color[0]) * ms;
+                    baseG = st.color[1] + (gRgb[1] - st.color[1]) * ms;
+                    baseB = st.color[2] + (gRgb[2] - st.color[2]) * ms;
+                }
+            }
+            else if (st.hasColorGrid)
+            {
+                rdColorSampleGrid(st, pb.px, pb.pz, gRgb);
+                if (st.skipOtherGround && rdColorGroundDist(gRgb, st.refColor) > st.skipTolerance)
+                {
+                    ++statSoft;
+                    continue;
+                }
+                if (st.matchGround)
+                {
+                    const float ms = std::clamp(st.matchStrength, 0.0f, 1.0f);
+                    baseR = st.color[0] + (gRgb[0] - st.color[0]) * ms;
+                    baseG = st.color[1] + (gRgb[1] - st.color[1]) * ms;
+                    baseB = st.color[2] + (gRgb[2] - st.color[2]) * ms;
+                }
+            }
+            const float bR = baseR * pb.cMul, bG = baseG * pb.cMul, bB = baseB * pb.cMul;
+            if (!pb.hasTex && !st.hasColorGrid)
+            {
+                gRgb[0] = bR * 0.8f;
+                gRgb[1] = bG * 0.8f;
+                gRgb[2] = bB * 0.8f;
+            }
+            pb.b.colorBend[0] = bR;
+            pb.b.colorBend[1] = bG;
+            pb.b.colorBend[2] = bB;
+            pb.b.groundRgba = packRgba8(gRgb[0], gRgb[1], gRgb[2], (pb.hasTex || st.hasColorGrid) ? 1.0f : 0.0f);
+            s_field.blades.push_back(pb.b);
         }
 
         const uint32_t endBlade = static_cast<uint32_t>(s_field.blades.size());
@@ -607,7 +841,7 @@ void ps2xGrassBuildIfNeeded(const std::vector<RdGrassStroke> &strokes,
                 static_cast<unsigned long long>(statSoft),
                 static_cast<unsigned long long>(statTrim),
                 s_field.blades.size()); // FEAT-GRASSSOFT
-    ps2xSafeLog("[grass] strokes=%zu blades=%zu ms=%.2f\n", strokes.size(), s_field.blades.size(), ms);
+    ps2xSafeLog("[grass] strokes=%zu blades=%zu moving=%u ms=%.2f\n", strokes.size(), s_field.blades.size(), s_curMovingCount, ms); // FEAT-GROUNDPIC2
     outField = &s_field;
 }
 

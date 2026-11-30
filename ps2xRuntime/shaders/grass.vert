@@ -10,21 +10,17 @@ layout(location = 5) in vec4 inPreset;    // R=width/0.1, G=groundLight, B=comb,
 
 layout(set = 0, binding = 0) uniform GrassUniforms {
     mat4 clipFromWorld;
+    mat4 worldFromClip; // FIX-GRASSBLEED
     vec4 camPos;     // xyz = camera pos, w = time (s)
     vec4 sunDir;     // xyz = toward sun, w = valid (>0.5)
     vec4 sunColor;   // rgb = s.light.sun
     vec4 look;       // x = shine, y = gloss, z = translucency, w = rootBlend
     vec4 wind;       // x = strength, y = speed, z = angle (rad), w = gust
-    vec4 extra;      // x = tipBright, y = windOffX, z = windOffZ, w = maxDist
+    vec4 extra;      // x = tipBright, y = softness, z = gustSize, w = maxDist
     vec4 viewportUv; // xy = vp.xy / target, zw = vp.zw / target
+    vec4 windOff;    // xy = broadOffXZ, zw = rippleOffXZ
+    vec4 windOff2;   // xy = turbOffXZ, z = lull, w = 0
 } uGrass;
-
-layout(set = 0, binding = 1) uniform sampler2D uGrassGround; // FEAT-GRASSSOFT: quarter-res linear colour
-#ifdef ENH_MSAA
-layout(set = 0, binding = 2) uniform sampler2DMS uGrassDepth; // FEAT-GRASSSOFT
-#else
-layout(set = 0, binding = 2) uniform sampler2D uGrassDepth;   // FEAT-GRASSSOFT
-#endif
 
 layout(push_constant) uniform Push {
     float widthScale;
@@ -40,23 +36,27 @@ layout(location = 6) out float outGust;
 layout(location = 7) out vec3 outSurfNormal; // FEAT-GRASSMASK
 layout(location = 8) out float outCamDist;   // FEAT-GRASSSOFT
 
-float hash21(vec2 p)
+vec2 grad2(ivec2 cell) // FEAT-WIND2: periodic 256-cell integer hash
 {
-    p = fract(p * vec2(123.34, 456.21));
-    p += dot(p, p + 45.32);
-    return fract(p.x * p.y);
+    uvec2 c = uvec2(cell & 255);
+    uint h = c.x * 1664525u + c.y * 1013904223u + 374761393u;
+    h = (h ^ (h >> 13)) * 1274126177u;
+    h ^= (h >> 16);
+    float a = float(h & 255u) * (6.28318530718 / 256.0);
+    return vec2(cos(a), sin(a));
 }
 
-float valueNoise2D(vec2 p)
+float gradNoise256(vec2 p) // FEAT-WIND2: quintic fade, periodic 256 cells, output ~[0, 1]
 {
-    vec2 i = floor(p);
+    ivec2 i = ivec2(floor(p));
     vec2 f = fract(p);
-    f = f * f * (3.0 - 2.0 * f);
-    float a = hash21(i);
-    float b = hash21(i + vec2(1.0, 0.0));
-    float c = hash21(i + vec2(0.0, 1.0));
-    float d = hash21(i + vec2(1.0, 1.0));
-    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+    vec2 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    float n00 = dot(grad2(i), f);
+    float n10 = dot(grad2(i + ivec2(1, 0)), f - vec2(1.0, 0.0));
+    float n01 = dot(grad2(i + ivec2(0, 1)), f - vec2(0.0, 1.0));
+    float n11 = dot(grad2(i + ivec2(1, 1)), f - vec2(1.0, 1.0));
+    float n = mix(mix(n00, n10, u.x), mix(n01, n11, u.x), u.y);
+    return clamp(n * 0.70710678 + 0.5, 0.0, 1.0);
 }
 
 vec3 bladeCenter(float t, float h, vec3 rootPos, vec3 growDir, vec3 leanDir, vec3 windVec, vec3 flutterVec)
@@ -68,36 +68,9 @@ vec3 bladeCenter(float t, float h, vec3 rootPos, vec3 growDir, vec3 leanDir, vec
     return rootPos + growDir * vert + lat;
 }
 
-vec3 sampleRootGround(vec3 rootPos) // FEAT-GRASSSOFT
+vec3 sampleRootGround(vec3 rootPos, vec3 surfN, float bladeH) // FEAT-GRASSSOFT FIX-GRASSBLEED FEAT-GRASSTEX
 {
-    vec4 rc = uGrass.clipFromWorld * vec4(rootPos, 1.0);
-    if (rc.w <= 0.0)
-        return inGroundCol.rgb;
-    vec2 ndc = rc.xy / rc.w;
-    float rootDepth = rc.z / rc.w;
-    vec2 ruv = ndc * 0.5 + 0.5;
-    if (ruv.x < 0.0 || ruv.x > 1.0 || ruv.y < 0.0 || ruv.y > 1.0)
-        return inGroundCol.rgb;
-
-    vec2 uv = uGrass.viewportUv.xy + ruv * uGrass.viewportUv.zw;
-#ifdef ENH_MSAA
-    ivec2 dSize = textureSize(uGrassDepth); // FEAT-GRASSSOFT: sampler2DMS has no lod
-    ivec2 ip = clamp(ivec2(uv * vec2(dSize)), ivec2(0), dSize - ivec2(1));
-    float sceneDepth = texelFetch(uGrassDepth, ip, 0).r;
-#else
-    ivec2 dSize = textureSize(uGrassDepth, 0);
-    ivec2 ip = clamp(ivec2(uv * vec2(dSize)), ivec2(0), dSize - ivec2(1));
-    float sceneDepth = texelFetch(uGrassDepth, ip, 0).r;
-#endif
-    if (sceneDepth + 0.0005 < rootDepth)
-        return inGroundCol.rgb;
-
-    vec2 gTexel = vec2(1.5) / vec2(textureSize(uGrassGround, 0));
-    vec3 c0 = texture(uGrassGround, uv + vec2(-gTexel.x, -gTexel.y)).rgb;
-    vec3 c1 = texture(uGrassGround, uv + vec2( gTexel.x, -gTexel.y)).rgb;
-    vec3 c2 = texture(uGrassGround, uv + vec2(-gTexel.x,  gTexel.y)).rgb;
-    vec3 c3 = texture(uGrassGround, uv + vec2( gTexel.x,  gTexel.y)).rgb;
-    return (c0 + c1 + c2 + c3) * 0.25;
+    return inGroundCol.rgb;
 }
 
 void main()
@@ -127,16 +100,38 @@ void main()
     vec3 combDir = vec3(cos(combAng), 0.0, sin(combAng));
     vec3 effectiveLean = normalize(mix(leanDir, combDir, comb));
 
-    float time = uGrass.camPos.w;
+    float time = uGrass.camPos.w; // FEAT-WIND2
+    float stiffness = mix(0.7, 1.3, fract(inPhase * 3.17));
+    float lag = fract(inPhase * 7.43) * 0.25;
+    float cellBroad = max(uGrass.extra.z, 200.0);
+    float cellRipple = cellBroad * 0.28;
+    float cellTurb = 180.0;
     vec2 wDir2 = vec2(cos(uGrass.wind.z), sin(uGrass.wind.z));
-    vec2 wSample = (inPosH.xz - uGrass.extra.yz) / 600.0; // FIX-WINDPHASE: accumulated wind offset
-    float n = valueNoise2D(wSample) * 0.65 + valueNoise2D(wSample * 2.07 + 17.3) * 0.35;
-    float windBend = uGrass.wind.x * (1.0 + uGrass.wind.w * (n * 2.0 - 1.0));
-    vec3 windDir3 = vec3(wDir2.x, 0.0, wDir2.y);
-    vec3 windVec = windDir3 * windBend;
+    vec2 ripDir2 = vec2(cos(uGrass.wind.z + 0.35), sin(uGrass.wind.z + 0.35));
+    vec2 broadOff = uGrass.windOff.xy - wDir2 * (uGrass.wind.y * lag);
+    vec2 ripOff = uGrass.windOff.zw - ripDir2 * (uGrass.wind.y * 1.7 * lag);
+    vec2 turbOff = uGrass.windOff2.xy;
 
+    float warpX = (gradNoise256((inPosH.xz - turbOff * 0.4) / (cellBroad * 0.65)) - 0.5) * 0.55;
+    float warpZ = (gradNoise256((inPosH.xz - turbOff * 0.4 + vec2(37.0, 91.0)) / (cellBroad * 0.65)) - 0.5) * 0.55;
+    float broad = gradNoise256((inPosH.xz - broadOff) / cellBroad + vec2(warpX, warpZ));
+    float lull = clamp(uGrass.windOff2.z, 0.0, 0.8);
+    float env = smoothstep(lull, 1.0, broad);
+    float ripple = gradNoise256((inPosH.xz - ripOff) / cellRipple);
+    float turb = gradNoise256((inPosH.xz - turbOff) / cellTurb);
+
+    float wAng = uGrass.wind.z + (turb * 2.0 - 1.0) * radians(25.0);
+    vec3 windDir3 = vec3(cos(wAng), 0.0, sin(wAng));
+    float softness = clamp(uGrass.extra.y, 0.0, 1.0);
+    float localGust = mix(1.0, env * (0.75 + 0.5 * ripple), uGrass.wind.w);
+    float windBend = (uGrass.wind.x / stiffness) * localGust;
+    float swayHz = mix(0.8, 1.4, fract(inPhase * 5.13)) * mix(1.0, 0.55, softness);
+    float sway = sin(time * 6.2831853 * swayHz + inPhase * 6.2831853) * (0.04 + 0.14 * localGust) * uGrass.wind.x * (1.0 - 0.35 * softness);
+    vec3 windVec = windDir3 * (windBend + sway);
+
+    float strongWind = smoothstep(0.5, 1.5, uGrass.wind.x * localGust) * (1.0 - softness);
     float flutterScale = (preset == 1) ? 0.35 : 1.0;
-    float flutter = sin(time * 18.849556 + inPhase * 6.283185 + t * 2.5) * 0.035 * (0.3 + uGrass.wind.x) * flutterScale;
+    float flutter = sin(time * 18.849556 + inPhase * 6.283185 + t * 2.5) * 0.025 * strongWind * flutterScale;
     vec3 flutterVec = (sideDir * 0.7 + windDir3 * 0.7) * flutter;
 
     float camDist = length(inPosH.xyz - uGrass.camPos.xyz);
@@ -161,7 +156,7 @@ void main()
 
     gl_Position = uGrass.clipFromWorld * vec4(worldPos, 1.0);
 
-    vec3 groundCol = sampleRootGround(inPosH.xyz); // FEAT-GRASSSOFT
+    vec3 groundCol = sampleRootGround(inPosH.xyz, surfN, inPosH.w); // FEAT-GRASSSOFT FIX-GRASSBLEED
     vec3 bladeCol = inColorBend.rgb;
     if (preset == 0)
     {
@@ -178,7 +173,7 @@ void main()
     outBladeCol = bladeCol;
     outGroundCol = groundCol;
     outPreset = inPreset;
-    outGust = n;
+    outGust = env;
     outSurfNormal = surfN; // FEAT-GRASSMASK
     outCamDist = camDist;  // FEAT-GRASSSOFT
 }

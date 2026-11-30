@@ -5,6 +5,8 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <string>        // FEAT-GRASSTEX
+#include <unordered_map> // FEAT-GRASSTEX
 #include <unordered_set>
 
 namespace {
@@ -58,10 +60,31 @@ struct BatchEntry {
     uint32_t ca = 0;
     uint32_t nv = 0;
     uint32_t cb = 0;
+    int32_t matIdx = -1; // FEAT-GRASSTEX
     bool operator==(const BatchEntry &o) const {
         return ca == o.ca && nv == o.nv && cb == o.cb;
     }
 };
+
+struct MatInfo { // FEAT-GRASSTEX
+    std::string name;
+    uint32_t texId = 0;
+    bool hasDesc26 = false;
+};
+
+std::string readTexName(const uint8_t *rdram, size_t size, uint32_t addr, size_t maxBytes) { // FEAT-GRASSTEX
+    if (addr < kMinPtr || addr >= size) return {};
+    const size_t avail = std::min(maxBytes, size - addr);
+    const char *p = reinterpret_cast<const char *>(rdram + addr);
+    size_t len = 0;
+    while (len < avail && p[len] != '\0') {
+        const unsigned char ch = static_cast<unsigned char>(p[len]);
+        if (ch < 0x20u || ch > 0x7Eu) return {};
+        ++len;
+    }
+    if (len == 0u || len >= avail) return {};
+    return std::string(p, len);
+}
 
 bool hasKageName(const uint8_t *rdram, size_t size, uint32_t namePtr) { // FIX-SCN6
     if (namePtr < kMinPtr || namePtr >= size) return false;
@@ -112,7 +135,8 @@ bool hasWaterName(const uint8_t *rdram, size_t size, uint32_t namePtr) { // FIX-
 
 void walkTree(const uint8_t *rdram, size_t size, uint32_t node, uint32_t depth,
               std::unordered_set<uint32_t> &seen, std::vector<BatchEntry> &batches,
-              bool &hasSkinned, uint32_t &matCount, uint32_t &kageMatCount, uint32_t &waterMatCount) { // FEAT-SCN4 FIX-SCN6 FIX-SCN19
+              bool &hasSkinned, uint32_t &matCount, uint32_t &kageMatCount, uint32_t &waterMatCount,
+              std::vector<MatInfo> &mats, int32_t active0x25Idx, int32_t curMatIdx) { // FEAT-SCN4 FIX-SCN6 FIX-SCN19 FEAT-GRASSTEX
     if (hasSkinned || depth > 12u || !validPtr(size, node) || seen.size() >= kMaxTreeNodes) return; // FEAT-SCN4
     if (!seen.insert(node).second) return;
 
@@ -132,13 +156,35 @@ void walkTree(const uint8_t *rdram, size_t size, uint32_t node, uint32_t depth,
         return; // FEAT-SCN4
     } // FEAT-SCN4
 
-    if (typ == 0x25u && extra >= kMinPtr && extra < size) { // FIX-SCN6: material node
-        matCount++;
-        if (hasKageName(rdram, size, extra)) {
-            kageMatCount++;
+    if (typ == 0x25u) { // FIX-SCN6 FEAT-GRASSTEX: material node in visit order
+        active0x25Idx = static_cast<int32_t>(mats.size());
+        mats.push_back(MatInfo{});
+        if (extra >= kMinPtr && extra < size) {
+            matCount++;
+            if (hasKageName(rdram, size, extra)) {
+                kageMatCount++;
+            }
+            if (hasWaterName(rdram, size, extra)) { // FIX-SCN19
+                waterMatCount++;
+            }
         }
-        if (hasWaterName(rdram, size, extra)) { // FIX-SCN19
-            waterMatCount++;
+    }
+
+    if (typ == 0x26u && active0x25Idx >= 0 && !mats[active0x25Idx].hasDesc26 &&
+        data != 0 && validPtr(size, data)) { // FEAT-GRASSTEX
+        uint32_t namePtr = 0, texId = 0;
+        if (readU32(rdram, size, data + 24u, namePtr) &&
+            readU32(rdram, size, data + 28u, texId)) {
+            mats[active0x25Idx].name = readTexName(rdram, size, namePtr, 36u);
+            mats[active0x25Idx].texId = texId;
+            mats[active0x25Idx].hasDesc26 = true;
+        }
+    }
+
+    if (typ == 0x4Du && data != 0 && validPtr(size, data)) { // FEAT-GRASSTEX
+        uint32_t w12 = 0;
+        if (readU32(rdram, size, data + 12u, w12)) {
+            curMatIdx = static_cast<int32_t>(w12 & 0xFFFFu);
         }
     }
 
@@ -151,7 +197,7 @@ void walkTree(const uint8_t *rdram, size_t size, uint32_t node, uint32_t depth,
             if (validPtr(size, ca) && validPtr(size, cb) &&
                 (ca % 16u) == 0 && (cb % 16u) == 0 &&
                 (info & 0xFFu) != 0 && (info >> 16) == 0) {
-                BatchEntry be{ca, info >> 8, cb};
+                BatchEntry be{ca, info >> 8, cb, curMatIdx}; // FEAT-GRASSTEX
                 if (std::find(batches.begin(), batches.end(), be) == batches.end()) {
                     batches.push_back(be);
                 }
@@ -162,7 +208,8 @@ void walkTree(const uint8_t *rdram, size_t size, uint32_t node, uint32_t depth,
     if (n > 0 && n < 5000u && validPtr(size, kids)) {
         for (uint32_t i = 0; i < n; ++i) {
             if (hasSkinned || seen.size() >= kMaxTreeNodes) break; // FEAT-SCN4
-            walkTree(rdram, size, kids + i * 16u, depth + 1u, seen, batches, hasSkinned, matCount, kageMatCount, waterMatCount); // FEAT-SCN4 FIX-SCN6 FIX-SCN19
+            walkTree(rdram, size, kids + i * 16u, depth + 1u, seen, batches, hasSkinned,
+                     matCount, kageMatCount, waterMatCount, mats, active0x25Idx, curMatIdx); // FEAT-SCN4 FIX-SCN6 FIX-SCN19 FEAT-GRASSTEX
         }
     }
 }
@@ -310,6 +357,8 @@ void runVif(const std::vector<uint8_t> &buf, VuMem &vu) {
 
 struct Tri {
     uint16_t a, b, c;
+    float uv[6] = {}; // FEAT-GRASSTEX
+    bool hasUv = false; // FEAT-GRASSTEX
 };
 
 void decodeTris(const std::vector<uint8_t> &buf, std::vector<Tri> &tris) {
@@ -317,6 +366,13 @@ void decodeTris(const std::vector<uint8_t> &buf, std::vector<Tri> &tris) {
     size_t i = 0;
     uint32_t cl = 1;
     uint32_t wl = 1;
+
+    struct PendingStripTri { // FEAT-GRASSTEX
+        size_t triIdx = 0;
+        uint32_t s0 = 0, s1 = 0, s2 = 0;
+    };
+    std::vector<PendingStripTri> pendingUvTris;
+    uint32_t pendingStripN = 0u;
 
     while (i + 4 <= buf.size()) {
         uint32_t w = 0;
@@ -336,6 +392,8 @@ void decodeTris(const std::vector<uint8_t> &buf, std::vector<Tri> &tris) {
             const size_t sizeBytes = ((bits + 31u) / 32u) * 4u;
 
             if (m == n && vl == 16u && vn == 2u && (imm & 0x3FFu) == 3u) {
+                pendingUvTris.clear(); // FEAT-GRASSTEX
+                pendingStripN = 0u;
                 if (i + static_cast<size_t>(n) * 4u <= buf.size()) {
                     std::vector<uint16_t> h(static_cast<size_t>(n) * 2u);
                     std::memcpy(h.data(), buf.data() + i, static_cast<size_t>(n) * 4u);
@@ -344,19 +402,42 @@ void decodeTris(const std::vector<uint8_t> &buf, std::vector<Tri> &tris) {
                     while (k > minK && h[2u * k - 2u] == 0 && h[2u * k - 1u] == 0) {
                         --k;
                     }
+                    pendingStripN = n;
                     for (uint32_t j = 2u; j < k; ++j) {
                         const uint16_t xj = h[2u * j];
                         if ((xj & 0x8000u) == 0) {
                             uint16_t t0 = h[2u * (j - 2u)] & 0x7FFFu;
                             uint16_t t1 = h[2u * (j - 1u)] & 0x7FFFu;
                             const uint16_t t2 = xj & 0x7FFFu;
-                            if (j & 1u) std::swap(t0, t1);
+                            uint32_t s0 = j - 2u; // FEAT-GRASSTEX
+                            uint32_t s1 = j - 1u;
+                            const uint32_t s2 = j;
+                            if (j & 1u) {
+                                std::swap(t0, t1);
+                                std::swap(s0, s1); // FEAT-GRASSTEX
+                            }
                             if (t0 != t1 && t1 != t2 && t0 != t2) {
+                                pendingUvTris.push_back(PendingStripTri{tris.size(), s0, s1, s2}); // FEAT-GRASSTEX
                                 tris.push_back(Tri{t0, t1, t2});
                             }
                         }
                     }
                 }
+            } else if (m == n && vl == 32u && vn == 2u && (imm & 0x3FFu) == 0x2Bu && !pendingUvTris.empty()) { // FEAT-GRASSTEX
+                if (i + static_cast<size_t>(n) * 8u <= buf.size()) {
+                    for (const PendingStripTri &pt : pendingUvTris) {
+                        if (pt.s0 < n && pt.s1 < n && pt.s2 < n && pt.triIdx < tris.size()) {
+                            Tri &tr = tris[pt.triIdx];
+                            std::memcpy(&tr.uv[0], buf.data() + i + static_cast<size_t>(pt.s0) * 8u, 8u);
+                            std::memcpy(&tr.uv[2], buf.data() + i + static_cast<size_t>(pt.s1) * 8u, 8u);
+                            std::memcpy(&tr.uv[4], buf.data() + i + static_cast<size_t>(pt.s2) * 8u, 8u);
+                            tr.hasUv = std::isfinite(tr.uv[0]) && std::isfinite(tr.uv[1]) &&
+                                       std::isfinite(tr.uv[2]) && std::isfinite(tr.uv[3]) &&
+                                       std::isfinite(tr.uv[4]) && std::isfinite(tr.uv[5]);
+                        }
+                    }
+                }
+                pendingUvTris.clear();
             }
             if (sizeBytes > buf.size() - i) break;
             i += sizeBytes;
@@ -381,6 +462,176 @@ void decodeTris(const std::vector<uint8_t> &buf, std::vector<Tri> &tris) {
     }
 }
 
+struct TexTableEntry { // FEAT-GRASSTEX
+    uint32_t entryAddr = 0;
+    uint32_t id = 0;
+    uint32_t tim2Ptr = 0;
+};
+
+bool isTim2At(const uint8_t *rdram, size_t size, uint32_t addr) { // FEAT-GRASSTEX
+    if (addr < kMinPtr || addr > size || size - addr < 64u || (addr % 4u) != 0) return false;
+    return rdram[addr + 0] == 'T' && rdram[addr + 1] == 'I' &&
+           rdram[addr + 2] == 'M' && rdram[addr + 3] == '2';
+}
+
+void scanTexTable(const uint8_t *rdram, size_t size, std::unordered_map<std::string, TexTableEntry> &table) { // FEAT-GRASSTEX
+    table.clear();
+    if (!rdram || size < kMinPtr + 0x30u) return;
+    const uint32_t end = static_cast<uint32_t>(size - 0x30u);
+    for (uint32_t a = kMinPtr; a <= end; a += 16u) {
+        const unsigned char c0 = rdram[a];
+        if (c0 < 0x21u || c0 > 0x7Eu) continue;
+        uint32_t tim2Ptr = 0;
+        if (!readU32(rdram, size, a + 0x28u, tim2Ptr) || !isTim2At(rdram, size, tim2Ptr)) continue;
+        std::string name = readTexName(rdram, size, a, 36u);
+        if (name.empty()) continue;
+        uint32_t id = 0;
+        if (!readU32(rdram, size, a + 0x24u, id)) continue;
+        table[name] = TexTableEntry{a, id, tim2Ptr};
+    }
+}
+
+bool texEntryMatches(const uint8_t *rdram, size_t size, const std::string &name, const TexTableEntry &e) { // FEAT-GRASSTEX
+    if (e.entryAddr < kMinPtr || e.entryAddr > size || size - e.entryAddr < 0x30u) return false;
+    if (!isTim2At(rdram, size, e.tim2Ptr)) return false;
+    uint32_t id = 0, ptr = 0;
+    if (!readU32(rdram, size, e.entryAddr + 0x24u, id) ||
+        !readU32(rdram, size, e.entryAddr + 0x28u, ptr)) return false;
+    if (id != e.id || ptr != e.tim2Ptr) return false;
+    return readTexName(rdram, size, e.entryAddr, 36u) == name;
+}
+
+std::shared_ptr<const RdSceneryTexture> decodeTim2Box64(const uint8_t *rdram, size_t size, uint32_t tim2Ptr) { // FEAT-GRASSTEX
+    if (!isTim2At(rdram, size, tim2Ptr)) return nullptr;
+    const uint32_t pic = tim2Ptr + 16u;
+    if (pic > size || size - pic < 48u) return nullptr;
+
+    uint32_t total = 0, clutSize = 0, imageSize = 0;
+    uint16_t headerSize = 0, clutColors = 0, width = 0, height = 0;
+    uint8_t clutType = 0, imageType = 0;
+    if (!readU32(rdram, size, pic + 0u, total) ||
+        !readU32(rdram, size, pic + 4u, clutSize) ||
+        !readU32(rdram, size, pic + 8u, imageSize) ||
+        !readU16(rdram, size, pic + 12u, headerSize) ||
+        !readU16(rdram, size, pic + 14u, clutColors) ||
+        !readU8(rdram, size, pic + 18u, clutType) ||
+        !readU8(rdram, size, pic + 19u, imageType) ||
+        !readU16(rdram, size, pic + 20u, width) ||
+        !readU16(rdram, size, pic + 22u, height)) {
+        return nullptr;
+    }
+    if (headerSize < 24u || width == 0u || height == 0u || width > 2048u || height > 2048u) return nullptr;
+    if (imageType != 3u && imageType != 4u && imageType != 5u) return nullptr;
+
+    const size_t pixelsOff = static_cast<size_t>(pic) + headerSize;
+    if (pixelsOff > size || imageSize > size - pixelsOff) return nullptr;
+    const size_t paletteOff = pixelsOff + imageSize;
+
+    const size_t npix = static_cast<size_t>(width) * height;
+    std::vector<uint8_t> rgb(npix * 3u, 0u);
+
+    if (imageType == 3u) {
+        if (npix * 4u > imageSize || npix * 4u > size - pixelsOff) return nullptr;
+        const uint8_t *px = rdram + pixelsOff;
+        for (size_t i = 0; i < npix; ++i) {
+            rgb[i * 3u + 0u] = px[i * 4u + 0u];
+            rgb[i * 3u + 1u] = px[i * 4u + 1u];
+            rgb[i * 3u + 2u] = px[i * 4u + 2u];
+        }
+    } else {
+        const uint8_t palFmt = clutType & 0x3Fu; // FEAT-GRASSTEX2
+        size_t palEntryBytes = 0u;
+        if (palFmt == 3u) palEntryBytes = 4u;
+        else if (palFmt == 2u) palEntryBytes = 3u;
+        else if (palFmt == 1u) palEntryBytes = 2u;
+        else return nullptr;
+        if (clutColors == 0u) return nullptr;
+        const size_t needPal = static_cast<size_t>(clutColors) * palEntryBytes;
+        if (paletteOff > size || needPal > size - paletteOff || needPal > clutSize) return nullptr;
+        const uint8_t *px = rdram + pixelsOff;
+        const uint8_t *pal = rdram + paletteOff;
+
+        auto writePalRgb = [&](size_t pixIdx, uint32_t palIdx) { // FEAT-GRASSTEX2
+            const uint8_t *e = pal + static_cast<size_t>(palIdx) * palEntryBytes;
+            if (palFmt == 1u) {
+                uint16_t c16 = 0;
+                std::memcpy(&c16, e, 2u);
+                const uint8_t r5 = static_cast<uint8_t>(c16 & 0x1Fu);
+                const uint8_t g5 = static_cast<uint8_t>((c16 >> 5) & 0x1Fu);
+                const uint8_t b5 = static_cast<uint8_t>((c16 >> 10) & 0x1Fu);
+                rgb[pixIdx * 3u + 0u] = static_cast<uint8_t>((r5 << 3) | (r5 >> 2));
+                rgb[pixIdx * 3u + 1u] = static_cast<uint8_t>((g5 << 3) | (g5 >> 2));
+                rgb[pixIdx * 3u + 2u] = static_cast<uint8_t>((b5 << 3) | (b5 >> 2));
+            } else {
+                rgb[pixIdx * 3u + 0u] = e[0];
+                rgb[pixIdx * 3u + 1u] = e[1];
+                rgb[pixIdx * 3u + 2u] = e[2];
+            }
+        };
+
+        if (imageType == 5u) {
+            if (npix > imageSize || npix > size - pixelsOff) return nullptr;
+            const bool unswizzle = ((clutType & 0x80u) == 0u);
+            for (size_t i = 0; i < npix; ++i) {
+                uint32_t idx = px[i];
+                if (unswizzle) {
+                    idx = (idx & ~0x18u) | ((idx & 8u) << 1) | ((idx & 16u) >> 1);
+                }
+                if (idx >= clutColors) continue;
+                writePalRgb(i, idx); // FEAT-GRASSTEX2
+            }
+        } else { // imageType == 4u (4-bit, low nibble first)
+            const size_t needBytes = (npix + 1u) / 2u;
+            if (needBytes > imageSize || needBytes > size - pixelsOff) return nullptr;
+            for (size_t i = 0; i < npix; ++i) {
+                const uint8_t b = px[i >> 1];
+                const uint32_t idx = (i & 1u) ? ((b >> 4) & 0xFu) : (b & 0xFu);
+                if (idx >= clutColors) continue;
+                writePalRgb(i, idx); // FEAT-GRASSTEX2
+            }
+        }
+    }
+
+    uint32_t curW = width;
+    uint32_t curH = height;
+    while (curW > 64u || curH > 64u) {
+        const uint32_t nextW = (curW > 64u) ? std::max(1u, curW / 2u) : curW;
+        const uint32_t nextH = (curH > 64u) ? std::max(1u, curH / 2u) : curH;
+        const uint32_t sx = (curW > 64u) ? 2u : 1u;
+        const uint32_t sy = (curH > 64u) ? 2u : 1u;
+        std::vector<uint8_t> nextRgb(static_cast<size_t>(nextW) * nextH * 3u, 0u);
+        for (uint32_t y = 0; y < nextH; ++y) {
+            for (uint32_t x = 0; x < nextW; ++x) {
+                uint32_t sr = 0, sg = 0, sb = 0, cnt = 0;
+                for (uint32_t dy = 0; dy < sy; ++dy) {
+                    const uint32_t py = std::min(y * sy + dy, curH - 1u);
+                    for (uint32_t dx = 0; dx < sx; ++dx) {
+                        const uint32_t px = std::min(x * sx + dx, curW - 1u);
+                        const size_t off = (static_cast<size_t>(py) * curW + px) * 3u;
+                        sr += rgb[off + 0u];
+                        sg += rgb[off + 1u];
+                        sb += rgb[off + 2u];
+                        ++cnt;
+                    }
+                }
+                const size_t dst = (static_cast<size_t>(y) * nextW + x) * 3u;
+                nextRgb[dst + 0u] = static_cast<uint8_t>(sr / cnt);
+                nextRgb[dst + 1u] = static_cast<uint8_t>(sg / cnt);
+                nextRgb[dst + 2u] = static_cast<uint8_t>(sb / cnt);
+            }
+        }
+        rgb = std::move(nextRgb);
+        curW = nextW;
+        curH = nextH;
+    }
+
+    auto tex = std::make_shared<RdSceneryTexture>();
+    tex->width = curW;
+    tex->height = curH;
+    tex->rgb = std::move(rgb);
+    return tex;
+}
+
 } // namespace
 
 size_t RdScenery::triangleCount() const {
@@ -395,16 +646,67 @@ bool rdSceneryDecode(const uint8_t *rdram, size_t size, RdScenery &out) {
     out.pieces.clear();
     out.shadowModels.clear(); // FEAT-SCN5
     out.actors.clear(); // FEAT-SCN8
+    out.textures.clear(); // FEAT-GRASSTEX
+    out.missingTextures = 0; // FEAT-GRASSTEX
     out.excludedCastTriangles = 0; // FIX-SCN19
     out.layoutHash = 0;
     out.matrixHash = 0;
     if (!rdram || size < kRecordStart + 0x100u) return false;
+
+    static std::unordered_map<std::string, TexTableEntry> s_texTable; // FEAT-GRASSTEX
+    static std::unordered_map<std::string, std::pair<uint32_t, std::shared_ptr<const RdSceneryTexture>>> s_texCache; // FEAT-GRASSTEX
+    bool scannedThisDecode = false; // FEAT-GRASSTEX
+    std::unordered_map<std::string, int16_t> outTexByName; // FEAT-GRASSTEX
+    std::unordered_set<std::string> missingNames; // FEAT-GRASSTEX
+
+    auto resolveMatTex = [&](const MatInfo &m) -> int16_t { // FEAT-GRASSTEX
+        if (m.name.empty()) return -1;
+        auto itOut = outTexByName.find(m.name);
+        if (itOut != outTexByName.end()) return itOut->second;
+        if (missingNames.count(m.name) != 0u) return -1;
+
+        auto itTab = s_texTable.find(m.name);
+        if ((itTab == s_texTable.end() || !texEntryMatches(rdram, size, m.name, itTab->second)) && !scannedThisDecode) {
+            scanTexTable(rdram, size, s_texTable);
+            scannedThisDecode = true;
+            itTab = s_texTable.find(m.name);
+        }
+        if (itTab == s_texTable.end() || !texEntryMatches(rdram, size, m.name, itTab->second)) {
+            missingNames.insert(m.name);
+            ++out.missingTextures;
+            outTexByName[m.name] = -1;
+            return -1;
+        }
+        const uint32_t tim2Ptr = itTab->second.tim2Ptr;
+        std::shared_ptr<const RdSceneryTexture> tex;
+        auto itCache = s_texCache.find(m.name);
+        if (itCache != s_texCache.end() && itCache->second.first == tim2Ptr) {
+            tex = itCache->second.second;
+        } else {
+            tex = decodeTim2Box64(rdram, size, tim2Ptr);
+            if (tex) {
+                s_texCache[m.name] = {tim2Ptr, tex};
+            }
+        }
+        if (!tex) {
+            missingNames.insert(m.name);
+            ++out.missingTextures;
+            outTexByName[m.name] = -1;
+            return -1;
+        }
+        if (out.textures.size() >= 32767u) return -1;
+        const int16_t idx = static_cast<int16_t>(out.textures.size());
+        out.textures.push_back(std::move(tex));
+        outTexByName[m.name] = idx;
+        return idx;
+    };
 
     uint64_t layoutH = 14695981039346656037ull;
     uint64_t matrixH = 14695981039346656037ull;
     size_t totalTriangles = 0;
 
     std::vector<BatchEntry> batches;
+    std::vector<MatInfo> mats; // FEAT-GRASSTEX
     std::unordered_set<uint32_t> seenNodes;
     std::vector<uint8_t> dmaBuf;
     std::vector<Tri> tris;
@@ -459,12 +761,13 @@ bool rdSceneryDecode(const uint8_t *rdram, size_t size, RdScenery &out) {
         }
 
         batches.clear();
+        mats.clear(); // FEAT-GRASSTEX
         seenNodes.clear();
         bool hasSkinned = false; // FEAT-SCN4
         uint32_t matCount = 0; // FIX-SCN6
         uint32_t kageMatCount = 0; // FIX-SCN6
         uint32_t waterMatCount = 0; // FIX-SCN19
-        walkTree(rdram, size, firstModel + 16u, 0u, seenNodes, batches, hasSkinned, matCount, kageMatCount, waterMatCount); // FEAT-SCN4 FIX-SCN6 FIX-SCN19
+        walkTree(rdram, size, firstModel + 16u, 0u, seenNodes, batches, hasSkinned, matCount, kageMatCount, waterMatCount, mats, -1, -1); // FEAT-SCN4 FIX-SCN6 FIX-SCN19 FEAT-GRASSTEX
         if (hasSkinned) { // FEAT-SCN8: collect every valid skinned actor regardless of flag32/radius
             if (std::isfinite(localCenter[0]) && std::isfinite(localCenter[1]) &&
                 std::isfinite(localCenter[2]) && std::isfinite(radius)) {
@@ -499,8 +802,12 @@ bool rdSceneryDecode(const uint8_t *rdram, size_t size, RdScenery &out) {
         piece.record = b;
         piece.radius = radius;
         piece.noShadowCast = (matCount > 0u && waterMatCount == matCount); // FIX-SCN19
+        const size_t savedTotalTriangles = totalTriangles; // FEAT-GRASSTEX2
+        std::vector<int32_t> triMatIdx; // FEAT-GRASSTEX2
 
         for (const BatchEntry &be : batches) {
+            const int32_t batchMatIdx = (be.matIdx >= 0 && static_cast<size_t>(be.matIdx) < mats.size()) ? be.matIdx : -1; // FEAT-GRASSTEX2
+
             dmaBuf.clear();
             runDma(rdram, size, be.ca, 0u, dmaBuf);
             VuMem vu;
@@ -544,12 +851,53 @@ bool rdSceneryDecode(const uint8_t *rdram, size_t size, RdScenery &out) {
                     }
                     piece.indices.push_back(where[vi]);
                 }
+                for (int k = 0; k < 6; ++k) { // FEAT-GRASSTEX
+                    piece.uvs.push_back(t.hasUv ? t.uv[k] : 0.0f);
+                }
+                triMatIdx.push_back(t.hasUv ? batchMatIdx : -1); // FEAT-GRASSTEX2
                 totalTriangles++;
             }
             if (totalTriangles >= kMaxTotalTriangles) break;
         }
 
         if (!piece.indices.empty()) {
+            if (!piece.positions.empty() && // FEAT-GRASSTEX2: drop template models placed at origin outside their bounding sphere
+                std::isfinite(localCenter[0]) && std::isfinite(localCenter[1]) &&
+                std::isfinite(localCenter[2]) && radius >= 0.0f) {
+                const float cx = W[0][0] * localCenter[0] + W[1][0] * localCenter[1] + W[2][0] * localCenter[2] + W[3][0];
+                const float cy = W[0][1] * localCenter[0] + W[1][1] * localCenter[1] + W[2][1] * localCenter[2] + W[3][1];
+                const float cz = W[0][2] * localCenter[0] + W[1][2] * localCenter[1] + W[2][2] * localCenter[2] + W[3][2];
+                const float maxDist = radius * 1.05f + 1.0f;
+                const float maxDistSq = maxDist * maxDist;
+                bool anyInSphere = false;
+                for (size_t vi = 0; vi + 2u < piece.positions.size(); vi += 3u) {
+                    const float dx = piece.positions[vi + 0u] - cx;
+                    const float dy = piece.positions[vi + 1u] - cy;
+                    const float dz = piece.positions[vi + 2u] - cz;
+                    if (dx * dx + dy * dy + dz * dz <= maxDistSq) {
+                        anyInSphere = true;
+                        break;
+                    }
+                }
+                if (!anyInSphere) {
+                    totalTriangles = savedTotalTriangles;
+                    continue;
+                }
+            }
+
+            std::vector<int16_t> matTex(mats.size(), -2); // FEAT-GRASSTEX2: resolve textures only for kept pieces
+            piece.triTex.reserve(triMatIdx.size());
+            for (int32_t mIdx : triMatIdx) {
+                if (mIdx < 0) {
+                    piece.triTex.push_back(-1);
+                } else {
+                    if (matTex[mIdx] == -2) {
+                        matTex[mIdx] = resolveMatTex(mats[mIdx]);
+                    }
+                    piece.triTex.push_back(matTex[mIdx]);
+                }
+            }
+
             const size_t triCount = piece.indices.size() / 3u;
             if (piece.noShadowCast) { // FIX-SCN19
                 out.excludedCastTriangles += triCount;

@@ -144,9 +144,12 @@ static const FieldAccessor kFields[] = {
     SETTING_FIELD("grass.rootblend", ValueType::Float, grass.rootBlend),       // FEAT-GRASSLOOK
     SETTING_FIELD("grass.tipbright", ValueType::Float, grass.tipBright),       // FEAT-GRASSLOOK
     SETTING_FIELD("wind.strength", ValueType::Float, wind.strength),           // FEAT-GRASSLOOK
+    SETTING_FIELD("wind.softness", ValueType::Float, wind.softness),           // FEAT-WIND2
     SETTING_FIELD("wind.speed", ValueType::Float, wind.speed),                 // FEAT-GRASSLOOK
     SETTING_FIELD("wind.angle", ValueType::Float, wind.angle),                 // FEAT-GRASSLOOK
     SETTING_FIELD("wind.gust", ValueType::Float, wind.gust),                   // FEAT-GRASSLOOK
+    SETTING_FIELD("wind.gustsize", ValueType::Float, wind.gustSize),           // FEAT-WIND2
+    SETTING_FIELD("wind.lull", ValueType::Float, wind.lull),                   // FEAT-WIND2
 
     // FEAT-OURSUN: visible sun / moon
     SETTING_FIELD("skysun.on", ValueType::Bool, skySun.on),

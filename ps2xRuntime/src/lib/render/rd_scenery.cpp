@@ -264,6 +264,17 @@ void workerLoop() {
                 if (isNewLayout) {
                     ps2xSafeLog("[scenery] stage=%s pieces=%zu triangles=%zu ms=%.1f\n",
                                 stage.c_str(), decoded->pieces.size(), decoded->triangleCount(), ms);
+                    size_t trisTextured = 0; // FEAT-GRASSTEX
+                    size_t trisTotal = 0;
+                    for (const auto &pc : decoded->pieces) {
+                        const size_t nTri = pc.indices.size() / 3u;
+                        trisTotal += nTri;
+                        for (size_t ti = 0; ti < pc.triTex.size() && ti < nTri; ++ti) {
+                            if (pc.triTex[ti] >= 0) ++trisTextured;
+                        }
+                    }
+                    ps2xSafeLog("[scenery] textures used=%zu missing=%zu tris_textured=%zu/%zu\n",
+                                decoded->textures.size(), decoded->missingTextures, trisTextured, trisTotal);
                     ps2xSafeLog("[scenery] overlays=%zu\n", decoded->shadowModels.size()); // FEAT-SCN5
                 }
             }

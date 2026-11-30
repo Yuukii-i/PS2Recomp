@@ -2554,12 +2554,32 @@ namespace
                 slider("Tip bright", s.grass.tipBright, 0.8f, 1.6f);
                 ImGui::TreePop();
             }
-            if (ImGui::TreeNode("Wind")) // FEAT-GRASSLOOK
+            if (ImGui::TreeNode("Wind")) // FEAT-GRASSLOOK FEAT-WIND2
             {
-                slider("Strength", s.wind.strength, 0.0f, 1.5f);
+                auto setWind = [&](float str, float soft, float spd, float gst, float gsz, float lul) {
+                    s.wind.strength = str;
+                    s.wind.softness = soft;
+                    s.wind.speed = spd;
+                    s.wind.gust = gst;
+                    s.wind.gustSize = gsz;
+                    s.wind.lull = lul;
+                    changed = true;
+                };
+                if (ImGui::SmallButton("Calm")) setWind(0.12f, 0.85f, 70.0f, 0.4f, 1400.0f, 0.5f);
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Breeze")) setWind(0.35f, 0.6f, 180.0f, 0.6f, 900.0f, 0.35f);
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Windy")) setWind(0.8f, 0.4f, 320.0f, 0.8f, 800.0f, 0.2f);
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Storm")) setWind(1.5f, 0.2f, 600.0f, 1.0f, 650.0f, 0.1f);
+
+                slider("Strength", s.wind.strength, 0.0f, 2.0f);
+                slider("Softness", s.wind.softness, 0.0f, 1.0f);
                 changed |= ImGui::SliderFloat("Speed", &s.wind.speed, 0.0f, 800.0f, "%.0f", ImGuiSliderFlags_Logarithmic); // FIX-WINDPHASE
                 slider("Angle", s.wind.angle, 0.0f, 360.0f);
                 slider("Gust", s.wind.gust, 0.0f, 1.0f);
+                slider("Gust size", s.wind.gustSize, 200.0f, 4000.0f);
+                slider("Lull", s.wind.lull, 0.0f, 0.8f);
                 ImGui::TreePop();
             }
 

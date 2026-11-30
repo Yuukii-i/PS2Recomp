@@ -3,13 +3,16 @@
 
 layout(set = 0, binding = 0) uniform GrassUniforms {
     mat4 clipFromWorld;
+    mat4 worldFromClip; // FIX-GRASSBLEED
     vec4 camPos;     // xyz = camera pos, w = time (s)
     vec4 sunDir;     // xyz = toward sun, w = valid (>0.5)
     vec4 sunColor;   // rgb = s.light.sun
     vec4 look;       // x = shine, y = gloss, z = translucency, w = rootBlend
     vec4 wind;       // x = strength, y = speed, z = angle (rad), w = gust
-    vec4 extra;      // x = tipBright, y = windOffX, z = windOffZ, w = maxDist
+    vec4 extra;      // x = tipBright, y = softness, z = gustSize, w = maxDist
     vec4 viewportUv; // xy = vp.xy / target, zw = vp.zw / target
+    vec4 windOff;    // xy = broadOffXZ, zw = rippleOffXZ
+    vec4 windOff2;   // xy = turbOffXZ, z = lull, w = 0
 } uGrass;
 
 layout(location = 0) in vec3 inWorldPos;
@@ -54,7 +57,7 @@ void main()
     {
         float tipMul = (preset == 1) ? 1.12 : 1.25;
         vec3 base = inGroundCol * mix(1.0, tipMul, smoothstep(0.1, 1.0, inT));
-        float gustBand = smoothstep(0.35, 0.85, inGust);
+        float gustBand = inGust; // FEAT-WIND2: already smoothstep(lull, 1.0, broad)
         vec3 shine = gustBand * 0.12 * uGrass.look.x * smoothstep(0.15, 1.0, inT) * sunCol;
         finalCol = clamp(base + shine, 0.0, 1.0);
     }

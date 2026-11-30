@@ -134,12 +134,15 @@ struct RdEnhanceSettings {
         float tipBright = 1.15f;
     } grass;
 
-    // FEAT-GRASSLOOK
+    // FEAT-GRASSLOOK FEAT-WIND2
     struct Wind {
         float strength = 0.35f;
-        float speed = 250.0f;
+        float softness = 0.6f;
+        float speed = 180.0f;
         float angle = 30.0f;
         float gust = 0.6f;
+        float gustSize = 900.0f;
+        float lull = 0.35f;
     } wind;
 
     // FEAT-OURSUN

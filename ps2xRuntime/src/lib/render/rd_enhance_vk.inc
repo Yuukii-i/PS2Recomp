@@ -187,16 +187,6 @@ struct EnhState
     VkDeviceMemory grassMaskMem = VK_NULL_HANDLE;
     VkImageView grassMaskView = VK_NULL_HANDLE;
     VkImageLayout grassMaskLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    VkImage grassGroundImage = VK_NULL_HANDLE; // FEAT-GRASSSOFT
-    VkDeviceMemory grassGroundMem = VK_NULL_HANDLE;
-    VkImageView grassGroundView = VK_NULL_HANDLE;
-    VkImageLayout grassGroundLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    uint32_t grassGroundW = 0;
-    uint32_t grassGroundH = 0;
-    VkImage grassDepthImage = VK_NULL_HANDLE; // FEAT-GRASSSOFT
-    VkDeviceMemory grassDepthMem = VK_NULL_HANDLE;
-    VkImageView grassDepthView = VK_NULL_HANDLE;
-    VkImageLayout grassDepthLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     VkDescriptorSetLayout setLayout = VK_NULL_HANDLE;
     VkPipelineLayout pipeLayout = VK_NULL_HANDLE;
     VkPipeline pipeline = VK_NULL_HANDLE;
@@ -522,18 +512,6 @@ void enhDestroyPostTargets()
         vkDestroyImage(s_vk.device, s_enh.grassMaskImage, nullptr);
     if (s_enh.grassMaskMem != VK_NULL_HANDLE)
         vkFreeMemory(s_vk.device, s_enh.grassMaskMem, nullptr);
-    if (s_enh.grassGroundView != VK_NULL_HANDLE) // FEAT-GRASSSOFT
-        vkDestroyImageView(s_vk.device, s_enh.grassGroundView, nullptr);
-    if (s_enh.grassGroundImage != VK_NULL_HANDLE)
-        vkDestroyImage(s_vk.device, s_enh.grassGroundImage, nullptr);
-    if (s_enh.grassGroundMem != VK_NULL_HANDLE)
-        vkFreeMemory(s_vk.device, s_enh.grassGroundMem, nullptr);
-    if (s_enh.grassDepthView != VK_NULL_HANDLE) // FEAT-GRASSSOFT
-        vkDestroyImageView(s_vk.device, s_enh.grassDepthView, nullptr);
-    if (s_enh.grassDepthImage != VK_NULL_HANDLE)
-        vkDestroyImage(s_vk.device, s_enh.grassDepthImage, nullptr);
-    if (s_enh.grassDepthMem != VK_NULL_HANDLE)
-        vkFreeMemory(s_vk.device, s_enh.grassDepthMem, nullptr);
 
     s_enh.pipeline = VK_NULL_HANDLE;
     s_enh.pipeLayout = VK_NULL_HANDLE;
@@ -546,16 +524,6 @@ void enhDestroyPostTargets()
     s_enh.grassMaskImage = VK_NULL_HANDLE;
     s_enh.grassMaskMem = VK_NULL_HANDLE;
     s_enh.grassMaskLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    s_enh.grassGroundView = VK_NULL_HANDLE; // FEAT-GRASSSOFT
-    s_enh.grassGroundImage = VK_NULL_HANDLE;
-    s_enh.grassGroundMem = VK_NULL_HANDLE;
-    s_enh.grassGroundLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    s_enh.grassGroundW = 0;
-    s_enh.grassGroundH = 0;
-    s_enh.grassDepthView = VK_NULL_HANDLE; // FEAT-GRASSSOFT
-    s_enh.grassDepthImage = VK_NULL_HANDLE;
-    s_enh.grassDepthMem = VK_NULL_HANDLE;
-    s_enh.grassDepthLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     s_enh.sets.clear();
     s_enh.ready = false;
     s_enh.failed = false;
@@ -563,18 +531,21 @@ void enhDestroyPostTargets()
     s_enh.h = 0;
 }
 
-struct GrassUniforms // FEAT-GRASSLOOK FEAT-GRASSSOFT: std140, matches grass.vert / grass.frag
+struct GrassUniforms // FEAT-GRASSLOOK FEAT-GRASSSOFT FIX-GRASSBLEED FEAT-WIND2: std140, matches grass.vert / grass.frag
 {
     float clipFromWorld[16];
+    float worldFromClip[16];
     float camPos[4];     // xyz = camera pos, w = time (s, wrapped)
     float sunDir[4];     // xyz = toward sun, w = valid (>0.5)
     float sunColor[4];   // rgb = s.light.sun
     float look[4];       // x = shine, y = gloss, z = translucency, w = rootBlend
     float wind[4];       // x = strength, y = speed, z = angle (rad), w = gust
-    float extra[4];      // x = tipBright, y = windOffX, z = windOffZ, w = maxDist
+    float extra[4];      // x = tipBright, y = softness, z = gustSize, w = maxDist
     float viewportUv[4]; // xy = vp.xy / target, zw = vp.zw / target
+    float windOff[4];    // xy = broadOffXZ, zw = rippleOffXZ
+    float windOff2[4];   // xy = turbOffXZ, z = lull, w = 0
 };
-static_assert(sizeof(GrassUniforms) == (16 + 7 * 4) * sizeof(float), "std140 layout"); // FEAT-GRASSLOOK FEAT-GRASSSOFT
+static_assert(sizeof(GrassUniforms) == (2 * 16 + 9 * 4) * sizeof(float), "std140 layout"); // FEAT-GRASSLOOK FEAT-GRASSSOFT FIX-GRASSBLEED FEAT-WIND2
 
 struct GrassPush // FEAT-GRASS FEAT-GRASSLOOK
 {
@@ -808,18 +779,6 @@ bool enhCreateResources()
                             VK_IMAGE_ASPECT_COLOR_BIT, s_enh.grassMaskImage, s_enh.grassMaskMem, s_enh.grassMaskView))
         return false;
     s_enh.grassMaskLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    s_enh.grassGroundW = std::max(1u, s_vk.targetW / 4u); // FEAT-GRASSSOFT
-    s_enh.grassGroundH = std::max(1u, s_vk.targetH / 4u);
-    if (!createImageAndView(s_enh.grassGroundW, s_enh.grassGroundH, VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_1_BIT,
-                            VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
-                            VK_IMAGE_ASPECT_COLOR_BIT, s_enh.grassGroundImage, s_enh.grassGroundMem, s_enh.grassGroundView))
-        return false;
-    s_enh.grassGroundLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    if (!createImageAndView(s_vk.targetW, s_vk.targetH, VK_FORMAT_D32_SFLOAT, s_vk.msaaSamples, // FEAT-GRASSSOFT
-                            VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
-                            VK_IMAGE_ASPECT_DEPTH_BIT, s_enh.grassDepthImage, s_enh.grassDepthMem, s_enh.grassDepthView))
-        return false;
-    s_enh.grassDepthLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 
     // 0: colour copy, 1: depth (read only by the debug views) // FEAT-ENH2
     VkDescriptorSetLayoutBinding bindings[2]{};
@@ -3663,30 +3622,23 @@ bool enhEnsureGrassPipeline() // FEAT-GRASS FEAT-GRASSSOFT
         vkDestroyPipeline(s_vk.device, s_grass.pipeline, nullptr);
         s_grass.pipeline = VK_NULL_HANDLE;
     }
-    if (s_grass.descSetLayout == VK_NULL_HANDLE) // FEAT-GRASSLOOK FEAT-GRASSSOFT
+    if (s_grass.descSetLayout == VK_NULL_HANDLE) // FEAT-GRASSLOOK
     {
-        const VkDescriptorSetLayoutBinding b[3]{
-            {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
-            {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr},
-            {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr},
-        };
+        const VkDescriptorSetLayoutBinding b{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
         VkDescriptorSetLayoutCreateInfo dslci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-        dslci.bindingCount = 3;
-        dslci.pBindings = b;
+        dslci.bindingCount = 1;
+        dslci.pBindings = &b;
         if (vkCreateDescriptorSetLayout(s_vk.device, &dslci, nullptr, &s_grass.descSetLayout) != VK_SUCCESS)
             return false;
     }
-    if (s_grass.descPool == VK_NULL_HANDLE) // FEAT-GRASSLOOK FEAT-GRASSSOFT
+    if (s_grass.descPool == VK_NULL_HANDLE) // FEAT-GRASSLOOK
     {
         const uint32_t maxSets = std::max(s_vk.framesInFlight, 4u);
-        const VkDescriptorPoolSize ps[2]{
-            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, maxSets},
-            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, maxSets * 2u},
-        };
+        const VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, maxSets};
         VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
         dpci.maxSets = maxSets;
-        dpci.poolSizeCount = 2;
-        dpci.pPoolSizes = ps;
+        dpci.poolSizeCount = 1;
+        dpci.pPoolSizes = &ps;
         if (vkCreateDescriptorPool(s_vk.device, &dpci, nullptr, &s_grass.descPool) != VK_SUCCESS)
             return false;
     }
@@ -3822,7 +3774,7 @@ void enhDrawGrass(const RdEnhanceFrame &frame) // FEAT-GRASS
         ps2xPerfHudSetGrassBlades(0);
         return;
     }
-    if (!enhEnsureGrassPipeline() || s_enh.grassGroundView == VK_NULL_HANDLE || s_enh.grassDepthView == VK_NULL_HANDLE)
+    if (!enhEnsureGrassPipeline())
     {
         ps2xPerfHudSetGrassBlades(0);
         return;
@@ -3873,19 +3825,11 @@ void enhDrawGrass(const RdEnhanceFrame &frame) // FEAT-GRASS
             return;
         }
     }
-    { // FEAT-GRASSSOFT: keep ubo, ground copy, and depth copy descriptors current
-        const VkSampler linear = getOrCreateSampler(SamplerKey{rdgfx::TextureFilter::Linear, rdgfx::TextureFilter::Linear,
-                                                               rdgfx::TextureWrap::Clamp, rdgfx::TextureWrap::Clamp});
-        const VkSampler nearest = getOrCreateSampler(SamplerKey{rdgfx::TextureFilter::Nearest, rdgfx::TextureFilter::Nearest,
-                                                                rdgfx::TextureWrap::Clamp, rdgfx::TextureWrap::Clamp});
+    { // FEAT-GRASSLOOK: keep ubo descriptor current
         const VkDescriptorBufferInfo dbi{fb.ubo.buffer, 0, sizeof(GrassUniforms)};
-        const VkDescriptorImageInfo gImg{linear, s_enh.grassGroundView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-        const VkDescriptorImageInfo dImg{nearest, s_enh.grassDepthView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-        VkWriteDescriptorSet wds[3]{};
-        wds[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, fb.descSet, 0, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &dbi, nullptr};
-        wds[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, fb.descSet, 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &gImg, nullptr, nullptr};
-        wds[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, fb.descSet, 2, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &dImg, nullptr, nullptr};
-        vkUpdateDescriptorSets(s_vk.device, 3, wds, 0, nullptr);
+        const VkWriteDescriptorSet wds{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, fb.descSet, 0, 0, 1,
+                                       VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &dbi, nullptr};
+        vkUpdateDescriptorSets(s_vk.device, 1, &wds, 0, nullptr);
     }
 
     const float camPos[3] = {
@@ -3896,21 +3840,32 @@ void enhDrawGrass(const RdEnhanceFrame &frame) // FEAT-GRASS
     static const auto s_grassT0 = std::chrono::steady_clock::now(); // FEAT-GRASSLOOK
     const auto grassNowT = std::chrono::steady_clock::now();
     const double grassSec = std::chrono::duration<double>(grassNowT - s_grassT0).count();
-    static std::chrono::steady_clock::time_point s_grassPrevT; // FIX-WINDPHASE
+    static std::chrono::steady_clock::time_point s_grassPrevT; // FIX-WINDPHASE FEAT-WIND2
     static bool s_hasGrassPrevT = false;
-    static double s_windOffX = 0.0, s_windOffZ = 0.0;
+    static double s_broadOffX = 0.0, s_broadOffZ = 0.0;
+    static double s_ripOffX = 0.0, s_ripOffZ = 0.0;
+    static double s_turbOffX = 0.0, s_turbOffZ = 0.0;
     double grassDt = s_hasGrassPrevT ? std::chrono::duration<double>(grassNowT - s_grassPrevT).count() : 0.0;
     s_grassPrevT = grassNowT;
     s_hasGrassPrevT = true;
     grassDt = std::clamp(grassDt, 0.0, 0.1);
     const float wAng = settings.wind.angle * (3.14159265358979323846f / 180.0f);
-    s_windOffX += static_cast<double>(std::cos(wAng)) * static_cast<double>(settings.wind.speed) * grassDt;
-    s_windOffZ += static_cast<double>(std::sin(wAng)) * static_cast<double>(settings.wind.speed) * grassDt;
-    constexpr double kGrassWrap = 614400.0;
-    s_windOffX = std::fmod(s_windOffX, kGrassWrap);
-    if (s_windOffX < 0.0) s_windOffX += kGrassWrap;
-    s_windOffZ = std::fmod(s_windOffZ, kGrassWrap);
-    if (s_windOffZ < 0.0) s_windOffZ += kGrassWrap;
+    const double gustSize = static_cast<double>(std::clamp(settings.wind.gustSize, 200.0f, 4000.0f));
+    const double wrapBroad = 256.0 * gustSize;
+    const double wrapRip = 256.0 * (gustSize * 0.28);
+    constexpr double kWrapTurb = 256.0 * 180.0;
+    auto wrapOffset = [](double v, double period) -> double {
+        v = std::fmod(v, period);
+        return (v < 0.0) ? (v + period) : v;
+    };
+    const double wSpd = static_cast<double>(settings.wind.speed);
+    s_broadOffX = wrapOffset(s_broadOffX + static_cast<double>(std::cos(wAng)) * wSpd * grassDt, wrapBroad);
+    s_broadOffZ = wrapOffset(s_broadOffZ + static_cast<double>(std::sin(wAng)) * wSpd * grassDt, wrapBroad);
+    s_ripOffX = wrapOffset(s_ripOffX + static_cast<double>(std::cos(wAng + 0.35f)) * (wSpd * 1.7) * grassDt, wrapRip);
+    s_ripOffZ = wrapOffset(s_ripOffZ + static_cast<double>(std::sin(wAng + 0.35f)) * (wSpd * 1.7) * grassDt, wrapRip);
+    const double tSpd = wSpd * 0.35 + 15.0;
+    s_turbOffX = wrapOffset(s_turbOffX + static_cast<double>(std::cos(wAng - 0.6f)) * tSpd * grassDt, kWrapTurb);
+    s_turbOffZ = wrapOffset(s_turbOffZ + static_cast<double>(std::sin(wAng - 0.6f)) * tSpd * grassDt, kWrapTurb);
 
     const float maxDist = std::max(settings.grass.distance, 100.0f);
     const VkViewport vp = s_vk.enh3dViewport;
@@ -3920,7 +3875,10 @@ void enhDrawGrass(const RdEnhanceFrame &frame) // FEAT-GRASS
     GrassUniforms gu{};
     for (int c = 0; c < 4; ++c)
         for (int r = 0; r < 4; ++r)
+        {
             gu.clipFromWorld[c * 4 + r] = static_cast<float>(m[r][c]);
+            gu.worldFromClip[c * 4 + r] = static_cast<float>(inv[r][c]); // FIX-GRASSBLEED
+        }
     gu.camPos[0] = camPos[0];
     gu.camPos[1] = camPos[1];
     gu.camPos[2] = camPos[2];
@@ -3943,13 +3901,20 @@ void enhDrawGrass(const RdEnhanceFrame &frame) // FEAT-GRASS
     gu.wind[2] = wAng;
     gu.wind[3] = settings.wind.gust;
     gu.extra[0] = settings.grass.tipBright;
-    gu.extra[1] = static_cast<float>(s_windOffX); // FIX-WINDPHASE
-    gu.extra[2] = static_cast<float>(s_windOffZ); // FIX-WINDPHASE
-    gu.extra[3] = maxDist;                        // FEAT-GRASSSOFT
-    gu.viewportUv[0] = vp.x * invTW;              // FEAT-GRASSSOFT
+    gu.extra[1] = std::clamp(settings.wind.softness, 0.0f, 1.0f); // FEAT-WIND2
+    gu.extra[2] = static_cast<float>(gustSize);                    // FEAT-WIND2
+    gu.extra[3] = maxDist;                                         // FEAT-GRASSSOFT
+    gu.viewportUv[0] = vp.x * invTW;                               // FEAT-GRASSSOFT
     gu.viewportUv[1] = vp.y * invTH;
     gu.viewportUv[2] = vp.width * invTW;
     gu.viewportUv[3] = vp.height * invTH;
+    gu.windOff[0] = static_cast<float>(s_broadOffX);               // FEAT-WIND2
+    gu.windOff[1] = static_cast<float>(s_broadOffZ);
+    gu.windOff[2] = static_cast<float>(s_ripOffX);
+    gu.windOff[3] = static_cast<float>(s_ripOffZ);
+    gu.windOff2[0] = static_cast<float>(s_turbOffX);
+    gu.windOff2[1] = static_cast<float>(s_turbOffZ);
+    gu.windOff2[2] = std::clamp(settings.wind.lull, 0.0f, 0.8f);
     std::memcpy(fb.ubo.mapped, &gu, sizeof(GrassUniforms));
 
     GrassPush push{};
@@ -3972,57 +3937,8 @@ void enhDrawGrass(const RdEnhanceFrame &frame) // FEAT-GRASS
             for (int i = 0; i < 4; ++i) planes[p][i] /= l;
     }
 
-    // FEAT-GRASSSOFT: blit world colour to quarter-res + copy depth before grass LOAD pass
+    // FEAT-GRASSTEX: grass no longer renders or samples the hidden ground picture
     const bool useMsaa = (s_vk.msaaSamples > VK_SAMPLE_COUNT_1_BIT && s_vk.resolveImage != VK_NULL_HANDLE);
-    const VkImage srcImage = useMsaa ? s_vk.resolveImage : s_vk.colorImage;
-    VkImageLayout &srcLayout = useMsaa ? s_vk.resolveLayout : s_vk.colorLayout;
-    enhColorToTransferSrc(srcImage, srcLayout);
-    imageBarrier(s_vk.cmd, s_enh.grassGroundImage, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
-                 VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT, 0,
-                 VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                 s_enh.grassGroundLayout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-    VkImageBlit blit{};
-    blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    blit.srcOffsets[1] = {static_cast<int32_t>(s_vk.targetW), static_cast<int32_t>(s_vk.targetH), 1};
-    blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    blit.dstOffsets[1] = {static_cast<int32_t>(s_enh.grassGroundW), static_cast<int32_t>(s_enh.grassGroundH), 1};
-    vkCmdBlitImage(s_vk.cmd, srcImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                   s_enh.grassGroundImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
-    imageBarrier(s_vk.cmd, s_enh.grassGroundImage, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
-                 VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                 VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
-                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-    s_enh.grassGroundLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    enhColorToAttachment(srcImage, srcLayout);
-
-    const VkPipelineStageFlags2 depthStages = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
-                                              VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
-    imageBarrier(s_vk.cmd, s_vk.depthImage, VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1,
-                 depthStages, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-                 VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
-                 s_vk.depthLayout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-    s_vk.depthLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-    imageBarrier(s_vk.cmd, s_enh.grassDepthImage, VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1,
-                 VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT, 0,
-                 VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                 s_enh.grassDepthLayout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-    VkImageCopy dCopy{};
-    dCopy.srcSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
-    dCopy.dstSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
-    dCopy.extent = {s_vk.targetW, s_vk.targetH, 1u};
-    vkCmdCopyImage(s_vk.cmd, s_vk.depthImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                   s_enh.grassDepthImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &dCopy);
-    imageBarrier(s_vk.cmd, s_enh.grassDepthImage, VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1,
-                 VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                 VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
-                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-    s_enh.grassDepthLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    imageBarrier(s_vk.cmd, s_vk.depthImage, VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1,
-                 VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
-                 depthStages,
-                 VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-                 s_vk.depthLayout, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
-    s_vk.depthLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
 
     VkRenderingAttachmentInfo colorAtt{};
     colorAtt.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
@@ -4401,9 +4317,10 @@ bool enhStage(const RdEnhanceFrame &frame) // FEAT-FSR2: was the body of enhance
                  VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
                  VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 
-    if (skipGrassForSample) // FEAT-COLOR
+    if (skipGrassForSample) // FEAT-COLOR FEAT-GRASSTEX
     {
-        const ColorSampleReq &req = s_colorReadback.active;
+        ColorSampleReq &req = s_colorReadback.active;
+
         const VkDeviceSize needBytes = static_cast<VkDeviceSize>(req.rectW) * req.rectH * 4u;
         if (needBytes > s_colorReadback.bufCap)
         {
