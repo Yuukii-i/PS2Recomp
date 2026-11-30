@@ -1519,6 +1519,8 @@ namespace // FIX-RDG4Q
                 if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat && ev.key.scancode == SDL_SCANCODE_F2 && !ps2xSdlImGuiWantsKeyboard()) // FEAT-FREECAM
                 {
                     ps2xFreeCamToggle();
+                    if (!ps2xFreeCamActive()) // FEAT-BEAMDRAFT
+                        ps2xBeamDraftCancel();
                 }
                 if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat && ev.key.scancode == SDL_SCANCODE_F3 && !ps2xSdlImGuiWantsKeyboard()) // FEAT-PERFHUD
                 {
@@ -1531,12 +1533,21 @@ namespace // FIX-RDG4Q
                     if (fc.active)
                         ps2xLampsAddAt(fc.pos);
                 }
-                if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat && ev.key.scancode == SDL_SCANCODE_B &&
-                    !ps2xSdlImGuiWantsKeyboard() && ps2xFreeCamActive()) // FEAT-BEAM
+                if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat &&
+                    !ps2xSdlImGuiWantsKeyboard() && ps2xFreeCamActive() &&
+                    ev.key.scancode == SDL_SCANCODE_B) // FEAT-BEAMDRAFT
                 {
                     const Ps2FreeCamInfo fc = ps2xFreeCamGetInfo();
                     if (fc.active)
-                        ps2xBeamsAddAt(fc.pos, fc.fwd);
+                        ps2xBeamDraftStartFromCamera(fc.pos, fc.fwd);
+                }
+                if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat &&
+                    !ps2xSdlImGuiWantsKeyboard() && ps2xFreeCamActive() && ps2xBeamDraftActive()) // FEAT-BEAMDRAFT
+                {
+                    if (ev.key.scancode == SDL_SCANCODE_RETURN || ev.key.scancode == SDL_SCANCODE_KP_ENTER)
+                        ps2xBeamDraftConfirm();
+                    else if (ev.key.scancode == SDL_SCANCODE_ESCAPE)
+                        ps2xBeamDraftCancel();
                 }
                 if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat && ev.key.scancode == SDL_SCANCODE_G &&
                     !ps2xSdlImGuiWantsKeyboard() && ps2xFreeCamActive()) // FEAT-MIST
@@ -1729,12 +1740,25 @@ namespace // FIX-RDG4Q
                 if (ps2xFreeCamActive() && !ps2xSdlImGuiWantsMouse())
                     ps2xFreeCamAddMouseDelta(ev.motion.xrel, ev.motion.yrel);
                 break;
-            case SDL_EVENT_MOUSE_WHEEL: // FEAT-FREECAM FEAT-GRASS3
+            case SDL_EVENT_MOUSE_WHEEL: // FEAT-FREECAM FEAT-GRASS3 FEAT-BEAMDRAFT
                 if (ps2xFreeCamActive() && !ps2xSdlImGuiWantsMouse())
                 {
                     const SDL_Keymod mods = SDL_GetModState();
-                    const bool brushAny = ps2xMistBrushActive() || ps2xGrassBrushActive();
-                    if (brushAny && (mods & SDL_KMOD_CTRL) != 0)
+                    const bool draftActive = ps2xBeamDraftActive(); // FEAT-BEAMDRAFT
+                    const bool brushAny = !draftActive && (ps2xMistBrushActive() || ps2xGrassBrushActive());
+                    if (draftActive && (mods & SDL_KMOD_ALT) != 0) // FEAT-BEAMDRAFT
+                    {
+                        ps2xBeamDraftAdjustHeight(ev.wheel.y * 10.0f);
+                    }
+                    else if (draftActive && (mods & SDL_KMOD_CTRL) != 0) // FEAT-BEAMDRAFT
+                    {
+                        ps2xBeamDraftAdjustWidth((ev.wheel.y > 0.0f) ? 1.15f : (1.0f / 1.15f));
+                    }
+                    else if (draftActive && (mods & SDL_KMOD_SHIFT) != 0) // FEAT-BEAMDRAFT
+                    {
+                        ps2xBeamDraftAdjustSpread(ev.wheel.y * 0.1f);
+                    }
+                    else if (brushAny && (mods & SDL_KMOD_CTRL) != 0)
                     {
                         const float mul = (ev.wheel.y > 0.0f) ? 1.15f : (1.0f / 1.15f);
                         if (ps2xGrassBrushActive()) ps2xGrassBrushScaleRadius(mul);

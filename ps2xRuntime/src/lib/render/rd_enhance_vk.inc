@@ -86,8 +86,11 @@ struct EnhFxUniforms // FEAT-ENH4: std140, matches shaders/fx_effects.frag
     float areaInfo[4];          // FEAT-AREA: x = count, y = closed (0/1), z = use (0=grass, 1=fog, 2=copy)
     float areaPts[32][4];       // FEAT-AREA: xyz = point pos
     float areaLevel[4];         // FEAT-AREA2: x = stayLevel (0/1), y = refY, z = cosMaxSlope, w = heightRange
+    float beamDraftSrc[4];      // FEAT-BEAMDRAFT: xyz = Source, w = active (0/1)
+    float beamDraftDst[4];      // FEAT-BEAMDRAFT: xyz = Target, w = selectedHandle (0/1)
+    float beamDraftParam[4];    // FEAT-BEAMDRAFT: x = length, y = width, z = spread, w = stopAtTarget (0/1)
 };
-static_assert(sizeof(EnhFxUniforms) == (6 * 16 + 524 * 4) * sizeof(float), "std140 layout"); // FEAT-ENH4 FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FEAT-LIGHT1 FEAT-ATMO FIX-SHAFT2 FEAT-LAMP FEAT-NIGHT FEAT-PICK FEAT-BEAM FEAT-MIST FEAT-GLOW FEAT-FORM FIX-PREVIEW FEAT-GRASS2 FEAT-OURSUN FEAT-SHAPE FEAT-AREA FEAT-AREA2
+static_assert(sizeof(EnhFxUniforms) == (6 * 16 + 527 * 4) * sizeof(float), "std140 layout"); // FEAT-ENH4 FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FEAT-LIGHT1 FEAT-ATMO FIX-SHAFT2 FEAT-LAMP FEAT-NIGHT FEAT-PICK FEAT-BEAM FEAT-MIST FEAT-GLOW FEAT-FORM FIX-PREVIEW FEAT-GRASS2 FEAT-OURSUN FEAT-SHAPE FEAT-AREA FEAT-AREA2 FEAT-BEAMDRAFT
 
 struct EnhShistUniforms // FIX-SCN22: std140, matches shaders/fx_shist.frag
 {
@@ -2736,7 +2739,13 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
     {
         ps2xSetShowOurSun(false);
     }
-    const bool hasBeams = lampSnap.showBeams && !lampSnap.beams.empty(); // FEAT-BEAM
+    if (!freeCamOn && lampSnap.beamDraft.active) // FEAT-BEAMDRAFT: leaving free cam cancels draft
+    {
+        ps2xBeamDraftCancel();
+        lampSnap.beamDraft.active = false;
+    }
+    const bool hasDraft = freeCamOn && lampSnap.beamDraft.active; // FEAT-BEAMDRAFT
+    const bool hasBeams = (lampSnap.showBeams && !lampSnap.beams.empty()) || hasDraft; // FEAT-BEAM FEAT-BEAMDRAFT
     const bool hasMist = settings.mist.on && !lampSnap.puffs.empty(); // FEAT-MIST
     const bool hasLamps = !lampSnap.lamps.empty() || hasBeams || hasMist || freeCamOn; // FEAT-LAMP FEAT-PICK FEAT-BEAM FEAT-MIST
     if (stage.empty() || (!enhAnyEffect(settings) && !hasLamps && debugView != 6)) // FIX-SCN16 FEAT-LAMP
@@ -2759,14 +2768,100 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
         }
         return false;
     }
+    auto raycastScenery = [](const std::shared_ptr<const RdScenery> &scn, const float ro[3], const float rd[3],
+                            float &outT, float outN[3]) -> bool { // FEAT-PICK FEAT-BEAMDRAFT
+        if (!scn)
+            return false;
+        float bestT = 1e30f;
+        float bestN[3]{};
+        for (const RdSceneryPiece &pc : scn->pieces)
+        {
+            const size_t nv = pc.positions.size() / 3u;
+            for (size_t ii = 0; ii + 2u < pc.indices.size(); ii += 3u)
+            {
+                const uint32_t i0 = pc.indices[ii], i1 = pc.indices[ii + 1u], i2 = pc.indices[ii + 2u];
+                if (i0 >= nv || i1 >= nv || i2 >= nv) continue;
+                const float *v0 = &pc.positions[i0 * 3u];
+                const float *v1 = &pc.positions[i1 * 3u];
+                const float *v2 = &pc.positions[i2 * 3u];
+                const float e1[3] = {v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2]};
+                const float e2[3] = {v2[0] - v0[0], v2[1] - v0[1], v2[2] - v0[2]};
+                const float pvec[3] = {rd[1] * e2[2] - rd[2] * e2[1], rd[2] * e2[0] - rd[0] * e2[2], rd[0] * e2[1] - rd[1] * e2[0]};
+                const float det = e1[0] * pvec[0] + e1[1] * pvec[1] + e1[2] * pvec[2];
+                if (std::fabs(det) < 1e-7f) continue;
+                const float invDet = 1.0f / det;
+                const float tvec[3] = {ro[0] - v0[0], ro[1] - v0[1], ro[2] - v0[2]};
+                const float bu = (tvec[0] * pvec[0] + tvec[1] * pvec[1] + tvec[2] * pvec[2]) * invDet;
+                if (bu < 0.0f || bu > 1.0f) continue;
+                const float qvec[3] = {tvec[1] * e1[2] - tvec[2] * e1[1], tvec[2] * e1[0] - tvec[0] * e1[2], tvec[0] * e1[1] - tvec[1] * e1[0]};
+                const float bv = (rd[0] * qvec[0] + rd[1] * qvec[1] + rd[2] * qvec[2]) * invDet;
+                if (bv < 0.0f || bu + bv > 1.0f) continue;
+                const float t = (e2[0] * qvec[0] + e2[1] * qvec[1] + e2[2] * qvec[2]) * invDet;
+                if (t > 1e-3f && t < bestT)
+                {
+                    float nx = e1[1] * e2[2] - e1[2] * e2[1];
+                    float ny = e1[2] * e2[0] - e1[0] * e2[2];
+                    float nz = e1[0] * e2[1] - e1[1] * e2[0];
+                    const float nl = std::sqrt(nx * nx + ny * ny + nz * nz);
+                    if (nl > 1e-7f)
+                    {
+                        nx /= nl; ny /= nl; nz /= nl;
+                        if (nx * rd[0] + ny * rd[1] + nz * rd[2] > 0.0f) { nx = -nx; ny = -ny; nz = -nz; }
+                        bestT = t;
+                        bestN[0] = nx; bestN[1] = ny; bestN[2] = nz;
+                    }
+                }
+            }
+        }
+        if (bestT < 1e29f)
+        {
+            outT = bestT;
+            outN[0] = bestN[0]; outN[1] = bestN[1]; outN[2] = bestN[2];
+            return true;
+        }
+        return false;
+    };
+
+    if (hasDraft && lampSnap.beamDraft.pendingInitHit) // FEAT-BEAMDRAFT
+    {
+        RdBeamDraft d = lampSnap.beamDraft;
+        const float dx = d.target[0] - d.source[0];
+        const float dy = d.target[1] - d.source[1];
+        const float dz = d.target[2] - d.source[2];
+        const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+        if (dist > 1e-5f)
+        {
+            const float rd[3] = {dx / dist, dy / dist, dz / dist};
+            uint64_t scnGen = 0;
+            const std::shared_ptr<const RdScenery> scn = ps2xSceneryCurrent(scnGen);
+            float hitT = 0.0f;
+            float hitN[3]{};
+            if (raycastScenery(scn, d.source, rd, hitT, hitN))
+            {
+                if (d.editIndex < 0 || hitT < dist)
+                {
+                    d.target[0] = d.source[0] + rd[0] * hitT;
+                    d.target[1] = d.source[1] + rd[1] * hitT;
+                    d.target[2] = d.source[2] + rd[2] * hitT;
+                }
+            }
+        }
+        d.pendingInitHit = false;
+        ps2xBeamDraftSet(d);
+        lampSnap.beamDraft = d;
+    }
+
     if (freeCamOn && !ps2xFreeCamWantsRelativeMouse()) // FEAT-PICK: mouse placement & dragging
     {
         bool ptrValid = false, pressed = false, released = false, held = false;
         float ptrU = 0.0f, ptrV = 0.0f;
         ps2xLampsTakePointer(ptrValid, ptrU, ptrV, pressed, released, held);
         static bool s_dragging = false;
+        static bool s_draftDragging = false; // FEAT-BEAMDRAFT
         static float s_lastDragPos[3]{};
         static bool s_hasLastDragPos = false;
+        if (!hasDraft)
+            s_draftDragging = false;
         if (ptrValid && u.viewport[2] > 0.0f && u.viewport[3] > 0.0f)
         {
             const float px = ptrU * u.target[0];
@@ -2790,8 +2885,8 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
             float hitPt[3]{};
             float hitN[3] = {0.0f, 1.0f, 0.0f}; // FEAT-GRASS
             float placePt[3]{};
-            const bool brushOn = lampSnap.brush.active; // FEAT-MIST
-            const bool grassBrushOn = !brushOn && lampSnap.grassBrush.active; // FEAT-GRASS
+            const bool brushOn = !hasDraft && lampSnap.brush.active; // FEAT-MIST FEAT-BEAMDRAFT
+            const bool grassBrushOn = !hasDraft && !brushOn && lampSnap.grassBrush.active; // FEAT-GRASS FEAT-BEAMDRAFT
             const bool erasing = (brushOn || grassBrushOn) && ps2xMistCtrlDown(); // FEAT-MIST FEAT-GRASS
             static float s_refY = 0.0f;   // FEAT-GRASS3
             static bool s_hasRefY = false; // FEAT-GRASS3
@@ -2808,50 +2903,10 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
                     const float rd[3] = {static_cast<float>(dx / dlen), static_cast<float>(dy / dlen), static_cast<float>(dz / dlen)};
                     uint64_t scnGen = 0;
                     const std::shared_ptr<const RdScenery> scn = ps2xSceneryCurrent(scnGen);
-                    if (scn)
+                    float bestT = 0.0f;
+                    float bestN[3]{};
+                    if (raycastScenery(scn, ro, rd, bestT, bestN))
                     {
-                        float bestT = 1e30f;
-                        float bestN[3]{};
-                        for (const RdSceneryPiece &pc : scn->pieces)
-                        {
-                            const size_t nv = pc.positions.size() / 3u;
-                            for (size_t ii = 0; ii + 2u < pc.indices.size(); ii += 3u)
-                            {
-                                const uint32_t i0 = pc.indices[ii], i1 = pc.indices[ii + 1u], i2 = pc.indices[ii + 2u];
-                                if (i0 >= nv || i1 >= nv || i2 >= nv) continue;
-                                const float *v0 = &pc.positions[i0 * 3u];
-                                const float *v1 = &pc.positions[i1 * 3u];
-                                const float *v2 = &pc.positions[i2 * 3u];
-                                const float e1[3] = {v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2]};
-                                const float e2[3] = {v2[0] - v0[0], v2[1] - v0[1], v2[2] - v0[2]};
-                                const float pvec[3] = {rd[1] * e2[2] - rd[2] * e2[1], rd[2] * e2[0] - rd[0] * e2[2], rd[0] * e2[1] - rd[1] * e2[0]};
-                                const float det = e1[0] * pvec[0] + e1[1] * pvec[1] + e1[2] * pvec[2];
-                                if (std::fabs(det) < 1e-7f) continue;
-                                const float invDet = 1.0f / det;
-                                const float tvec[3] = {ro[0] - v0[0], ro[1] - v0[1], ro[2] - v0[2]};
-                                const float bu = (tvec[0] * pvec[0] + tvec[1] * pvec[1] + tvec[2] * pvec[2]) * invDet;
-                                if (bu < 0.0f || bu > 1.0f) continue;
-                                const float qvec[3] = {tvec[1] * e1[2] - tvec[2] * e1[1], tvec[2] * e1[0] - tvec[0] * e1[2], tvec[0] * e1[1] - tvec[1] * e1[0]};
-                                const float bv = (rd[0] * qvec[0] + rd[1] * qvec[1] + rd[2] * qvec[2]) * invDet;
-                                if (bv < 0.0f || bu + bv > 1.0f) continue;
-                                const float t = (e2[0] * qvec[0] + e2[1] * qvec[1] + e2[2] * qvec[2]) * invDet;
-                                if (t > 1e-3f && t < bestT)
-                                {
-                                    float nx = e1[1] * e2[2] - e1[2] * e2[1];
-                                    float ny = e1[2] * e2[0] - e1[0] * e2[2];
-                                    float nz = e1[0] * e2[1] - e1[1] * e2[0];
-                                    const float nl = std::sqrt(nx * nx + ny * ny + nz * nz);
-                                    if (nl > 1e-7f)
-                                    {
-                                        nx /= nl; ny /= nl; nz /= nl;
-                                        if (nx * rd[0] + ny * rd[1] + nz * rd[2] > 0.0f) { nx = -nx; ny = -ny; nz = -nz; }
-                                        bestT = t;
-                                        bestN[0] = nx; bestN[1] = ny; bestN[2] = nz;
-                                    }
-                                }
-                            }
-                        }
-                        if (bestT < 1e29f)
                         {
                             hitPt[0] = ro[0] + rd[0] * bestT;
                             hitPt[1] = ro[1] + rd[1] * bestT;
@@ -2913,7 +2968,7 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
                                     }
                                 }
                             }
-                            else
+                            else if (!hasDraft)
                             {
                                 u.lampPreview[0] = placePt[0];
                                 u.lampPreview[1] = placePt[1];
@@ -2927,7 +2982,73 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
             static float s_lastPaintPos[3]{}; // FEAT-MIST
             static bool s_hasLastPaint = false; // FEAT-MIST
             static bool s_brushing = false; // FEAT-UNDO
-            if (brushOn || grassBrushOn) // FEAT-MIST FEAT-GRASS: paint or erase puffs / grass strokes
+            if (hasDraft) // FEAT-BEAMDRAFT
+            {
+                if (s_dragging)
+                {
+                    s_dragging = false;
+                    s_hasLastDragPos = false;
+                    ps2xLampsEndUndoGroup();
+                }
+                if (s_brushing)
+                {
+                    s_brushing = false;
+                    ps2xLampsEndUndoGroup();
+                }
+                s_hasLastPaint = false;
+                RdBeamDraft d = lampSnap.beamDraft;
+                if (pressed)
+                {
+                    const float *pts[2] = {d.source, d.target};
+                    int hitH = -1;
+                    float bestD2 = 16.0f * 16.0f;
+                    for (int hIdx = 0; hIdx < 2; ++hIdx)
+                    {
+                        float clip[4]{};
+                        for (int r = 0; r < 4; ++r)
+                            clip[r] = u.clipFromWorld[0 * 4 + r] * pts[hIdx][0] +
+                                      u.clipFromWorld[1 * 4 + r] * pts[hIdx][1] +
+                                      u.clipFromWorld[2 * 4 + r] * pts[hIdx][2] +
+                                      u.clipFromWorld[3 * 4 + r];
+                        if (clip[3] <= 0.0f) continue;
+                        const float sx = (clip[0] / clip[3] * 0.5f + 0.5f) * u.viewport[2] + u.viewport[0];
+                        const float sy = (clip[1] / clip[3] * 0.5f + 0.5f) * u.viewport[3] + u.viewport[1];
+                        const float d2 = (px - sx) * (px - sx) + (py - sy) * (py - sy);
+                        if (d2 <= bestD2)
+                        {
+                            bestD2 = d2;
+                            hitH = hIdx;
+                        }
+                    }
+                    if (hitH >= 0)
+                    {
+                        d.selectedHandle = hitH;
+                        ps2xBeamDraftSet(d);
+                        lampSnap.beamDraft = d;
+                        s_draftDragging = true;
+                    }
+                    else if (hitValid)
+                    {
+                        float *hp = (d.selectedHandle == 0) ? d.source : d.target;
+                        hp[0] = placePt[0]; hp[1] = placePt[1]; hp[2] = placePt[2];
+                        ps2xBeamDraftSet(d);
+                        lampSnap.beamDraft = d;
+                        s_draftDragging = true;
+                    }
+                }
+                else if (s_draftDragging && held && hitValid)
+                {
+                    float *hp = (d.selectedHandle == 0) ? d.source : d.target;
+                    hp[0] = placePt[0]; hp[1] = placePt[1]; hp[2] = placePt[2];
+                    ps2xBeamDraftSet(d);
+                    lampSnap.beamDraft = d;
+                }
+                if (released && s_draftDragging)
+                {
+                    s_draftDragging = false;
+                }
+            }
+            else if (brushOn || grassBrushOn) // FEAT-MIST FEAT-GRASS: paint or erase puffs / grass strokes
             {
                 if (s_dragging) // FEAT-UNDO
                 {
@@ -3424,31 +3545,58 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
             u.lampGlow[i][3] = 0.0f;
         }
     }
-    { // FEAT-BEAM
-        const uint32_t nBeams = lampSnap.showBeams
-                                    ? std::min<uint32_t>(static_cast<uint32_t>(lampSnap.beams.size()), kRdMaxBeams)
-                                    : 0u;
+    { // FEAT-BEAM FEAT-BEAMDRAFT
+        uint32_t nBeams = 0u;
+        const uint32_t maxSaved = (hasDraft && lampSnap.beamDraft.editIndex < 0)
+                                      ? (kRdMaxBeams - 1u)
+                                      : kRdMaxBeams;
+        auto writeBeam = [&](uint32_t slot, const RdBeam &b) {
+            u.beamPosLen[slot][0] = b.pos[0];
+            u.beamPosLen[slot][1] = b.pos[1];
+            u.beamPosLen[slot][2] = b.pos[2];
+            u.beamPosLen[slot][3] = b.length;
+            u.beamDirWidth[slot][0] = b.dir[0];
+            u.beamDirWidth[slot][1] = b.dir[1];
+            u.beamDirWidth[slot][2] = b.dir[2];
+            u.beamDirWidth[slot][3] = b.width;
+            u.beamColor[slot][0] = b.color[0];
+            u.beamColor[slot][1] = b.color[1];
+            u.beamColor[slot][2] = b.color[2];
+            u.beamColor[slot][3] = b.intensity;
+            u.beamExtra[slot][0] = b.spread;
+        };
+        if (lampSnap.showBeams)
+        {
+            for (size_t i = 0; i < lampSnap.beams.size() && nBeams < maxSaved; ++i)
+            {
+                if (hasDraft && static_cast<int>(i) == lampSnap.beamDraft.editIndex)
+                    continue;
+                writeBeam(nBeams++, lampSnap.beams[i]);
+            }
+        }
+        int draftSlot = -1;
+        if (hasDraft && nBeams < kRdMaxBeams)
+        {
+            draftSlot = static_cast<int>(nBeams);
+            const RdBeam db = rdBeamFromDraft(lampSnap.beamDraft);
+            writeBeam(nBeams++, db);
+            u.beamDraftSrc[0] = lampSnap.beamDraft.source[0];
+            u.beamDraftSrc[1] = lampSnap.beamDraft.source[1];
+            u.beamDraftSrc[2] = lampSnap.beamDraft.source[2];
+            u.beamDraftSrc[3] = 1.0f;
+            u.beamDraftDst[0] = lampSnap.beamDraft.target[0];
+            u.beamDraftDst[1] = lampSnap.beamDraft.target[1];
+            u.beamDraftDst[2] = lampSnap.beamDraft.target[2];
+            u.beamDraftDst[3] = static_cast<float>(lampSnap.beamDraft.selectedHandle);
+            u.beamDraftParam[0] = db.length;
+            u.beamDraftParam[1] = db.width;
+            u.beamDraftParam[2] = db.spread;
+            u.beamDraftParam[3] = lampSnap.beamDraft.stopAtTarget ? 1.0f : 0.0f;
+        }
         u.beamInfo[0] = static_cast<float>(nBeams);
         u.beamInfo[1] = static_cast<float>(lampSnap.selectedBeam);
-        u.beamInfo[2] = 0.0f;
+        u.beamInfo[2] = static_cast<float>(draftSlot);
         u.beamInfo[3] = 0.0f;
-        for (uint32_t i = 0; i < nBeams; ++i)
-        {
-            const RdBeam &b = lampSnap.beams[i];
-            u.beamPosLen[i][0] = b.pos[0];
-            u.beamPosLen[i][1] = b.pos[1];
-            u.beamPosLen[i][2] = b.pos[2];
-            u.beamPosLen[i][3] = b.length;
-            u.beamDirWidth[i][0] = b.dir[0];
-            u.beamDirWidth[i][1] = b.dir[1];
-            u.beamDirWidth[i][2] = b.dir[2];
-            u.beamDirWidth[i][3] = b.width;
-            u.beamColor[i][0] = b.color[0];
-            u.beamColor[i][1] = b.color[1];
-            u.beamColor[i][2] = b.color[2];
-            u.beamColor[i][3] = b.intensity;
-            u.beamExtra[i][0] = b.spread;
-        }
     }
     { // FEAT-MIST
         const uint32_t nPuffs = settings.mist.on

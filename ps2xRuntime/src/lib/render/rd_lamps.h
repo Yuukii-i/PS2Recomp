@@ -171,6 +171,55 @@ struct RdBeam // FEAT-BEAM
     float intensity = 0.6f;
 };
 
+struct RdBeamDraft // FEAT-BEAMDRAFT
+{
+    bool active = false;
+    int editIndex = -1; // -1 = new beam, >= 0 = editing saved beam
+    float source[3] = {0.0f, 0.0f, 0.0f};
+    float target[3] = {0.0f, 0.0f, 600.0f};
+    int selectedHandle = 1; // 0 = Source, 1 = Target
+    bool stopAtTarget = true;
+    float length = 600.0f;
+    float width = 40.0f;
+    float spread = 0.5f;
+    float color[3] = {1.0f, 0.9f, 0.7f};
+    float intensity = 0.6f;
+    bool pendingInitHit = false;
+};
+
+inline RdBeam rdBeamFromDraft(const RdBeamDraft &d) // FEAT-BEAMDRAFT
+{
+    const float dx = d.target[0] - d.source[0];
+    const float dy = d.target[1] - d.source[1];
+    const float dz = d.target[2] - d.source[2];
+    const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+    RdBeam b;
+    b.pos[0] = d.source[0];
+    b.pos[1] = d.source[1];
+    b.pos[2] = d.source[2];
+    if (dist > 1e-5f)
+    {
+        b.dir[0] = dx / dist;
+        b.dir[1] = dy / dist;
+        b.dir[2] = dz / dist;
+    }
+    else
+    {
+        b.dir[0] = 0.0f;
+        b.dir[1] = 0.0f;
+        b.dir[2] = 1.0f;
+    }
+    const float useDist = (dist > 1.0f) ? dist : 1.0f;
+    b.length = d.stopAtTarget ? useDist : ((d.length > 1.0f) ? d.length : 1.0f);
+    b.width = d.width;
+    b.spread = d.spread;
+    b.color[0] = d.color[0];
+    b.color[1] = d.color[1];
+    b.color[2] = d.color[2];
+    b.intensity = d.intensity;
+    return b;
+}
+
 struct RdLampSnapshot
 {
     std::vector<RdLamp> lamps;
@@ -178,6 +227,7 @@ struct RdLampSnapshot
     std::vector<RdBeam> beams; // FEAT-BEAM
     int selectedBeam = -1;     // FEAT-BEAM
     bool showBeams = true;     // FEAT-BEAM
+    RdBeamDraft beamDraft;     // FEAT-BEAMDRAFT
     std::vector<RdPuff> puffs; // FEAT-MIST
     RdMistBrush brush;         // FEAT-MIST
     std::vector<RdGrassStroke> grassStrokes; // FEAT-GRASS
@@ -212,6 +262,16 @@ bool ps2xBeamsSelect(int index); // FEAT-BEAM
 bool ps2xBeamsUpdate(int index, const RdBeam &beam); // FEAT-BEAM
 bool ps2xBeamsDelete(int index); // FEAT-BEAM
 void ps2xBeamsSetShow(bool show); // FEAT-BEAM
+
+bool ps2xBeamDraftActive(); // FEAT-BEAMDRAFT
+void ps2xBeamDraftStartFromCamera(const float pos[3], const float fwd[3]); // FEAT-BEAMDRAFT
+bool ps2xBeamDraftStartEdit(int index); // FEAT-BEAMDRAFT
+void ps2xBeamDraftSet(const RdBeamDraft &draft); // FEAT-BEAMDRAFT
+void ps2xBeamDraftAdjustHeight(float deltaY); // FEAT-BEAMDRAFT
+void ps2xBeamDraftAdjustWidth(float mul); // FEAT-BEAMDRAFT
+void ps2xBeamDraftAdjustSpread(float delta); // FEAT-BEAMDRAFT
+bool ps2xBeamDraftConfirm(); // FEAT-BEAMDRAFT
+void ps2xBeamDraftCancel(); // FEAT-BEAMDRAFT
 
 void ps2xMistBrushToggle(); // FEAT-MIST
 bool ps2xMistBrushActive(); // FEAT-MIST

@@ -76,6 +76,9 @@ layout(std140, set = 0, binding = 6) uniform Settings {
     vec4 uAreaInfo;         // FEAT-AREA: x = count, y = closed (0/1), z = use (0=grass, 1=fog, 2=copy)
     vec4 uAreaPts[32];      // FEAT-AREA: xyz = point pos
     vec4 uAreaLevel;        // FEAT-AREA2: x = stayLevel (0/1), y = refY, z = cosMaxSlope, w = heightRange
+    vec4 uBeamDraftSrc;     // FEAT-BEAMDRAFT: xyz = Source, w = active (0/1)
+    vec4 uBeamDraftDst;     // FEAT-BEAMDRAFT: xyz = Target, w = selectedHandle (0/1)
+    vec4 uBeamDraftParam;   // FEAT-BEAMDRAFT: x = length, y = width, z = spread, w = stopAtTarget (0/1)
 };
 
 layout(set = 0, binding = 7) uniform sampler2DShadow uSunMap; // FEAT-SCN4
@@ -1237,8 +1240,10 @@ void main()
     if (uLampInfo.y > 0.5 && beamCount > 0) // FEAT-BEAM: start & end markers
     {
         int selBeam = int(uBeamInfo.y + (uBeamInfo.y >= 0.0 ? 0.5 : -0.5));
+        int draftSlot = int(uBeamInfo.z + (uBeamInfo.z >= 0.0 ? 0.5 : -0.5)); // FEAT-BEAMDRAFT
         for (int i = 0; i < beamCount; ++i)
         {
+            if (i == draftSlot) continue; // FEAT-BEAMDRAFT
             bool isSel = (i == selBeam);
             vec3 rimCol = isSel ? vec3(1.0) : vec3(0.05);
             vec3 pts[2] = {uBeamPosLen[i].xyz, uBeamPosLen[i].xyz + uBeamDirWidth[i].xyz * uBeamPosLen[i].w};
@@ -1255,6 +1260,120 @@ void main()
                     else if (distPx <= radii[k] + 1.5)
                         color = rimCol;
                 }
+            }
+        }
+    }
+    if (uLampInfo.y > 0.5 && uBeamDraftSrc.w > 0.5) // FEAT-BEAMDRAFT: draft beam outline, rings & handles
+    {
+        vec3 src = uBeamDraftSrc.xyz;
+        vec3 dst = uBeamDraftDst.xyz;
+        vec3 dVec = dst - src;
+        float distST = length(dVec);
+        vec3 dir = (distST > 1e-4) ? (dVec / distST) : vec3(0.0, 0.0, 1.0);
+        float bLen = max(uBeamDraftParam.x, 1.0);
+        float bWidth = max(uBeamDraftParam.y, 1.0);
+        float bSpread = max(uBeamDraftParam.z, 0.0);
+        vec3 beamEnd = src + dir * bLen;
+
+        vec3 upRef = (abs(dir.y) < 0.99) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+        vec3 bRight = normalize(cross(upRef, dir));
+        vec3 bUp = cross(dir, bRight);
+
+        // Helper macro-like loop via inline clip/draw for segment (A, B)
+        #define DRAW_DRAFT_SEG(SEG_A, SEG_B, SEG_COL, SEG_THICK) \
+        { \
+            vec3 _a = (SEG_A); \
+            vec3 _b = (SEG_B); \
+            vec4 _ca = uClipFromWorld * vec4(_a, 1.0); \
+            vec4 _cb = uClipFromWorld * vec4(_b, 1.0); \
+            if (_ca.w > 0.01 || _cb.w > 0.01) { \
+                if (_ca.w <= 0.01) { \
+                    float _k = (0.01 - _ca.w) / (_cb.w - _ca.w); \
+                    _a = mix(_a, _b, _k); \
+                    _ca = mix(_ca, _cb, _k); \
+                } else if (_cb.w <= 0.01) { \
+                    float _k = (0.01 - _cb.w) / (_ca.w - _cb.w); \
+                    _b = mix(_b, _a, _k); \
+                    _cb = mix(_cb, _ca, _k); \
+                } \
+                vec2 _sa = (_ca.xy / _ca.w * 0.5 + 0.5) * uViewport.zw + uViewport.xy; \
+                vec2 _sb = (_cb.xy / _cb.w * 0.5 + 0.5) * uViewport.zw + uViewport.xy; \
+                vec2 _ab = _sb - _sa; \
+                float _ab2 = dot(_ab, _ab); \
+                float _t2 = (_ab2 > 1e-4) ? clamp(dot(p - _sa, _ab) / _ab2, 0.0, 1.0) : 0.0; \
+                float _dpx = length(p - (_sa + _ab * _t2)); \
+                if (_dpx <= (SEG_THICK)) { \
+                    float _wa = 1.0 / _ca.w; \
+                    float _wb = 1.0 / _cb.w; \
+                    float _t3 = (_t2 * _wb) / mix(_wa, _wb, _t2); \
+                    vec3 _wp = mix(_a, _b, _t3); \
+                    float _segDist = dot(uCamRowW, vec4(_wp, 1.0)); \
+                    bool _behind = !s.sky && (_segDist > s.dist + 2.0); \
+                    float _alpha = _behind ? 0.25 : 0.88; \
+                    float _aa = 1.0 - smoothstep((SEG_THICK) - 0.8, (SEG_THICK), _dpx); \
+                    color = mix(color, (SEG_COL), _alpha * _aa); \
+                } \
+            } \
+        }
+
+        // Centre line Source -> Target
+        DRAW_DRAFT_SEG(src, dst, vec3(1.0, 0.95, 0.55), 1.6);
+
+        // 4 edge lines using beam lighting radius formula: bWidth * (1 + bSpread * sNorm)
+        float r0 = bWidth;
+        float r1 = bWidth * (1.0 + bSpread);
+        vec3 edgeCol = vec3(0.45, 0.88, 1.0);
+        DRAW_DRAFT_SEG(src + bRight * r0, beamEnd + bRight * r1, edgeCol, 1.3);
+        DRAW_DRAFT_SEG(src - bRight * r0, beamEnd - bRight * r1, edgeCol, 1.3);
+        DRAW_DRAFT_SEG(src + bUp * r0, beamEnd + bUp * r1, edgeCol, 1.3);
+        DRAW_DRAFT_SEG(src - bUp * r0, beamEnd - bUp * r1, edgeCol, 1.3);
+
+        // Rings at start (0.0), middle (0.5), end (1.0)
+        float ringT[3] = float[3](0.0, 0.5, 1.0);
+        for (int ri = 0; ri < 3; ++ri)
+        {
+            float sn = ringT[ri];
+            vec3 rc = src + dir * (bLen * sn);
+            float rr = bWidth * (1.0 + bSpread * sn);
+            for (int si = 0; si < 16; ++si)
+            {
+                float a0 = float(si) * (6.28318530718 / 16.0);
+                float a1 = float(si + 1) * (6.28318530718 / 16.0);
+                vec3 p0 = rc + (bRight * cos(a0) + bUp * sin(a0)) * rr;
+                vec3 p1 = rc + (bRight * cos(a1) + bUp * sin(a1)) * rr;
+                DRAW_DRAFT_SEG(p0, p1, edgeCol, 1.2);
+            }
+        }
+        #undef DRAW_DRAFT_SEG
+
+        // Bright ring on the surface at Target
+        vec4 clipTgt = uClipFromWorld * vec4(dst, 1.0);
+        if (clipTgt.w > 0.0)
+        {
+            vec2 tp = (clipTgt.xy / clipTgt.w * 0.5 + 0.5) * uViewport.zw + uViewport.xy;
+            float dRing = abs(length(p - tp) - 12.0);
+            if (dRing <= 1.8)
+                color = mix(color, vec3(1.0, 0.95, 0.45), 0.95);
+        }
+
+        // Source (0) and Target (1) handles
+        int selHandle = int(uBeamDraftDst.w + 0.5);
+        vec3 hPts[2] = {src, dst};
+        vec3 hCols[2] = {vec3(1.0, 0.72, 0.25), vec3(0.30, 0.95, 1.0)};
+        for (int hi = 0; hi < 2; ++hi)
+        {
+            vec4 clipH = uClipFromWorld * vec4(hPts[hi], 1.0);
+            if (clipH.w > 0.0)
+            {
+                vec2 hp = (clipH.xy / clipH.w * 0.5 + 0.5) * uViewport.zw + uViewport.xy;
+                float distPx = length(p - hp);
+                bool isSel = (hi == selHandle);
+                float coreR = isSel ? 7.0 : 5.0;
+                float rimR = coreR + 2.0;
+                if (distPx <= coreR)
+                    color = hCols[hi];
+                else if (distPx <= rimR)
+                    color = isSel ? vec3(1.0) : vec3(0.05);
             }
         }
     }

@@ -2841,6 +2841,39 @@ namespace
                 ImGui::SameLine();
                 ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.2f, 1.0f), "unsaved");
             }
+            if (snap.beamDraft.active) // FEAT-BEAMDRAFT
+            {
+                RdBeamDraft d = snap.beamDraft;
+                bool dChanged = false;
+                ImGui::SeparatorText(d.editIndex >= 0 ? "Editing beam in world" : "New beam draft");
+                dChanged |= ImGui::ColorEdit3("Color##beamDraft", d.color, ImGuiColorEditFlags_Float);
+                dChanged |= ImGui::SliderFloat("Intensity##beamDraft", &d.intensity, 0.0f, 4.0f);
+                dChanged |= ImGui::SliderFloat("Width##beamDraft", &d.width, 5.0f, 500.0f);
+                dChanged |= ImGui::SliderFloat("Spread##beamDraft", &d.spread, 0.0f, 3.0f);
+                dChanged |= ImGui::Checkbox("Stop at target##beamDraft", &d.stopAtTarget);
+                if (d.stopAtTarget)
+                {
+                    const float dx = d.target[0] - d.source[0];
+                    const float dy = d.target[1] - d.source[1];
+                    const float dz = d.target[2] - d.source[2];
+                    float distLen = std::sqrt(dx * dx + dy * dy + dz * dz);
+                    ImGui::BeginDisabled(true);
+                    ImGui::SliderFloat("Length##beamDraft", &distLen, 50.0f, 5000.0f);
+                    ImGui::EndDisabled();
+                }
+                else
+                {
+                    dChanged |= ImGui::SliderFloat("Length##beamDraft", &d.length, 50.0f, 5000.0f);
+                }
+                if (dChanged)
+                    ps2xBeamDraftSet(d);
+                if (ImGui::Button("Confirm##beamDraft"))
+                    ps2xBeamDraftConfirm();
+                ImGui::SameLine();
+                if (ImGui::Button("Cancel##beamDraft"))
+                    ps2xBeamDraftCancel();
+                ImGui::TextDisabled("Click/drag: move handle  Alt+Wheel: height  Ctrl+Wheel: width  Shift+Wheel: spread  Enter: confirm  Esc: cancel");
+            }
             for (int i = 0; i < static_cast<int>(snap.beams.size()); ++i)
             {
                 char label[96];
@@ -2885,6 +2918,11 @@ namespace
                         cur.dir[0] = fc.fwd[0] / dl; cur.dir[1] = fc.fwd[1] / dl; cur.dir[2] = fc.fwd[2] / dl;
                     }
                     ps2xBeamsUpdate(snap.selectedBeam, cur);
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Edit in world##beam")) // FEAT-BEAMDRAFT
+                {
+                    ps2xBeamDraftStartEdit(snap.selectedBeam);
                 }
                 ImGui::EndDisabled();
                 ImGui::SameLine();

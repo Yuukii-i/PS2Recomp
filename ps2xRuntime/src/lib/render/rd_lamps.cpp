@@ -21,6 +21,7 @@ int g_selected = -1;
 std::vector<RdBeam> g_beams; // FEAT-BEAM
 int g_selectedBeam = -1;     // FEAT-BEAM
 bool g_showBeams = true;     // FEAT-BEAM
+RdBeamDraft g_beamDraft;     // FEAT-BEAMDRAFT
 std::vector<RdPuff> g_puffs; // FEAT-MIST
 RdMistBrush g_brush;         // FEAT-MIST
 std::vector<RdGrassStroke> g_grassStrokes; // FEAT-GRASS
@@ -250,6 +251,7 @@ void loadLampsLocked(const std::filesystem::path &path)
 {
     g_lamps.clear();
     g_beams.clear(); // FEAT-BEAM
+    g_beamDraft = RdBeamDraft{}; // FEAT-BEAMDRAFT
     g_puffs.clear(); // FEAT-MIST
     g_grassStrokes.clear(); // FEAT-GRASS
     ++g_grassGen; // FEAT-GRASS
@@ -510,6 +512,7 @@ RdLampSnapshot ps2xLampsSnapshot()
     out.beams = g_beams; // FEAT-BEAM
     out.selectedBeam = g_selectedBeam; // FEAT-BEAM
     out.showBeams = g_showBeams; // FEAT-BEAM
+    out.beamDraft = g_beamDraft; // FEAT-BEAMDRAFT
     out.puffs = g_puffs; // FEAT-MIST
     out.brush = g_brush; // FEAT-MIST
     out.grassStrokes = g_grassStrokes; // FEAT-GRASS
@@ -796,6 +799,141 @@ void ps2xBeamsSetShow(bool show) // FEAT-BEAM
 {
     std::lock_guard<std::mutex> lock(g_lampsMutex);
     g_showBeams = show;
+}
+
+bool ps2xBeamDraftActive() // FEAT-BEAMDRAFT
+{
+    std::lock_guard<std::mutex> lock(g_lampsMutex);
+    return g_beamDraft.active;
+}
+
+void ps2xBeamDraftStartFromCamera(const float pos[3], const float fwd[3]) // FEAT-BEAMDRAFT
+{
+    std::lock_guard<std::mutex> lock(g_lampsMutex);
+    g_brush.active = false;
+    g_grassBrush.active = false;
+    g_areaMode = false;
+
+    RdBeamDraft d;
+    d.active = true;
+    d.editIndex = -1;
+    d.source[0] = pos[0];
+    d.source[1] = pos[1];
+    d.source[2] = pos[2];
+    const float dl = std::sqrt(fwd[0] * fwd[0] + fwd[1] * fwd[1] + fwd[2] * fwd[2]);
+    const float fx = (dl > 1e-6f) ? (fwd[0] / dl) : 0.0f;
+    const float fy = (dl > 1e-6f) ? (fwd[1] / dl) : 0.0f;
+    const float fz = (dl > 1e-6f) ? (fwd[2] / dl) : 1.0f;
+    d.target[0] = pos[0] + fx * 600.0f;
+    d.target[1] = pos[1] + fy * 600.0f;
+    d.target[2] = pos[2] + fz * 600.0f;
+    d.selectedHandle = 1;
+    d.stopAtTarget = true;
+    d.length = 600.0f;
+    d.pendingInitHit = true;
+    g_beamDraft = d;
+}
+
+bool ps2xBeamDraftStartEdit(int index) // FEAT-BEAMDRAFT
+{
+    std::lock_guard<std::mutex> lock(g_lampsMutex);
+    if (index < 0 || index >= static_cast<int>(g_beams.size()))
+        return false;
+    g_brush.active = false;
+    g_grassBrush.active = false;
+    g_areaMode = false;
+
+    const RdBeam &b = g_beams[index];
+    RdBeamDraft d;
+    d.active = true;
+    d.editIndex = index;
+    d.source[0] = b.pos[0];
+    d.source[1] = b.pos[1];
+    d.source[2] = b.pos[2];
+    d.target[0] = b.pos[0] + b.dir[0] * b.length;
+    d.target[1] = b.pos[1] + b.dir[1] * b.length;
+    d.target[2] = b.pos[2] + b.dir[2] * b.length;
+    d.selectedHandle = 1;
+    d.stopAtTarget = true;
+    d.length = b.length;
+    d.width = b.width;
+    d.spread = b.spread;
+    d.color[0] = b.color[0];
+    d.color[1] = b.color[1];
+    d.color[2] = b.color[2];
+    d.intensity = b.intensity;
+    d.pendingInitHit = true;
+    g_beamDraft = d;
+    return true;
+}
+
+void ps2xBeamDraftSet(const RdBeamDraft &draft) // FEAT-BEAMDRAFT
+{
+    std::lock_guard<std::mutex> lock(g_lampsMutex);
+    if (!g_beamDraft.active)
+        return;
+    g_beamDraft = draft;
+    g_beamDraft.active = true;
+}
+
+void ps2xBeamDraftAdjustHeight(float deltaY) // FEAT-BEAMDRAFT
+{
+    std::lock_guard<std::mutex> lock(g_lampsMutex);
+    if (!g_beamDraft.active)
+        return;
+    float *h = (g_beamDraft.selectedHandle == 0) ? g_beamDraft.source : g_beamDraft.target;
+    h[1] += deltaY;
+}
+
+void ps2xBeamDraftAdjustWidth(float mul) // FEAT-BEAMDRAFT
+{
+    std::lock_guard<std::mutex> lock(g_lampsMutex);
+    if (!g_beamDraft.active)
+        return;
+    g_beamDraft.width = std::clamp(g_beamDraft.width * mul, 5.0f, 500.0f);
+}
+
+void ps2xBeamDraftAdjustSpread(float delta) // FEAT-BEAMDRAFT
+{
+    std::lock_guard<std::mutex> lock(g_lampsMutex);
+    if (!g_beamDraft.active)
+        return;
+    g_beamDraft.spread = std::clamp(g_beamDraft.spread + delta, 0.0f, 3.0f);
+}
+
+bool ps2xBeamDraftConfirm() // FEAT-BEAMDRAFT
+{
+    std::lock_guard<std::mutex> lock(g_lampsMutex);
+    if (!g_beamDraft.active)
+        return false;
+    const RdBeam b = rdBeamFromDraft(g_beamDraft);
+    const int editIdx = g_beamDraft.editIndex;
+    g_beamDraft = RdBeamDraft{};
+    if (editIdx >= 0 && editIdx < static_cast<int>(g_beams.size()))
+    {
+        if (!beamEqual(g_beams[editIdx], b))
+        {
+            recordUndoBeforeChangeLocked(); // FEAT-UNDO
+            g_beams[editIdx] = b;
+            g_unsaved = true;
+        }
+        g_selectedBeam = editIdx;
+        return true;
+    }
+    if (g_beams.size() >= kRdMaxBeams)
+        return false;
+    recordUndoBeforeChangeLocked(); // FEAT-UNDO
+    g_beams.push_back(b);
+    g_selectedBeam = static_cast<int>(g_beams.size()) - 1;
+    g_unsaved = true;
+    ps2xSafeLog("[beam] add n=%zu\n", g_beams.size());
+    return true;
+}
+
+void ps2xBeamDraftCancel() // FEAT-BEAMDRAFT
+{
+    std::lock_guard<std::mutex> lock(g_lampsMutex);
+    g_beamDraft = RdBeamDraft{};
 }
 
 void ps2xMistBrushToggle() // FEAT-MIST
