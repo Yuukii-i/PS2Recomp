@@ -143,6 +143,10 @@ static const FieldAccessor kFields[] = {
     SETTING_FIELD("grass.translucency", ValueType::Float, grass.translucency), // FEAT-GRASSLOOK
     SETTING_FIELD("grass.rootblend", ValueType::Float, grass.rootBlend),       // FEAT-GRASSLOOK
     SETTING_FIELD("grass.tipbright", ValueType::Float, grass.tipBright),       // FEAT-GRASSLOOK
+    SETTING_FIELD("grass.pushstrength", ValueType::Float, grass.pushStrength), // FEAT-GRASSPUSH
+    SETTING_FIELD("grass.pushreach", ValueType::Float, grass.pushReach),       // FEAT-GRASSPUSH
+    SETTING_FIELD("grass.pushspeed", ValueType::Float, grass.pushSpeed),       // FEAT-GRASSPUSH
+    SETTING_FIELD("grass.pushwobble", ValueType::Float, grass.pushWobble),     // FEAT-GRASSPUSH
     SETTING_FIELD("wind.strength", ValueType::Float, wind.strength),           // FEAT-GRASSLOOK
     SETTING_FIELD("wind.softness", ValueType::Float, wind.softness),           // FEAT-WIND2
     SETTING_FIELD("wind.speed", ValueType::Float, wind.speed),                 // FEAT-GRASSLOOK

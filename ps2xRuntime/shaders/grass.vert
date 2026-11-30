@@ -20,7 +20,12 @@ layout(set = 0, binding = 0) uniform GrassUniforms {
     vec4 viewportUv; // xy = vp.xy / target, zw = vp.zw / target
     vec4 windOff;    // xy = broadOffXZ, zw = rippleOffXZ
     vec4 windOff2;   // xy = turbOffXZ, z = lull, w = 0
+    vec4 pushGrid;   // FEAT-GRASSPUSH: x=originX, y=originZ, z=cellSize, w=enabled
 } uGrass;
+
+layout(std430, set = 0, binding = 1) readonly buffer GrassPushField { // FEAT-GRASSPUSH
+    vec4 cells[];
+} uPushField;
 
 layout(push_constant) uniform Push {
     float widthScale;
@@ -59,13 +64,54 @@ float gradNoise256(vec2 p) // FEAT-WIND2: quintic fade, periodic 256 cells, outp
     return clamp(n * 0.70710678 + 0.5, 0.0, 1.0);
 }
 
-vec3 bladeCenter(float t, float h, vec3 rootPos, vec3 growDir, vec3 leanDir, vec3 windVec, vec3 flutterVec)
+vec3 bladeCenter(float t, float h, vec3 rootPos, vec3 growDir, vec3 leanDir, vec3 windVec, vec3 flutterVec, vec2 pushDisp, float pushFlat) // FEAT-GRASSPUSH
 {
-    vec3 lat = leanDir * (h * inColorBend.w * t * t) + windVec * (h * t * t) + flutterVec * (h * t);
+    vec3 lat = leanDir * (h * inColorBend.w * t * t) + windVec * (h * t * t) + flutterVec * (h * t)
+             + vec3(pushDisp.x, 0.0, pushDisp.y) * (h * t * t);
     float latLen = length(lat);
     float arc = h * t;
     float vert = max(0.1 * arc, sqrt(max(0.0, arc * arc - 0.55 * latLen * latLen)));
+    vert *= (1.0 - 0.6 * pushFlat);
     return rootPos + growDir * vert + lat;
+}
+
+void samplePushField(vec3 rootPos, out vec2 outDisp, out float outFlat) // FEAT-GRASSPUSH
+{
+    outDisp = vec2(0.0);
+    outFlat = 0.0;
+    if (uGrass.pushGrid.w < 0.5)
+        return;
+    float cellSize = uGrass.pushGrid.z;
+    vec2 f = (rootPos.xz - uGrass.pushGrid.xy) / cellSize - vec2(0.5);
+    if (f.x < 0.0 || f.y < 0.0 || f.x >= 127.0 || f.y >= 127.0)
+        return;
+    ivec2 i0 = ivec2(floor(f));
+    vec2 frac = f - vec2(i0);
+    float w00 = (1.0 - frac.x) * (1.0 - frac.y);
+    float w10 = frac.x * (1.0 - frac.y);
+    float w01 = (1.0 - frac.x) * frac.y;
+    float w11 = frac.x * frac.y;
+
+    vec4 c00 = uPushField.cells[i0.y * 128 + i0.x];
+    vec4 c10 = uPushField.cells[i0.y * 128 + i0.x + 1];
+    vec4 c01 = uPushField.cells[(i0.y + 1) * 128 + i0.x];
+    vec4 c11 = uPushField.cells[(i0.y + 1) * 128 + i0.x + 1];
+
+    vec2 dispSum = vec2(0.0);
+    float flatSum = 0.0;
+    float dy00 = c00.w - rootPos.y;
+    if (dy00 >= -10.0 && dy00 <= 6.0) { dispSum += c00.xy * w00; flatSum += c00.z * w00; }
+    float dy10 = c10.w - rootPos.y;
+    if (dy10 >= -10.0 && dy10 <= 6.0) { dispSum += c10.xy * w10; flatSum += c10.z * w10; }
+    float dy01 = c01.w - rootPos.y;
+    if (dy01 >= -10.0 && dy01 <= 6.0) { dispSum += c01.xy * w01; flatSum += c01.z * w01; }
+    float dy11 = c11.w - rootPos.y;
+    if (dy11 >= -10.0 && dy11 <= 6.0) { dispSum += c11.xy * w11; flatSum += c11.z * w11; }
+
+    float edgeDist = min(min(f.x, 127.0 - f.x), min(f.y, 127.0 - f.y));
+    float edgeFade = clamp(edgeDist / 8.0, 0.0, 1.0);
+    outDisp = dispSum * edgeFade;
+    outFlat = clamp(flatSum * edgeFade, 0.0, 1.0);
 }
 
 vec3 sampleRootGround(vec3 rootPos, vec3 surfN, float bladeH) // FEAT-GRASSSOFT FIX-GRASSBLEED FEAT-GRASSTEX
@@ -134,16 +180,23 @@ void main()
     float flutter = sin(time * 18.849556 + inPhase * 6.283185 + t * 2.5) * 0.025 * strongWind * flutterScale;
     vec3 flutterVec = (sideDir * 0.7 + windDir3 * 0.7) * flutter;
 
+    vec2 pushDisp; // FEAT-GRASSPUSH
+    float pushFlat;
+    samplePushField(inPosH.xyz, pushDisp, pushFlat);
+    float windSuppress = 1.0 - 0.7 * pushFlat;
+    windVec *= windSuppress;
+    flutterVec *= windSuppress;
+
     float camDist = length(inPosH.xyz - uGrass.camPos.xyz);
     float maxDist = max(uGrass.extra.w, 100.0);
     float hShrink = 1.0 - smoothstep(0.75 * maxDist, maxDist, camDist); // FEAT-GRASSSOFT
     float h = inPosH.w * hShrink;
 
-    vec3 center = bladeCenter(t, h, inPosH.xyz, growDir, effectiveLean, windVec, flutterVec);
+    vec3 center = bladeCenter(t, h, inPosH.xyz, growDir, effectiveLean, windVec, flutterVec, pushDisp, pushFlat);
     float tA = max(0.0, t - 0.02);
     float tB = min(1.0, t + 0.02);
-    vec3 pA = bladeCenter(tA, h, inPosH.xyz, growDir, effectiveLean, windVec, flutterVec);
-    vec3 pB = bladeCenter(tB, h, inPosH.xyz, growDir, effectiveLean, windVec, flutterVec);
+    vec3 pA = bladeCenter(tA, h, inPosH.xyz, growDir, effectiveLean, windVec, flutterVec, pushDisp, pushFlat);
+    vec3 pB = bladeCenter(tB, h, inPosH.xyz, growDir, effectiveLean, windVec, flutterVec, pushDisp, pushFlat);
     vec3 tangent = normalize(pB - pA);
 
     vec3 baseNormal = normalize(cross(sideDir, tangent));

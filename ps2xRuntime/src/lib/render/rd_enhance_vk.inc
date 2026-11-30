@@ -544,8 +544,9 @@ struct GrassUniforms // FEAT-GRASSLOOK FEAT-GRASSSOFT FIX-GRASSBLEED FEAT-WIND2:
     float viewportUv[4]; // xy = vp.xy / target, zw = vp.zw / target
     float windOff[4];    // xy = broadOffXZ, zw = rippleOffXZ
     float windOff2[4];   // xy = turbOffXZ, z = lull, w = 0
+    float pushGrid[4];   // FEAT-GRASSPUSH: x=originX, y=originZ, z=cellSize, w=enabled
 };
-static_assert(sizeof(GrassUniforms) == (2 * 16 + 9 * 4) * sizeof(float), "std140 layout"); // FEAT-GRASSLOOK FEAT-GRASSSOFT FIX-GRASSBLEED FEAT-WIND2
+static_assert(sizeof(GrassUniforms) == (2 * 16 + 10 * 4) * sizeof(float), "std140 layout"); // FEAT-GRASSLOOK FEAT-GRASSSOFT FIX-GRASSBLEED FEAT-WIND2 FEAT-GRASSPUSH
 
 struct GrassPush // FEAT-GRASS FEAT-GRASSLOOK
 {
@@ -566,6 +567,7 @@ struct GrassFrameBuf // FEAT-GRASS FEAT-GRASSLOOK
     uint32_t capacity = 0;
     uint64_t builtVersion = 0;
     BufferCopy ubo{};
+    BufferCopy pushBuf{}; // FEAT-GRASSPUSH
     VkDescriptorSet descSet = VK_NULL_HANDLE;
 };
 
@@ -639,6 +641,7 @@ void enhDestroyGrass() // FEAT-GRASS FEAT-GRASSLOOK FEAT-GRASSMASK
     {
         enhDestroyBuffer(fb.buf);
         enhDestroyBuffer(fb.ubo);
+        enhDestroyBuffer(fb.pushBuf); // FEAT-GRASSPUSH
         fb = GrassFrameBuf{};
     }
     s_grass.frameBufs.clear();
@@ -3622,23 +3625,29 @@ bool enhEnsureGrassPipeline() // FEAT-GRASS FEAT-GRASSSOFT
         vkDestroyPipeline(s_vk.device, s_grass.pipeline, nullptr);
         s_grass.pipeline = VK_NULL_HANDLE;
     }
-    if (s_grass.descSetLayout == VK_NULL_HANDLE) // FEAT-GRASSLOOK
+    if (s_grass.descSetLayout == VK_NULL_HANDLE) // FEAT-GRASSLOOK FEAT-GRASSPUSH
     {
-        const VkDescriptorSetLayoutBinding b{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+        const VkDescriptorSetLayoutBinding b[2]{
+            {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr},
+        };
         VkDescriptorSetLayoutCreateInfo dslci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-        dslci.bindingCount = 1;
-        dslci.pBindings = &b;
+        dslci.bindingCount = 2;
+        dslci.pBindings = b;
         if (vkCreateDescriptorSetLayout(s_vk.device, &dslci, nullptr, &s_grass.descSetLayout) != VK_SUCCESS)
             return false;
     }
-    if (s_grass.descPool == VK_NULL_HANDLE) // FEAT-GRASSLOOK
+    if (s_grass.descPool == VK_NULL_HANDLE) // FEAT-GRASSLOOK FEAT-GRASSPUSH
     {
         const uint32_t maxSets = std::max(s_vk.framesInFlight, 4u);
-        const VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, maxSets};
+        const VkDescriptorPoolSize ps[2]{
+            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, maxSets},
+            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, maxSets},
+        };
         VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
         dpci.maxSets = maxSets;
-        dpci.poolSizeCount = 1;
-        dpci.pPoolSizes = &ps;
+        dpci.poolSizeCount = 2;
+        dpci.pPoolSizes = ps;
         if (vkCreateDescriptorPool(s_vk.device, &dpci, nullptr, &s_grass.descPool) != VK_SUCCESS)
             return false;
     }
@@ -3813,6 +3822,15 @@ void enhDrawGrass(const RdEnhanceFrame &frame) // FEAT-GRASS
             return;
         }
     }
+    const VkDeviceSize pushBytes = static_cast<VkDeviceSize>(kRdGrassPushGridSize) * kRdGrassPushGridSize * sizeof(RdGrassPushCell); // FEAT-GRASSPUSH
+    if (fb.pushBuf.buffer == VK_NULL_HANDLE) // FEAT-GRASSPUSH
+    {
+        if (!createHostBuffer(pushBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, fb.pushBuf))
+        {
+            ps2xPerfHudSetGrassBlades(0);
+            return;
+        }
+    }
     if (fb.descSet == VK_NULL_HANDLE) // FEAT-GRASSLOOK
     {
         VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
@@ -3825,11 +3843,14 @@ void enhDrawGrass(const RdEnhanceFrame &frame) // FEAT-GRASS
             return;
         }
     }
-    { // FEAT-GRASSLOOK: keep ubo descriptor current
+    { // FEAT-GRASSLOOK FEAT-GRASSPUSH: keep ubo and push field descriptors current
         const VkDescriptorBufferInfo dbi{fb.ubo.buffer, 0, sizeof(GrassUniforms)};
-        const VkWriteDescriptorSet wds{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, fb.descSet, 0, 0, 1,
-                                       VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &dbi, nullptr};
-        vkUpdateDescriptorSets(s_vk.device, 1, &wds, 0, nullptr);
+        const VkDescriptorBufferInfo pbi{fb.pushBuf.buffer, 0, pushBytes};
+        const VkWriteDescriptorSet wds[2]{
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, fb.descSet, 0, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &dbi, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, fb.descSet, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &pbi, nullptr},
+        };
+        vkUpdateDescriptorSets(s_vk.device, 2, wds, 0, nullptr);
     }
 
     const float camPos[3] = {
@@ -3849,6 +3870,18 @@ void enhDrawGrass(const RdEnhanceFrame &frame) // FEAT-GRASS
     s_grassPrevT = grassNowT;
     s_hasGrassPrevT = true;
     grassDt = std::clamp(grassDt, 0.0, 0.1);
+
+    float pushOriginX = 0.0f, pushOriginZ = 0.0f; // FEAT-GRASSPUSH
+    bool pushEnabled = false;
+    ps2xGrassStepPushField(camPos[0], camPos[1], camPos[2],
+                           static_cast<float>(grassDt),
+                           !field->blades.empty(),
+                           settings.grass.pushStrength,
+                           settings.grass.pushReach,
+                           settings.grass.pushSpeed,
+                           settings.grass.pushWobble,
+                           static_cast<RdGrassPushCell *>(fb.pushBuf.mapped),
+                           pushOriginX, pushOriginZ, pushEnabled);
     const float wAng = settings.wind.angle * (3.14159265358979323846f / 180.0f);
     const double gustSize = static_cast<double>(std::clamp(settings.wind.gustSize, 200.0f, 4000.0f));
     const double wrapBroad = 256.0 * gustSize;
@@ -3915,6 +3948,10 @@ void enhDrawGrass(const RdEnhanceFrame &frame) // FEAT-GRASS
     gu.windOff2[0] = static_cast<float>(s_turbOffX);
     gu.windOff2[1] = static_cast<float>(s_turbOffZ);
     gu.windOff2[2] = std::clamp(settings.wind.lull, 0.0f, 0.8f);
+    gu.pushGrid[0] = pushOriginX; // FEAT-GRASSPUSH
+    gu.pushGrid[1] = pushOriginZ;
+    gu.pushGrid[2] = kRdGrassPushCellSize;
+    gu.pushGrid[3] = pushEnabled ? 1.0f : 0.0f;
     std::memcpy(fb.ubo.mapped, &gu, sizeof(GrassUniforms));
 
     GrassPush push{};

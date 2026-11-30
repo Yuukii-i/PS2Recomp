@@ -851,3 +851,235 @@ uint32_t ps2xGrassGetAreaBlades(size_t strokeIndex) // FEAT-AREA
     auto it = g_areaBladesMap.find(static_cast<uint32_t>(strokeIndex));
     return (it != g_areaBladesMap.end()) ? it->second : 0u;
 }
+
+void ps2xGrassStepPushField(float camX, float camY, float camZ, // FEAT-GRASSPUSH
+                            float dt,
+                            bool hasGrass,
+                            float strength, float reach, float speed, float wobble,
+                            RdGrassPushCell *outCells,
+                            float &outOriginX, float &outOriginZ,
+                            bool &outEnabled)
+{
+    struct PushCell
+    {
+        float dispX = 0.0f;
+        float dispZ = 0.0f;
+        float flat = 0.0f;
+        float vx = 0.0f;
+        float vz = 0.0f;
+        float vflat = 0.0f;
+        float y = 0.0f;
+    };
+    struct PushSimState
+    {
+        std::vector<PushCell> cells;
+        std::vector<uint8_t> pushedMask;
+        int ix = 0;
+        int iz = 0;
+        float accum = 0.0f;
+        bool initialized = false;
+        size_t lastLoggedCount = SIZE_MAX;
+        std::chrono::steady_clock::time_point lastLog{};
+        bool hasLastLog = false;
+    };
+    static PushSimState s_pushSim;
+
+    if (!hasGrass)
+    {
+        s_pushSim.initialized = false;
+        s_pushSim.accum = 0.0f;
+        s_pushSim.cells.clear();
+        outOriginX = 0.0f;
+        outOriginZ = 0.0f;
+        outEnabled = false;
+        return;
+    }
+    if (strength <= 0.0f || !outCells)
+    {
+        outOriginX = 0.0f;
+        outOriginZ = 0.0f;
+        outEnabled = false;
+        return;
+    }
+
+    RdGrassPusher pushers[64]{};
+    const size_t nPushers = ps2xSceneryGrassPushers(pushers, 64u);
+    {
+        const auto now = std::chrono::steady_clock::now();
+        if (nPushers != s_pushSim.lastLoggedCount &&
+            (!s_pushSim.hasLastLog || std::chrono::duration_cast<std::chrono::seconds>(now - s_pushSim.lastLog).count() >= 1))
+        {
+            s_pushSim.lastLoggedCount = nPushers;
+            s_pushSim.lastLog = now;
+            s_pushSim.hasLastLog = true;
+            ps2xSafeLog("[grass] pushers=%zu\n", nPushers);
+        }
+    }
+
+    float focusX = camX;
+    float focusZ = camZ;
+    float bestD2 = 1e30f;
+    for (size_t i = 0; i < nPushers; ++i)
+    {
+        if (!pushers[i].isPlayer)
+            continue;
+        const float dx = pushers[i].x - camX;
+        const float dy = pushers[i].y - camY;
+        const float dz = pushers[i].z - camZ;
+        const float d2 = dx * dx + dy * dy + dz * dz;
+        if (d2 < bestD2)
+        {
+            bestD2 = d2;
+            focusX = pushers[i].x;
+            focusZ = pushers[i].z;
+        }
+    }
+
+    constexpr int kN = static_cast<int>(kRdGrassPushGridSize);
+    constexpr size_t kTotal = static_cast<size_t>(kN) * kN;
+    const int newIx = static_cast<int>(std::floor(focusX / kRdGrassPushCellSize)) - kN / 2;
+    const int newIz = static_cast<int>(std::floor(focusZ / kRdGrassPushCellSize)) - kN / 2;
+
+    if (!s_pushSim.initialized || s_pushSim.cells.size() != kTotal ||
+        std::abs(newIx - s_pushSim.ix) > 64 || std::abs(newIz - s_pushSim.iz) > 64)
+    {
+        s_pushSim.cells.assign(kTotal, PushCell{});
+        s_pushSim.accum = 0.0f;
+        s_pushSim.initialized = true;
+    }
+    else if (newIx != s_pushSim.ix || newIz != s_pushSim.iz)
+    {
+        const int shiftX = newIx - s_pushSim.ix;
+        const int shiftZ = newIz - s_pushSim.iz;
+        std::vector<PushCell> nextCells(kTotal);
+        for (int gz = 0; gz < kN; ++gz)
+        {
+            const int oz = gz + shiftZ;
+            if (oz < 0 || oz >= kN)
+                continue;
+            for (int gx = 0; gx < kN; ++gx)
+            {
+                const int ox = gx + shiftX;
+                if (ox < 0 || ox >= kN)
+                    continue;
+                nextCells[static_cast<size_t>(gz) * kN + gx] = s_pushSim.cells[static_cast<size_t>(oz) * kN + ox];
+            }
+        }
+        s_pushSim.cells.swap(nextCells);
+    }
+    s_pushSim.ix = newIx;
+    s_pushSim.iz = newIz;
+
+    const float originX = static_cast<float>(newIx) * kRdGrassPushCellSize;
+    const float originZ = static_cast<float>(newIz) * kRdGrassPushCellSize;
+
+    s_pushSim.pushedMask.resize(kTotal);
+    s_pushSim.accum += std::clamp(dt, 0.0f, 0.1f);
+    constexpr float kStep = 1.0f / 60.0f;
+    const float approachAlpha = 1.0f - std::exp(-20.0f * kStep);
+    const float omega = 2.0f * 3.14159265358979323846f * std::max(speed, 0.1f);
+    const float zeta = 1.0f - 0.8f * std::clamp(wobble, 0.0f, 1.0f);
+    const float kSpring = omega * omega;
+    const float damp = 2.0f * zeta * omega;
+    const float reachClamped = std::max(reach, 0.1f);
+
+    int steps = 0;
+    while (s_pushSim.accum >= kStep && steps < 4)
+    {
+        s_pushSim.accum -= kStep;
+        ++steps;
+        std::fill(s_pushSim.pushedMask.begin(), s_pushSim.pushedMask.end(), 0u);
+
+        for (size_t pi = 0; pi < nPushers; ++pi)
+        {
+            const RdGrassPusher &p = pushers[pi];
+            const float R = std::max(p.radius * reachClamped, 6.0f);
+            const float rSq = R * R;
+            const int minX = std::max(0, static_cast<int>(std::floor((p.x - R - originX) / kRdGrassPushCellSize)));
+            const int maxX = std::min(kN - 1, static_cast<int>(std::floor((p.x + R - originX) / kRdGrassPushCellSize)));
+            const int minZ = std::max(0, static_cast<int>(std::floor((p.z - R - originZ) / kRdGrassPushCellSize)));
+            const int maxZ = std::min(kN - 1, static_cast<int>(std::floor((p.z + R - originZ) / kRdGrassPushCellSize)));
+            for (int gz = minZ; gz <= maxZ; ++gz)
+            {
+                const float cz = originZ + (static_cast<float>(gz) + 0.5f) * kRdGrassPushCellSize;
+                const float dz = cz - p.z;
+                for (int gx = minX; gx <= maxX; ++gx)
+                {
+                    const float cx = originX + (static_cast<float>(gx) + 0.5f) * kRdGrassPushCellSize;
+                    const float dx = cx - p.x;
+                    const float d2 = dx * dx + dz * dz;
+                    if (d2 >= rSq)
+                        continue;
+
+                    const size_t idx = static_cast<size_t>(gz) * kN + gx;
+                    PushCell &c = s_pushSim.cells[idx];
+                    const bool active = (c.flat > 0.001f) || (c.dispX * c.dispX + c.dispZ * c.dispZ > 1e-6f);
+                    if (active && c.y < p.y - 6.0f)
+                        continue;
+
+                    const float d = std::sqrt(d2);
+                    const float w = 1.0f - d2 / rSq;
+                    const float ux = (d > 1e-4f) ? (dx / d) : 0.0f;
+                    const float uz = (d > 1e-4f) ? (dz / d) : 0.0f;
+                    const float tDispX = ux * w * strength;
+                    const float tDispZ = uz * w * strength;
+                    const float tFlat = std::min(1.0f, w * strength);
+
+                    const bool stronger = (tFlat > c.flat) ||
+                                          (tDispX * tDispX + tDispZ * tDispZ > c.dispX * c.dispX + c.dispZ * c.dispZ);
+                    if (stronger)
+                    {
+                        c.dispX += (tDispX - c.dispX) * approachAlpha;
+                        c.dispZ += (tDispZ - c.dispZ) * approachAlpha;
+                        c.flat += (tFlat - c.flat) * approachAlpha;
+                        c.vx = 0.0f;
+                        c.vz = 0.0f;
+                        c.vflat = 0.0f;
+                        c.y = p.y;
+                        s_pushSim.pushedMask[idx] = 1u;
+                    }
+                }
+            }
+        }
+
+        for (size_t i = 0; i < kTotal; ++i)
+        {
+            if (s_pushSim.pushedMask[i])
+                continue;
+            PushCell &c = s_pushSim.cells[i];
+            if (c.dispX == 0.0f && c.dispZ == 0.0f && c.flat == 0.0f &&
+                c.vx == 0.0f && c.vz == 0.0f && c.vflat == 0.0f)
+                continue;
+
+            c.vx += (-kSpring * c.dispX - damp * c.vx) * kStep;
+            c.dispX += c.vx * kStep;
+            c.vz += (-kSpring * c.dispZ - damp * c.vz) * kStep;
+            c.dispZ += c.vz * kStep;
+            c.vflat += (-kSpring * c.flat - damp * c.vflat) * kStep;
+            c.flat = std::clamp(c.flat + c.vflat * kStep, 0.0f, 1.0f);
+
+            if (c.flat < 1e-4f && std::abs(c.vflat) < 1e-4f &&
+                c.dispX * c.dispX + c.dispZ * c.dispZ < 1e-8f &&
+                c.vx * c.vx + c.vz * c.vz < 1e-8f)
+            {
+                c.dispX = 0.0f;
+                c.dispZ = 0.0f;
+                c.flat = 0.0f;
+                c.vx = 0.0f;
+                c.vz = 0.0f;
+                c.vflat = 0.0f;
+            }
+        }
+    }
+    if (s_pushSim.accum > 4.0f * kStep)
+        s_pushSim.accum = 0.0f;
+
+    for (size_t i = 0; i < kTotal; ++i)
+    {
+        const PushCell &c = s_pushSim.cells[i];
+        outCells[i] = RdGrassPushCell{c.dispX, c.dispZ, c.flat, c.y};
+    }
+    outOriginX = originX;
+    outOriginZ = originZ;
+    outEnabled = true;
+}

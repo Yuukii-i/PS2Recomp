@@ -48,3 +48,22 @@ void ps2xGrassBuildIfNeeded(const std::vector<RdGrassStroke> &strokes,
                             uint64_t scnGen,
                             const RdGrassField *&outField);
 uint32_t ps2xGrassGetAreaBlades(size_t strokeIndex); // FEAT-AREA
+
+struct RdGrassPushCell // FEAT-GRASSPUSH
+{
+    float dispX = 0.0f;
+    float dispZ = 0.0f;
+    float flat = 0.0f;
+    float y = 0.0f;
+};
+
+constexpr uint32_t kRdGrassPushGridSize = 128u; // FEAT-GRASSPUSH
+constexpr float kRdGrassPushCellSize = 3.0f;    // FEAT-GRASSPUSH
+
+void ps2xGrassStepPushField(float camX, float camY, float camZ,
+                            float dt,
+                            bool hasGrass,
+                            float strength, float reach, float speed, float wobble,
+                            RdGrassPushCell *outCells,
+                            float &outOriginX, float &outOriginZ,
+                            bool &outEnabled); // FEAT-GRASSPUSH

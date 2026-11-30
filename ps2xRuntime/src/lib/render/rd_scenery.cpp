@@ -48,6 +48,7 @@ std::vector<RdCasterRange> s_casters; // FEAT-SCN7
 
 std::mutex s_bubbleMutex; // FEAT-SCN8
 std::vector<std::array<float, 4>> s_actorBubbles; // FEAT-SCN8
+std::vector<RdGrassPusher> s_grassPushers; // FEAT-GRASSPUSH
 
 std::mutex s_filterMutex; // FEAT-SCN9
 uint32_t s_filterRejected = 0u; // FEAT-SCN9
@@ -73,6 +74,7 @@ size_t s_leanCamRingNext = 0u; // FIX-SCN14
 void clearActorBubbles() { // FEAT-SCN8
     std::lock_guard<std::mutex> lock(s_bubbleMutex);
     s_actorBubbles.clear();
+    s_grassPushers.clear(); // FEAT-GRASSPUSH
 }
 
 void clearShadowModels() { // FEAT-SCN5
@@ -306,7 +308,9 @@ void ps2xSceneryTick(const uint8_t *rdram) {
         clearActorBubbles();
     } else {
         static thread_local std::vector<std::array<float, 4>> t_bubbles;
+        static thread_local std::vector<RdGrassPusher> t_pushers; // FEAT-GRASSPUSH
         t_bubbles.clear();
+        t_pushers.clear(); // FEAT-GRASSPUSH
         for (const RdSceneryActor &a : curPub->actors) {
             if (a.record > kPs2RamSize || kPs2RamSize - a.record < 0x100u) continue;
             float W[4][4]{};
@@ -326,9 +330,20 @@ void ps2xSceneryTick(const uint8_t *rdram) {
             if (std::isfinite(wx) && std::isfinite(wy) && std::isfinite(wz) && std::isfinite(wr) && wr > 0.0f) {
                 t_bubbles.push_back({wx, wy, wz, wr});
             }
+
+            if (t_pushers.size() < 64u && (W[3][0] != 0.0f || W[3][1] != 0.0f || W[3][2] != 0.0f)) { // FEAT-GRASSPUSH
+                const char *recName = reinterpret_cast<const char *>(rdram + a.record);
+                const bool isPl = (recName[0] == 'p' && recName[1] == 'l' && recName[2] == '_');
+                const bool isApe = (recName[0] == 'a' && recName[1] == 'p' && recName[2] == 'e' && recName[3] == '_');
+                const bool isZak = (recName[0] == 'z' && recName[1] == 'a' && recName[2] == 'k' && recName[3] == '_');
+                if (isPl || isApe || isZak) {
+                    t_pushers.push_back(RdGrassPusher{W[3][0], W[3][1], W[3][2], a.radius, isPl});
+                }
+            }
         }
         std::lock_guard<std::mutex> lock(s_bubbleMutex);
         s_actorBubbles.swap(t_bubbles);
+        s_grassPushers.swap(t_pushers); // FEAT-GRASSPUSH
     }
 
     if (!ps2xEnhanceOn()) return;
@@ -453,6 +468,17 @@ size_t ps2xSceneryActorBubbles(float (*xyzr)[4], size_t max) { // FEAT-SCN8
             xyzr[i][1] = s_actorBubbles[i][1];
             xyzr[i][2] = s_actorBubbles[i][2];
             xyzr[i][3] = s_actorBubbles[i][3];
+        }
+    }
+    return n;
+}
+
+size_t ps2xSceneryGrassPushers(RdGrassPusher *out, size_t max) { // FEAT-GRASSPUSH
+    std::lock_guard<std::mutex> lock(s_bubbleMutex);
+    const size_t n = std::min(max, s_grassPushers.size());
+    if (out && n > 0) {
+        for (size_t i = 0; i < n; ++i) {
+            out[i] = s_grassPushers[i];
         }
     }
     return n;

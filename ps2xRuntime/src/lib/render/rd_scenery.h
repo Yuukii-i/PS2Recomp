@@ -39,6 +39,14 @@ void ps2xScenerySetKeepGameShadows(bool keep); // FEAT-SCN5
 void ps2xScenerySetCasters(const RdCasterRange *ranges, size_t count, bool noFlag = false, bool noCam = false); // FEAT-SCN7 FIX-SCN14
 void ps2xSceneryGetCasters(std::vector<RdCasterRange> &out); // FEAT-SCN7
 size_t ps2xSceneryActorBubbles(float (*xyzr)[4], size_t max); // FEAT-SCN8
+struct RdGrassPusher { // FEAT-GRASSPUSH
+    float x = 0.0f;
+    float y = 0.0f;
+    float z = 0.0f;
+    float radius = 0.0f;
+    bool isPlayer = false;
+};
+size_t ps2xSceneryGrassPushers(RdGrassPusher *out, size_t max); // FEAT-GRASSPUSH
 void ps2xSceneryNoteFilter(uint32_t rejected, double ms, uint32_t invCount = 0u); // FEAT-SCN9 FIX-SCN14
 void ps2xSceneryNoteCharHeld(); // FIX-SCN14
 std::shared_ptr<const RdScenerySpatialHash> ps2xScenerySpatialHash(); // FEAT-SCN10

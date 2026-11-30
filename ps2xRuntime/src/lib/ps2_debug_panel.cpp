@@ -2582,6 +2582,14 @@ namespace
                 slider("Lull", s.wind.lull, 0.0f, 0.8f);
                 ImGui::TreePop();
             }
+            if (ImGui::TreeNode("Character push")) // FEAT-GRASSPUSH
+            {
+                slider("Strength##grassPushStrength", s.grass.pushStrength, 0.0f, 2.0f);
+                slider("Reach##grassPushReach", s.grass.pushReach, 0.5f, 3.0f);
+                slider("Speed (Hz)##grassPushSpeed", s.grass.pushSpeed, 0.5f, 5.0f);
+                slider("Wobble##grassPushWobble", s.grass.pushWobble, 0.0f, 1.0f);
+                ImGui::TreePop();
+            }
 
             ImGui::Separator();
             const RdLampSnapshot gSnap = ps2xLampsSnapshot();

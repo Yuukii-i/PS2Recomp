@@ -132,6 +132,10 @@ struct RdEnhanceSettings {
         float translucency = 0.5f;
         float rootBlend = 0.8f;
         float tipBright = 1.15f;
+        float pushStrength = 1.0f; // FEAT-GRASSPUSH
+        float pushReach = 1.3f;    // FEAT-GRASSPUSH
+        float pushSpeed = 2.0f;    // FEAT-GRASSPUSH
+        float pushWobble = 0.8f;   // FEAT-GRASSPUSH
     } grass;
 
     // FEAT-GRASSLOOK FEAT-WIND2
