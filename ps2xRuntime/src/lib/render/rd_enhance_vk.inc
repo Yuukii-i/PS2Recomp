@@ -61,8 +61,25 @@ struct EnhFxUniforms // FEAT-ENH4: std140, matches shaders/fx_effects.frag
     float lampInfo[4];          // FEAT-LAMP: x = count, y = markers (0/1), z = selected
     float lampPosRadius[32][4]; // FEAT-LAMP: xyz = pos, w = radius
     float lampColor[32][4];     // FEAT-LAMP: rgb = color, w = intensity
+    float worldTint[4];         // FEAT-NIGHT: rgb = tint, w = brightness
+    float worldExtra[4];        // FEAT-NIGHT: x = sky
+    float lampPreview[4];       // FEAT-PICK: xyz = place point, w = valid (0/1)
+    float beamInfo[4];          // FEAT-BEAM: x = count, y = selected
+    float beamPosLen[16][4];    // FEAT-BEAM: xyz = pos, w = length
+    float beamDirWidth[16][4];  // FEAT-BEAM: xyz = dir, w = width
+    float beamColor[16][4];     // FEAT-BEAM: rgb = color, w = intensity
+    float beamExtra[16][4];     // FEAT-BEAM: x = spread
+    float mistInfo[4];          // FEAT-MIST: x = count, y = time s, z = wisp, w = steps
+    float mistDrift[4];         // FEAT-MIST: xyz = velocity, w = breath
+    float mistPosR[128][4];     // FEAT-MIST: xyz = pos, w = radius
+    float mistColH[128][4];     // FEAT-MIST: rgb = color, w = height
+    float mistDens[32][4];      // FEAT-MIST: 4 densities per vec4
+    float lampGlow[32][4];      // FEAT-GLOW: x = glow, y = glowSize
+    float formSky[4];           // FEAT-FORM: rgb = skycolor, w = strength
+    float formGround[4];        // FEAT-FORM: rgb = groundcolor, w = smooth
+    float formExtra[4];         // FEAT-FORM: x = sun
 };
-static_assert(sizeof(EnhFxUniforms) == (6 * 16 + 92 * 4) * sizeof(float), "std140 layout"); // FEAT-ENH4 FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FEAT-LIGHT1 FEAT-ATMO FIX-SHAFT2 FEAT-LAMP
+static_assert(sizeof(EnhFxUniforms) == (6 * 16 + 485 * 4) * sizeof(float), "std140 layout"); // FEAT-ENH4 FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FEAT-LIGHT1 FEAT-ATMO FIX-SHAFT2 FEAT-LAMP FEAT-NIGHT FEAT-PICK FEAT-BEAM FEAT-MIST FEAT-GLOW FEAT-FORM
 
 struct EnhShistUniforms // FIX-SCN22: std140, matches shaders/fx_shist.frag
 {
@@ -489,11 +506,64 @@ void enhDestroyPostTargets()
     s_enh.h = 0;
 }
 
+struct GrassPush // FEAT-GRASS
+{
+    float clipFromWorld[16];
+    float sunDir[4];
+    float widthScale;
+};
+
+struct GrassFrameBuf // FEAT-GRASS
+{
+    BufferCopy buf{};
+    uint32_t capacity = 0;
+    uint64_t builtVersion = 0;
+};
+
+struct GrassState // FEAT-GRASS
+{
+    VkPipelineLayout pipeLayout = VK_NULL_HANDLE;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
+    std::vector<GrassFrameBuf> frameBufs;
+} s_grass;
+
+void enhDestroyGrass() // FEAT-GRASS
+{
+    if (s_vk.device == VK_NULL_HANDLE)
+        return;
+    if (s_grass.pipeline != VK_NULL_HANDLE)
+    {
+        vkDestroyPipeline(s_vk.device, s_grass.pipeline, nullptr);
+        s_grass.pipeline = VK_NULL_HANDLE;
+    }
+    if (s_grass.pipeLayout != VK_NULL_HANDLE)
+    {
+        vkDestroyPipelineLayout(s_vk.device, s_grass.pipeLayout, nullptr);
+        s_grass.pipeLayout = VK_NULL_HANDLE;
+    }
+    for (GrassFrameBuf &fb : s_grass.frameBufs)
+    {
+        if (fb.buf.mapped)
+        {
+            vkUnmapMemory(s_vk.device, fb.buf.memory);
+            fb.buf.mapped = nullptr;
+        }
+        if (fb.buf.buffer != VK_NULL_HANDLE)
+            vkDestroyBuffer(s_vk.device, fb.buf.buffer, nullptr);
+        if (fb.buf.memory != VK_NULL_HANDLE)
+            vkFreeMemory(s_vk.device, fb.buf.memory, nullptr);
+        fb = GrassFrameBuf{};
+    }
+    s_grass.frameBufs.clear();
+}
+
 // Same caller guarantee. Everything tied to the render targets. // FEAT-FSR1
 void enhanceDestroyTargets()
 {
     if (s_vk.device == VK_NULL_HANDLE)
         return;
+    enhDestroyGrass(); // FEAT-GRASS
     enhDestroyMotion();
     enhDestroyPostTargets();
 }
@@ -1465,7 +1535,10 @@ bool enhAnyEffect(const RdEnhanceSettings &s)
     return (s.grade.on && s.grade.strength > 0.0f) || (s.bloom.on && s.bloom.strength > 0.0f) ||
            (s.fog.on && s.fog.strength > 0.0f) || (s.ao.on && s.ao.strength > 0.0f) ||
            (s.dof.on && s.dof.strength > 0.0f) || (s.shafts.on && s.shafts.strength > 0.0f) ||
-           (s.shadows.on && s.shadows.strength > 0.0f);
+           (s.shadows.on && s.shadows.strength > 0.0f) ||
+           (s.world.brightness != 1.0f || s.world.sky != 1.0f ||
+            s.world.tint[0] != 1.0f || s.world.tint[1] != 1.0f || s.world.tint[2] != 1.0f) || // FEAT-NIGHT
+           (s.form.strength > 0.0f); // FEAT-FORM
 }
 
 // False: no usable camera this frame.
@@ -1585,6 +1658,20 @@ bool enhBuildFxUniforms(const RdEnhanceFrame &frame, const RdEnhanceSettings &s,
     u.raysParam[3] = std::max(s.shafts.nearCut, 0.0f);     // FIX-SHAFT2
     u.raysExtra[0] = std::clamp(s.rays.side, 0.0f, 1.0f);  // FIX-SHAFT2
     u.raysExtra[1] = std::max(s.rays.contrast, 1.0f);      // FIX-SHAFT2
+    u.worldTint[0] = s.world.tint[0];                      // FEAT-NIGHT
+    u.worldTint[1] = s.world.tint[1];                      // FEAT-NIGHT
+    u.worldTint[2] = s.world.tint[2];                      // FEAT-NIGHT
+    u.worldTint[3] = std::max(s.world.brightness, 0.0f);   // FEAT-NIGHT
+    u.worldExtra[0] = std::max(s.world.sky, 0.0f);         // FEAT-NIGHT
+    u.formSky[0] = s.form.skyColor[0];                     // FEAT-FORM
+    u.formSky[1] = s.form.skyColor[1];                     // FEAT-FORM
+    u.formSky[2] = s.form.skyColor[2];                     // FEAT-FORM
+    u.formSky[3] = std::clamp(s.form.strength, 0.0f, 1.0f); // FEAT-FORM
+    u.formGround[0] = s.form.groundColor[0];               // FEAT-FORM
+    u.formGround[1] = s.form.groundColor[1];               // FEAT-FORM
+    u.formGround[2] = s.form.groundColor[2];               // FEAT-FORM
+    u.formGround[3] = std::clamp(s.form.smooth, 0.0f, 1.0f); // FEAT-FORM
+    u.formExtra[0] = std::clamp(s.form.sun, 0.0f, 1.0f);   // FEAT-FORM
     return true;
 }
 
@@ -2177,8 +2264,11 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
     const std::string stage = ps2xEnhanceStageName();
     const RdEnhanceSettings settings = ps2xEnhanceSettings();
     const int debugView = ps2xEnhanceDebugView(); // FIX-SCN16
-    const RdLampSnapshot lampSnap = ps2xLampsSnapshot(); // FEAT-LAMP
-    const bool hasLamps = !lampSnap.lamps.empty(); // FEAT-LAMP
+    RdLampSnapshot lampSnap = ps2xLampsSnapshot(); // FEAT-LAMP
+    const bool freeCamOn = ps2xFreeCamActive(); // FEAT-LAMP FEAT-PICK
+    const bool hasBeams = lampSnap.showBeams && !lampSnap.beams.empty(); // FEAT-BEAM
+    const bool hasMist = settings.mist.on && !lampSnap.puffs.empty(); // FEAT-MIST
+    const bool hasLamps = !lampSnap.lamps.empty() || hasBeams || hasMist || freeCamOn; // FEAT-LAMP FEAT-PICK FEAT-BEAM FEAT-MIST
     if (stage.empty() || (!enhAnyEffect(settings) && !hasLamps && debugView != 6)) // FIX-SCN16 FEAT-LAMP
     {
         s_loggedStage.clear();
@@ -2199,23 +2289,360 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
         }
         return false;
     }
-    { // FEAT-LAMP
+    if (freeCamOn && !ps2xFreeCamWantsRelativeMouse()) // FEAT-PICK: mouse placement & dragging
+    {
+        bool ptrValid = false, pressed = false, released = false, held = false;
+        float ptrU = 0.0f, ptrV = 0.0f;
+        ps2xLampsTakePointer(ptrValid, ptrU, ptrV, pressed, released, held);
+        static bool s_dragging = false;
+        static float s_lastDragPos[3]{};
+        static bool s_hasLastDragPos = false;
+        if (ptrValid && u.viewport[2] > 0.0f && u.viewport[3] > 0.0f)
+        {
+            const float px = ptrU * u.target[0];
+            const float py = ptrV * u.target[1];
+            const double ndcX = static_cast<double>(px - u.viewport[0]) / static_cast<double>(u.viewport[2]) * 2.0 - 1.0;
+            const double ndcY = static_cast<double>(py - u.viewport[1]) / static_cast<double>(u.viewport[3]) * 2.0 - 1.0;
+            auto unproj = [&](double d, double out[3]) -> bool {
+                double h[4]{};
+                for (int r = 0; r < 4; ++r)
+                    h[r] = static_cast<double>(u.worldFromNdc[0 * 4 + r]) * ndcX +
+                           static_cast<double>(u.worldFromNdc[1 * 4 + r]) * ndcY +
+                           static_cast<double>(u.worldFromNdc[2 * 4 + r]) * d +
+                           static_cast<double>(u.worldFromNdc[3 * 4 + r]);
+                if (!(std::fabs(h[3]) > 1e-12))
+                    return false;
+                out[0] = h[0] / h[3]; out[1] = h[1] / h[3]; out[2] = h[2] / h[3];
+                return std::isfinite(out[0]) && std::isfinite(out[1]) && std::isfinite(out[2]);
+            };
+            double pNear[3]{}, pFar[3]{};
+            bool hitValid = false;
+            float hitPt[3]{};
+            float hitN[3] = {0.0f, 1.0f, 0.0f}; // FEAT-GRASS
+            float placePt[3]{};
+            const bool brushOn = lampSnap.brush.active; // FEAT-MIST
+            const bool grassBrushOn = !brushOn && lampSnap.grassBrush.active; // FEAT-GRASS
+            const bool erasing = (brushOn || grassBrushOn) && ps2xMistCtrlDown(); // FEAT-MIST FEAT-GRASS
+            if (unproj(0.2, pNear) && unproj(0.8, pFar))
+            {
+                const double dx = pFar[0] - pNear[0], dy = pFar[1] - pNear[1], dz = pFar[2] - pNear[2];
+                const double dlen = std::sqrt(dx * dx + dy * dy + dz * dz);
+                if (dlen > 1e-9)
+                {
+                    const float ro[3] = {u.camPos[0], u.camPos[1], u.camPos[2]};
+                    const float rd[3] = {static_cast<float>(dx / dlen), static_cast<float>(dy / dlen), static_cast<float>(dz / dlen)};
+                    uint64_t scnGen = 0;
+                    const std::shared_ptr<const RdScenery> scn = ps2xSceneryCurrent(scnGen);
+                    if (scn)
+                    {
+                        float bestT = 1e30f;
+                        float bestN[3]{};
+                        for (const RdSceneryPiece &pc : scn->pieces)
+                        {
+                            const size_t nv = pc.positions.size() / 3u;
+                            for (size_t ii = 0; ii + 2u < pc.indices.size(); ii += 3u)
+                            {
+                                const uint32_t i0 = pc.indices[ii], i1 = pc.indices[ii + 1u], i2 = pc.indices[ii + 2u];
+                                if (i0 >= nv || i1 >= nv || i2 >= nv) continue;
+                                const float *v0 = &pc.positions[i0 * 3u];
+                                const float *v1 = &pc.positions[i1 * 3u];
+                                const float *v2 = &pc.positions[i2 * 3u];
+                                const float e1[3] = {v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2]};
+                                const float e2[3] = {v2[0] - v0[0], v2[1] - v0[1], v2[2] - v0[2]};
+                                const float pvec[3] = {rd[1] * e2[2] - rd[2] * e2[1], rd[2] * e2[0] - rd[0] * e2[2], rd[0] * e2[1] - rd[1] * e2[0]};
+                                const float det = e1[0] * pvec[0] + e1[1] * pvec[1] + e1[2] * pvec[2];
+                                if (std::fabs(det) < 1e-7f) continue;
+                                const float invDet = 1.0f / det;
+                                const float tvec[3] = {ro[0] - v0[0], ro[1] - v0[1], ro[2] - v0[2]};
+                                const float bu = (tvec[0] * pvec[0] + tvec[1] * pvec[1] + tvec[2] * pvec[2]) * invDet;
+                                if (bu < 0.0f || bu > 1.0f) continue;
+                                const float qvec[3] = {tvec[1] * e1[2] - tvec[2] * e1[1], tvec[2] * e1[0] - tvec[0] * e1[2], tvec[0] * e1[1] - tvec[1] * e1[0]};
+                                const float bv = (rd[0] * qvec[0] + rd[1] * qvec[1] + rd[2] * qvec[2]) * invDet;
+                                if (bv < 0.0f || bu + bv > 1.0f) continue;
+                                const float t = (e2[0] * qvec[0] + e2[1] * qvec[1] + e2[2] * qvec[2]) * invDet;
+                                if (t > 1e-3f && t < bestT)
+                                {
+                                    float nx = e1[1] * e2[2] - e1[2] * e2[1];
+                                    float ny = e1[2] * e2[0] - e1[0] * e2[2];
+                                    float nz = e1[0] * e2[1] - e1[1] * e2[0];
+                                    const float nl = std::sqrt(nx * nx + ny * ny + nz * nz);
+                                    if (nl > 1e-7f)
+                                    {
+                                        nx /= nl; ny /= nl; nz /= nl;
+                                        if (nx * rd[0] + ny * rd[1] + nz * rd[2] > 0.0f) { nx = -nx; ny = -ny; nz = -nz; }
+                                        bestT = t;
+                                        bestN[0] = nx; bestN[1] = ny; bestN[2] = nz;
+                                    }
+                                }
+                            }
+                        }
+                        if (bestT < 1e29f)
+                        {
+                            hitPt[0] = ro[0] + rd[0] * bestT;
+                            hitPt[1] = ro[1] + rd[1] * bestT;
+                            hitPt[2] = ro[2] + rd[2] * bestT;
+                            hitN[0] = bestN[0]; hitN[1] = bestN[1]; hitN[2] = bestN[2]; // FEAT-GRASS
+                            const float hOff = ps2xLampsGetPlaceHeight();
+                            placePt[0] = hitPt[0] + bestN[0] * hOff;
+                            placePt[1] = hitPt[1] + bestN[1] * hOff;
+                            placePt[2] = hitPt[2] + bestN[2] * hOff;
+                            hitValid = true;
+                            if (brushOn || grassBrushOn)
+                            {
+                                u.lampPreview[0] = hitPt[0];
+                                u.lampPreview[1] = hitPt[1];
+                                u.lampPreview[2] = hitPt[2];
+                                u.lampPreview[3] = erasing ? 3.0f : 2.0f;
+                            }
+                            else
+                            {
+                                u.lampPreview[0] = placePt[0];
+                                u.lampPreview[1] = placePt[1];
+                                u.lampPreview[2] = placePt[2];
+                                u.lampPreview[3] = 1.0f;
+                            }
+                        }
+                    }
+                }
+            }
+            static float s_lastPaintPos[3]{}; // FEAT-MIST
+            static bool s_hasLastPaint = false; // FEAT-MIST
+            static bool s_brushing = false; // FEAT-UNDO
+            if (brushOn || grassBrushOn) // FEAT-MIST FEAT-GRASS: paint or erase puffs / grass strokes
+            {
+                if (s_dragging) // FEAT-UNDO
+                {
+                    s_dragging = false;
+                    s_hasLastDragPos = false;
+                    ps2xLampsEndUndoGroup();
+                }
+                if (held && hitValid)
+                {
+                    if (!s_brushing) // FEAT-UNDO
+                    {
+                        ps2xLampsBeginUndoGroup();
+                        s_brushing = true;
+                    }
+                    if (erasing)
+                    {
+                        if (grassBrushOn)
+                        {
+                            if (ps2xGrassEraseNear(hitPt, lampSnap.grassBrush.radius) > 0)
+                                lampSnap = ps2xLampsSnapshot();
+                        }
+                        else
+                        {
+                            if (ps2xMistEraseNear(hitPt, lampSnap.brush.radius) > 0)
+                                lampSnap = ps2xLampsSnapshot();
+                        }
+                        s_hasLastPaint = false;
+                    }
+                    else
+                    {
+                        const float paintPos[3] = {
+                            hitPt[0],
+                            grassBrushOn ? hitPt[1] : (hitPt[1] + 0.5f * lampSnap.brush.height),
+                            hitPt[2]};
+                        const float minStep = (grassBrushOn ? lampSnap.grassBrush.radius : lampSnap.brush.radius) * 0.5f;
+                        bool shouldAdd = pressed || !s_hasLastPaint;
+                        if (!shouldAdd)
+                        {
+                            const float dx = paintPos[0] - s_lastPaintPos[0];
+                            const float dy = paintPos[1] - s_lastPaintPos[1];
+                            const float dz = paintPos[2] - s_lastPaintPos[2];
+                            shouldAdd = (dx * dx + dy * dy + dz * dz) >= (minStep * minStep);
+                        }
+                        if (shouldAdd)
+                        {
+                            const int added = grassBrushOn ? ps2xGrassAddStroke(paintPos, hitN) : ps2xMistAddPuff(paintPos);
+                            if (added >= 0)
+                            {
+                                s_lastPaintPos[0] = paintPos[0]; s_lastPaintPos[1] = paintPos[1]; s_lastPaintPos[2] = paintPos[2];
+                                s_hasLastPaint = true;
+                                lampSnap = ps2xLampsSnapshot();
+                            }
+                        }
+                    }
+                }
+                if (!held || released)
+                {
+                    s_hasLastPaint = false;
+                    if (s_brushing) // FEAT-UNDO
+                    {
+                        s_brushing = false;
+                        ps2xLampsEndUndoGroup();
+                    }
+                }
+            }
+            else
+            {
+                s_hasLastPaint = false;
+                if (s_brushing) // FEAT-UNDO
+                {
+                    s_brushing = false;
+                    ps2xLampsEndUndoGroup();
+                }
+            if (pressed)
+            {
+                int hitLamp = -1;
+                float bestD2 = 100.0f; // 10 px
+                for (int i = 0; i < static_cast<int>(lampSnap.lamps.size()); ++i)
+                {
+                    const float *lp = lampSnap.lamps[i].pos;
+                    float clip[4]{};
+                    for (int r = 0; r < 4; ++r)
+                        clip[r] = u.clipFromWorld[0 * 4 + r] * lp[0] + u.clipFromWorld[1 * 4 + r] * lp[1] +
+                                  u.clipFromWorld[2 * 4 + r] * lp[2] + u.clipFromWorld[3 * 4 + r];
+                    if (clip[3] > 0.0f)
+                    {
+                        const float mx = (clip[0] / clip[3] * 0.5f + 0.5f) * u.viewport[2] + u.viewport[0];
+                        const float my = (clip[1] / clip[3] * 0.5f + 0.5f) * u.viewport[3] + u.viewport[1];
+                        const float d2 = (mx - px) * (mx - px) + (my - py) * (my - py);
+                        if (d2 <= bestD2) { bestD2 = d2; hitLamp = i; }
+                    }
+                }
+                if (hitLamp >= 0)
+                {
+                    ps2xLampsSelect(hitLamp);
+                    ps2xLampsBeginUndoGroup(); // FEAT-UNDO
+                    s_dragging = true;
+                    s_hasLastDragPos = false;
+                    lampSnap = ps2xLampsSnapshot();
+                }
+                else if (hitValid)
+                {
+                    if (ps2xLampsAddAt(placePt) >= 0)
+                    {
+                        ps2xSafeLog("[lamp] pick add pos=%.1f,%.1f,%.1f\n", placePt[0], placePt[1], placePt[2]);
+                        lampSnap = ps2xLampsSnapshot();
+                    }
+                }
+            }
+            if (s_dragging && held && hitValid && lampSnap.selected >= 0 && lampSnap.selected < static_cast<int>(lampSnap.lamps.size()))
+            {
+                RdLamp moved = lampSnap.lamps[lampSnap.selected];
+                moved.pos[0] = placePt[0]; moved.pos[1] = placePt[1]; moved.pos[2] = placePt[2];
+                ps2xLampsUpdate(lampSnap.selected, moved);
+                s_lastDragPos[0] = placePt[0]; s_lastDragPos[1] = placePt[1]; s_lastDragPos[2] = placePt[2];
+                s_hasLastDragPos = true;
+                lampSnap = ps2xLampsSnapshot();
+            }
+            if (released && s_dragging)
+            {
+                s_dragging = false;
+                ps2xLampsEndUndoGroup(); // FEAT-UNDO
+                if (s_hasLastDragPos)
+                    ps2xSafeLog("[lamp] pick move pos=%.1f,%.1f,%.1f\n", s_lastDragPos[0], s_lastDragPos[1], s_lastDragPos[2]);
+                s_hasLastDragPos = false;
+            }
+            } // end !brushOn
+        }
+        else if (released)
+        {
+            if (s_dragging) // FEAT-UNDO
+            {
+                s_dragging = false;
+                ps2xLampsEndUndoGroup();
+            }
+            s_hasLastDragPos = false;
+        }
+    }
+    static const auto s_mistT0 = std::chrono::steady_clock::now(); // FEAT-GLOW FEAT-MIST
+    const double fxSec = std::chrono::duration<double>(std::chrono::steady_clock::now() - s_mistT0).count();
+    const float fxTime = static_cast<float>(std::fmod(fxSec, 10000.0));
+    { // FEAT-LAMP FEAT-GLOW
+        auto lampHash1 = [](float n) -> float {
+            const float x = std::sin(n * 127.1f + 311.7f) * 43758.5453f;
+            return x - std::floor(x);
+        };
+        auto lampNoise1D = [&](float x) -> float {
+            const float i0 = std::floor(x);
+            const float f = x - i0;
+            const float u0 = f * f * (3.0f - 2.0f * f);
+            return lampHash1(i0) * (1.0f - u0) + lampHash1(i0 + 1.0f) * u0;
+        };
         const uint32_t nLamps = std::min<uint32_t>(static_cast<uint32_t>(lampSnap.lamps.size()), kRdMaxLamps);
         u.lampInfo[0] = static_cast<float>(nLamps);
-        u.lampInfo[1] = ps2xFreeCamActive() ? 1.0f : 0.0f;
+        u.lampInfo[1] = freeCamOn ? 1.0f : 0.0f;
         u.lampInfo[2] = static_cast<float>(lampSnap.selected);
         u.lampInfo[3] = 0.0f;
         for (uint32_t i = 0; i < nLamps; ++i)
         {
             const RdLamp &l = lampSnap.lamps[i];
-            u.lampPosRadius[i][0] = l.pos[0];
-            u.lampPosRadius[i][1] = l.pos[1];
-            u.lampPosRadius[i][2] = l.pos[2];
+            const float fl = std::clamp(l.flicker, 0.0f, 1.0f);
+            const float fi = static_cast<float>(i);
+            const float n1 = lampNoise1D(fxTime * 9.0f + fi * 17.3f);
+            const float n2 = lampNoise1D(fxTime * 23.0f + fi * 31.7f);
+            const float n = 0.75f * n1 + 0.25f * n2;
+            const float flickerMul = 1.0f - fl * 0.5f * (1.0f - n);
+            const float jx = (lampNoise1D(fxTime * 17.0f + fi * 7.1f) * 2.0f - 1.0f) * fl * 2.0f;
+            const float jy = (lampNoise1D(fxTime * 17.0f + fi * 13.3f + 41.0f) * 2.0f - 1.0f) * fl * 2.0f;
+            const float jz = (lampNoise1D(fxTime * 17.0f + fi * 29.9f + 83.0f) * 2.0f - 1.0f) * fl * 2.0f;
+            u.lampPosRadius[i][0] = l.pos[0] + jx;
+            u.lampPosRadius[i][1] = l.pos[1] + jy;
+            u.lampPosRadius[i][2] = l.pos[2] + jz;
             u.lampPosRadius[i][3] = l.radius;
             u.lampColor[i][0] = l.color[0];
             u.lampColor[i][1] = l.color[1];
             u.lampColor[i][2] = l.color[2];
-            u.lampColor[i][3] = l.intensity;
+            u.lampColor[i][3] = l.intensity * flickerMul;
+            u.lampGlow[i][0] = std::max(l.glow, 0.0f);
+            u.lampGlow[i][1] = std::max(l.glowSize, 1.0f);
+            u.lampGlow[i][2] = 0.0f;
+            u.lampGlow[i][3] = 0.0f;
+        }
+    }
+    { // FEAT-BEAM
+        const uint32_t nBeams = lampSnap.showBeams
+                                    ? std::min<uint32_t>(static_cast<uint32_t>(lampSnap.beams.size()), kRdMaxBeams)
+                                    : 0u;
+        u.beamInfo[0] = static_cast<float>(nBeams);
+        u.beamInfo[1] = static_cast<float>(lampSnap.selectedBeam);
+        u.beamInfo[2] = 0.0f;
+        u.beamInfo[3] = 0.0f;
+        for (uint32_t i = 0; i < nBeams; ++i)
+        {
+            const RdBeam &b = lampSnap.beams[i];
+            u.beamPosLen[i][0] = b.pos[0];
+            u.beamPosLen[i][1] = b.pos[1];
+            u.beamPosLen[i][2] = b.pos[2];
+            u.beamPosLen[i][3] = b.length;
+            u.beamDirWidth[i][0] = b.dir[0];
+            u.beamDirWidth[i][1] = b.dir[1];
+            u.beamDirWidth[i][2] = b.dir[2];
+            u.beamDirWidth[i][3] = b.width;
+            u.beamColor[i][0] = b.color[0];
+            u.beamColor[i][1] = b.color[1];
+            u.beamColor[i][2] = b.color[2];
+            u.beamColor[i][3] = b.intensity;
+            u.beamExtra[i][0] = b.spread;
+        }
+    }
+    { // FEAT-MIST
+        const uint32_t nPuffs = settings.mist.on
+                                    ? std::min<uint32_t>(static_cast<uint32_t>(lampSnap.puffs.size()), kRdMaxPuffs)
+                                    : 0u;
+        u.mistInfo[0] = static_cast<float>(nPuffs);
+        u.mistInfo[1] = fxTime;
+        u.mistInfo[2] = std::clamp(settings.mist.wisp, 0.0f, 1.0f);
+        u.mistInfo[3] = std::clamp(settings.mist.steps, 4.0f, 16.0f);
+        const float ang = settings.mist.angle * (3.14159265358979323846f / 180.0f);
+        u.mistDrift[0] = settings.mist.speed * std::cos(ang);
+        u.mistDrift[1] = 0.0f;
+        u.mistDrift[2] = settings.mist.speed * std::sin(ang);
+        u.mistDrift[3] = std::clamp(settings.mist.breath, 0.0f, 1.0f);
+        for (uint32_t i = 0; i < nPuffs; ++i)
+        {
+            const RdPuff &pf = lampSnap.puffs[i];
+            u.mistPosR[i][0] = pf.pos[0];
+            u.mistPosR[i][1] = pf.pos[1];
+            u.mistPosR[i][2] = pf.pos[2];
+            u.mistPosR[i][3] = std::max(pf.radius, 1.0f);
+            u.mistColH[i][0] = pf.color[0];
+            u.mistColH[i][1] = pf.color[1];
+            u.mistColH[i][2] = pf.color[2];
+            u.mistColH[i][3] = std::max(pf.height, 1.0f);
+            u.mistDens[i >> 2][i & 3u] = std::clamp(pf.density, 0.0f, 1.0f);
         }
     }
     if (!enhEnsureEffects())
@@ -2223,6 +2650,7 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
         if (outGap) *outGap = kFxGapOther; // FIX-SCN17
         return false;
     }
+    perfHudWriteTimestamp(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, kPerfTsFx0); // FEAT-PERFHUD
 
     if (s_loggedStage != stage)
     {
@@ -2230,6 +2658,7 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
         ps2xSafeLog("[enh] effects on stage=%s\n", stage.c_str());
     }
 
+    perfHudWriteTimestamp(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, kPerfTsShadow0); // FEAT-PERFHUD
     if ((u.shadow[0] > 0.0f || debugView == 6) && u.sunDir[3] > 0.5f) // FEAT-SCN4 FIX-SCN14 FIX-SCN16
     {
         const float camFwd[3] = {frame.camera[0 * 4 + 3], frame.camera[1 * 4 + 3], frame.camera[2 * 4 + 3]}; // FEAT-SCN10
@@ -2262,6 +2691,7 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
         s_enh.fx.shistValid = false;
         u.enhExtra[2] = 0.0f;
     }
+    perfHudWriteTimestamp(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, kPerfTsShadow1); // FEAT-PERFHUD
     const VkSampler nearest = getOrCreateSampler(SamplerKey{rdgfx::TextureFilter::Nearest, rdgfx::TextureFilter::Nearest,
                                                             rdgfx::TextureWrap::Clamp, rdgfx::TextureWrap::Clamp});
     const VkDescriptorImageInfo shistImg{nearest, shistOutView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
@@ -2325,18 +2755,277 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
         }
     }
     if (u.bloom[0] > 0.0f) // FIX-ATMO2
+    {
+        perfHudWriteTimestamp(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, kPerfTsBloom0); // FEAT-PERFHUD
         enhRunBloom(u);
+        perfHudWriteTimestamp(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, kPerfTsBloom1); // FEAT-PERFHUD
+    }
     enhUploadUniforms(u);
     enhDrawWithDepth(s_enh.fx.pipeline, s_enh.fx.pipeLayout, s_enh.fx.sets[s_vk.curFrame], nullptr, useMsaa);
+    perfHudWriteTimestamp(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, kPerfTsFx1); // FEAT-PERFHUD
     if (outGap) // FIX-SCN17
         *outGap = (u.scenery[0] > 0.5f || u.farScenery[0] > 0.5f) ? kFxGapFx : kFxGapNoShadowMap;
     return true;
+}
+
+bool enhEnsureGrassPipeline() // FEAT-GRASS
+{
+    if (s_grass.pipeline != VK_NULL_HANDLE && s_grass.samples == s_vk.msaaSamples)
+        return true;
+    if (s_grass.pipeline != VK_NULL_HANDLE)
+    {
+        vkDestroyPipeline(s_vk.device, s_grass.pipeline, nullptr);
+        s_grass.pipeline = VK_NULL_HANDLE;
+    }
+    if (s_grass.pipeLayout == VK_NULL_HANDLE)
+    {
+        const VkPushConstantRange pcr{VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(GrassPush)};
+        VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        plci.pushConstantRangeCount = 1;
+        plci.pPushConstantRanges = &pcr;
+        if (vkCreatePipelineLayout(s_vk.device, &plci, nullptr, &s_grass.pipeLayout) != VK_SUCCESS)
+            return false;
+    }
+
+    const std::filesystem::path shaderDir = getExeDir() / "shaders";
+    const VkShaderModule vert = createShaderModuleFromFile(shaderDir / "grass.vert.spv");
+    const VkShaderModule frag = createShaderModuleFromFile(shaderDir / "grass.frag.spv");
+    bool ok = (vert != VK_NULL_HANDLE && frag != VK_NULL_HANDLE);
+    if (ok)
+    {
+        VkPipelineShaderStageCreateInfo stages[2]{};
+        stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+        stages[0].module = vert;
+        stages[0].pName = "main";
+        stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+        stages[1].module = frag;
+        stages[1].pName = "main";
+
+        const VkVertexInputBindingDescription bind{0, sizeof(RdGrassBlade), VK_VERTEX_INPUT_RATE_INSTANCE};
+        const VkVertexInputAttributeDescription attrs[4]{
+            {0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0},
+            {1, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 16},
+            {2, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 32},
+            {3, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 48},
+        };
+        VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+        vi.vertexBindingDescriptionCount = 1;
+        vi.pVertexBindingDescriptions = &bind;
+        vi.vertexAttributeDescriptionCount = 4;
+        vi.pVertexAttributeDescriptions = attrs;
+
+        VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+        ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+
+        VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+        vp.viewportCount = 1;
+        vp.scissorCount = 1;
+
+        VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+        rs.polygonMode = VK_POLYGON_MODE_FILL;
+        rs.cullMode = VK_CULL_MODE_NONE;
+        rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+        rs.lineWidth = 1.0f;
+
+        VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+        ms.rasterizationSamples = s_vk.msaaSamples;
+
+        VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+        ds.depthTestEnable = VK_TRUE;
+        ds.depthWriteEnable = VK_TRUE;
+        ds.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
+
+        VkPipelineColorBlendAttachmentState cbAtt{};
+        cbAtt.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                               VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+        VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+        cb.attachmentCount = 1;
+        cb.pAttachments = &cbAtt;
+
+        const VkDynamicState dynStates[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+        VkPipelineDynamicStateCreateInfo dyn{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, nullptr, 0, 2, dynStates};
+
+        const VkFormat colorFmt = VK_FORMAT_R8G8B8A8_UNORM;
+        VkPipelineRenderingCreateInfo rend{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, nullptr, 0, 1, &colorFmt,
+                                           VK_FORMAT_D32_SFLOAT, VK_FORMAT_UNDEFINED};
+        VkGraphicsPipelineCreateInfo gpci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &rend};
+        gpci.stageCount = 2;
+        gpci.pStages = stages;
+        gpci.pVertexInputState = &vi;
+        gpci.pInputAssemblyState = &ia;
+        gpci.pViewportState = &vp;
+        gpci.pRasterizationState = &rs;
+        gpci.pMultisampleState = &ms;
+        gpci.pDepthStencilState = &ds;
+        gpci.pColorBlendState = &cb;
+        gpci.pDynamicState = &dyn;
+        gpci.layout = s_grass.pipeLayout;
+        ok = (vkCreateGraphicsPipelines(s_vk.device, VK_NULL_HANDLE, 1, &gpci, nullptr, &s_grass.pipeline) == VK_SUCCESS);
+    }
+    if (vert != VK_NULL_HANDLE) vkDestroyShaderModule(s_vk.device, vert, nullptr);
+    if (frag != VK_NULL_HANDLE) vkDestroyShaderModule(s_vk.device, frag, nullptr);
+    if (ok)
+        s_grass.samples = s_vk.msaaSamples;
+    return ok;
+}
+
+void enhDrawGrass(const RdEnhanceFrame &frame) // FEAT-GRASS
+{
+    const RdEnhanceSettings settings = ps2xEnhanceSettings();
+    if (!settings.grass.on || settings.grass.density <= 0.0f)
+    {
+        ps2xPerfHudSetGrassBlades(0);
+        return;
+    }
+    const RdLampSnapshot lampSnap = ps2xLampsSnapshot();
+    if (lampSnap.grassStrokes.empty())
+    {
+        ps2xPerfHudSetGrassBlades(0);
+        return;
+    }
+    uint64_t scnGen = 0;
+    const std::shared_ptr<const RdScenery> scn = ps2xSceneryCurrent(scnGen);
+    const RdGrassField *field = nullptr;
+    ps2xGrassBuildIfNeeded(lampSnap.grassStrokes, lampSnap.grassGen, settings.grass.density, scn, scnGen, field);
+    if (!field || field->blades.empty() || field->batches.empty())
+    {
+        ps2xPerfHudSetGrassBlades(0);
+        return;
+    }
+
+    double m[4][4], inv[4][4];
+    if (!enhBuildMatrices(frame, m, inv) || !(std::fabs(inv[3][2]) > 0.0) ||
+        !(s_vk.enh3dViewport.width >= 1.0f) || !(s_vk.enh3dViewport.height >= 1.0f))
+    {
+        ps2xPerfHudSetGrassBlades(0);
+        return;
+    }
+    if (!enhEnsureGrassPipeline())
+    {
+        ps2xPerfHudSetGrassBlades(0);
+        return;
+    }
+
+    const uint32_t fi = (s_vk.curFrame < s_vk.framesInFlight) ? s_vk.curFrame : 0u;
+    if (s_grass.frameBufs.size() != s_vk.framesInFlight)
+        s_grass.frameBufs.resize(s_vk.framesInFlight);
+    GrassFrameBuf &fb = s_grass.frameBufs[fi];
+    const uint32_t needBlades = static_cast<uint32_t>(field->blades.size());
+    if (fb.capacity < needBlades)
+    {
+        if (fb.buf.mapped) { vkUnmapMemory(s_vk.device, fb.buf.memory); fb.buf.mapped = nullptr; }
+        if (fb.buf.buffer != VK_NULL_HANDLE) { vkDestroyBuffer(s_vk.device, fb.buf.buffer, nullptr); fb.buf.buffer = VK_NULL_HANDLE; }
+        if (fb.buf.memory != VK_NULL_HANDLE) { vkFreeMemory(s_vk.device, fb.buf.memory, nullptr); fb.buf.memory = VK_NULL_HANDLE; }
+        const uint32_t newCap = std::max(needBlades, 4096u);
+        if (!createHostBuffer(static_cast<VkDeviceSize>(newCap) * sizeof(RdGrassBlade),
+                              VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, fb.buf))
+        {
+            fb.capacity = 0;
+            ps2xPerfHudSetGrassBlades(0);
+            return;
+        }
+        fb.capacity = newCap;
+        fb.builtVersion = 0;
+    }
+    if (fb.builtVersion != field->version)
+    {
+        std::memcpy(fb.buf.mapped, field->blades.data(), static_cast<size_t>(needBlades) * sizeof(RdGrassBlade));
+        fb.builtVersion = field->version;
+    }
+
+    const float camPos[3] = {
+        static_cast<float>(inv[0][2] / inv[3][2]),
+        static_cast<float>(inv[1][2] / inv[3][2]),
+        static_cast<float>(inv[2][2] / inv[3][2])};
+
+    GrassPush push{};
+    for (int c = 0; c < 4; ++c)
+        for (int r = 0; r < 4; ++r)
+            push.clipFromWorld[c * 4 + r] = static_cast<float>(m[r][c]);
+
+    float sunDir[3]{}, sunCam[3]{};
+    if (ps2xRdSunLastDir(sunDir, sunCam))
+    {
+        push.sunDir[0] = sunDir[0]; push.sunDir[1] = sunDir[1]; push.sunDir[2] = sunDir[2]; push.sunDir[3] = 1.0f;
+    }
+
+    // Extract 6 frustum planes from clipFromWorld (row-major m[row][col])
+    float planes[6][4]{};
+    for (int i = 0; i < 4; ++i)
+    {
+        planes[0][i] = static_cast<float>(m[3][i] + m[0][i]); // left
+        planes[1][i] = static_cast<float>(m[3][i] - m[0][i]); // right
+        planes[2][i] = static_cast<float>(m[3][i] + m[1][i]); // bottom
+        planes[3][i] = static_cast<float>(m[3][i] - m[1][i]); // top
+        planes[4][i] = static_cast<float>(m[3][i] + m[2][i]); // near
+        planes[5][i] = static_cast<float>(m[3][i] - m[2][i]); // far
+    }
+    for (int p = 0; p < 6; ++p)
+    {
+        const float l = std::sqrt(planes[p][0] * planes[p][0] + planes[p][1] * planes[p][1] + planes[p][2] * planes[p][2]);
+        if (l > 1e-6f)
+            for (int i = 0; i < 4; ++i) planes[p][i] /= l;
+    }
+
+    const int32_t savedAtInvert = s_vk.curAtInvert;
+    ensureRenderPass(false, 0.0f, 0.0f, 0.0f, 1.0f);
+
+    const VkViewport vp = s_vk.enh3dViewport;
+    const VkRect2D sc{{std::max(0, static_cast<int32_t>(vp.x)), std::max(0, static_cast<int32_t>(vp.y))},
+                      {static_cast<uint32_t>(std::max(1.0f, vp.width)), static_cast<uint32_t>(std::max(1.0f, vp.height))}};
+    vkCmdBindPipeline(s_vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_grass.pipeline);
+    vkCmdSetViewport(s_vk.cmd, 0, 1, &vp);
+    vkCmdSetScissor(s_vk.cmd, 0, 1, &sc);
+    const VkDeviceSize vbOff = 0;
+    vkCmdBindVertexBuffers(s_vk.cmd, 0, 1, &fb.buf.buffer, &vbOff);
+
+    const float maxDist = std::max(settings.grass.distance, 100.0f);
+    int totalDrawn = 0;
+    for (const RdGrassBatch &b : field->batches)
+    {
+        const float dx = b.center[0] - camPos[0];
+        const float dy = b.center[1] - camPos[1];
+        const float dz = b.center[2] - camPos[2];
+        const float dist = std::sqrt(dx * dx + dy * dy + dz * dz) - b.radius;
+        if (dist > maxDist)
+            continue;
+        bool visible = true;
+        for (int p = 0; p < 6; ++p)
+        {
+            if (planes[p][0] * b.center[0] + planes[p][1] * b.center[1] + planes[p][2] * b.center[2] + planes[p][3] < -b.radius)
+            {
+                visible = false;
+                break;
+            }
+        }
+        if (!visible)
+            continue;
+
+        float frac = 1.0f;
+        if (dist > 0.4f * maxDist)
+        {
+            const float t = std::clamp((dist - 0.4f * maxDist) / (0.6f * maxDist), 0.0f, 1.0f);
+            frac = 1.0f - 0.9f * t;
+        }
+        const uint32_t drawCount = std::max(1u, static_cast<uint32_t>(static_cast<float>(b.bladeCount) * frac));
+        push.widthScale = 1.0f / std::sqrt(std::max(frac, 0.1f));
+        vkCmdPushConstants(s_vk.cmd, s_grass.pipeLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(push), &push);
+        vkCmdDraw(s_vk.cmd, 12u, drawCount, 0u, b.firstBlade);
+        totalDrawn += static_cast<int>(drawCount);
+    }
+
+    invalidateCommandBufferState();
+    s_vk.curAtInvert = savedAtInvert;
+    ps2xPerfHudSetGrassBlades(totalDrawn);
 }
 
 // The Enhanced post stage. Returns whether this host frame's motion and depth were written.
 bool enhStage(const RdEnhanceFrame &frame) // FEAT-FSR2: was the body of enhanceApply()
 {
     // FEAT-FSR1: the inputs need only depth and the camera, so they also run with Enhanced off.
+    enhDrawGrass(frame); // FEAT-GRASS: draw into open world pass before enhEndRendering()
     const int view = ps2xEnhanceDebugView(); // FEAT-ENH2
     const bool motionValid = (ps2xEnhanceFgInputsOn() || view == 3) && enhGenerateMotion(frame);
     if (!ps2xEnhanceOn() && !(view == 3 && motionValid))

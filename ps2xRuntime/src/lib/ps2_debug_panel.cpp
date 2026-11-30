@@ -2392,6 +2392,103 @@ namespace
         }
         ImGui::PopID();
 
+        if (group("World light")) // FEAT-NIGHT
+        {
+            slider("Brightness", s.world.brightness, 0.0f, 1.5f);
+            color("Tint", s.world.tint);
+            slider("Sky", s.world.sky, 0.0f, 1.5f);
+        }
+        ImGui::PopID();
+
+        if (group("Surface shading")) // FEAT-FORM
+        {
+            slider("Strength", s.form.strength, 0.0f, 1.0f);
+            slider("Smooth normals", s.form.smooth, 0.0f, 1.0f);
+            color("Sky color", s.form.skyColor);
+            color("Ground color", s.form.groundColor);
+            slider("Sun side", s.form.sun, 0.0f, 1.0f);
+        }
+        ImGui::PopID();
+
+        if (group("Painted fog")) // FEAT-MIST
+        {
+            changed |= ImGui::Checkbox("On", &s.mist.on);
+            slider("Wisp", s.mist.wisp, 0.0f, 1.0f);
+            slider("Speed", s.mist.speed, 0.0f, 200.0f);
+            slider("Angle", s.mist.angle, 0.0f, 360.0f);
+            slider("Breath", s.mist.breath, 0.0f, 1.0f);
+            slider("Steps", s.mist.steps, 4.0f, 16.0f);
+
+            ImGui::Separator();
+            const RdLampSnapshot mSnap = ps2xLampsSnapshot();
+            RdMistBrush br = mSnap.brush;
+            bool brChanged = false;
+            brChanged |= ImGui::Checkbox("Brush mode (G)", &br.active);
+            brChanged |= ImGui::SliderFloat("Brush radius", &br.radius, 30.0f, 1500.0f, "%.0f");
+            brChanged |= ImGui::SliderFloat("Brush height", &br.height, 10.0f, 800.0f, "%.0f");
+            brChanged |= ImGui::SliderFloat("Brush density", &br.density, 0.0f, 1.0f);
+            brChanged |= ImGui::ColorEdit3("Brush colour", br.color, ImGuiColorEditFlags_Float);
+            if (brChanged)
+                ps2xMistBrushSet(br);
+            ImGui::Text("Puffs: %zu / %u", mSnap.puffs.size(), kRdMaxPuffs);
+            static bool s_confirmClear = false;
+            if (!s_confirmClear)
+            {
+                if (ImGui::Button("Clear all"))
+                    s_confirmClear = true;
+            }
+            else
+            {
+                if (ImGui::Button("Confirm clear all"))
+                {
+                    ps2xMistClearAll();
+                    s_confirmClear = false;
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Cancel"))
+                    s_confirmClear = false;
+            }
+        }
+        ImGui::PopID();
+
+        if (group("Grass")) // FEAT-GRASS
+        {
+            changed |= ImGui::Checkbox("On", &s.grass.on);
+            slider("Distance", s.grass.distance, 200.0f, 8000.0f);
+            slider("Density", s.grass.density, 0.0f, 3.0f);
+
+            ImGui::Separator();
+            const RdLampSnapshot gSnap = ps2xLampsSnapshot();
+            RdGrassBrush gb = gSnap.grassBrush;
+            bool gbChanged = false;
+            gbChanged |= ImGui::Checkbox("Brush mode (H)", &gb.active);
+            gbChanged |= ImGui::SliderFloat("Brush radius", &gb.radius, 30.0f, 1500.0f, "%.0f");
+            gbChanged |= ImGui::SliderFloat("Brush height", &gb.height, 5.0f, 150.0f, "%.0f");
+            gbChanged |= ImGui::SliderFloat("Brush density", &gb.density, 1.0f, 200.0f, "%.0f");
+            gbChanged |= ImGui::ColorEdit3("Brush colour", gb.color, ImGuiColorEditFlags_Float);
+            if (gbChanged)
+                ps2xGrassBrushSet(gb);
+            ImGui::Text("Strokes: %zu / %u", gSnap.grassStrokes.size(), kRdMaxGrassStrokes);
+            static bool s_confirmClearGrass = false;
+            if (!s_confirmClearGrass)
+            {
+                if (ImGui::Button("Clear all"))
+                    s_confirmClearGrass = true;
+            }
+            else
+            {
+                if (ImGui::Button("Confirm clear all"))
+                {
+                    ps2xGrassClearAll();
+                    s_confirmClearGrass = false;
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Cancel"))
+                    s_confirmClearGrass = false;
+            }
+        }
+        ImGui::PopID();
+
         if (changed)
         {
             ps2xEnhanceSetSettings(s);
@@ -2401,6 +2498,20 @@ namespace
         {
             const RdLampSnapshot snap = ps2xLampsSnapshot();
             const Ps2FreeCamInfo fc = ps2xFreeCamGetInfo();
+            { // FEAT-UNDO
+                char undoLabel[32], redoLabel[32];
+                std::snprintf(undoLabel, sizeof(undoLabel), "Undo (%d)", snap.undoCount);
+                std::snprintf(redoLabel, sizeof(redoLabel), "Redo (%d)", snap.redoCount);
+                ImGui::BeginDisabled(snap.undoCount <= 0);
+                if (ImGui::Button(undoLabel))
+                    ps2xLampsUndo();
+                ImGui::EndDisabled();
+                ImGui::SameLine();
+                ImGui::BeginDisabled(snap.redoCount <= 0);
+                if (ImGui::Button(redoLabel))
+                    ps2xLampsRedo();
+                ImGui::EndDisabled();
+            }
             ImGui::BeginDisabled(!fc.active || snap.lamps.size() >= kRdMaxLamps);
             if (ImGui::Button("Add at camera"))
             {
@@ -2419,6 +2530,11 @@ namespace
                 ImGui::SameLine();
                 ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.2f, 1.0f), "unsaved");
             }
+            float placeH = ps2xLampsGetPlaceHeight(); // FEAT-PICK
+            if (ImGui::SliderFloat("Place height", &placeH, 0.0f, 300.0f, "%.0f"))
+            {
+                ps2xLampsSetPlaceHeight(placeH);
+            }
             for (int i = 0; i < static_cast<int>(snap.lamps.size()); ++i)
             {
                 char label[96];
@@ -2433,11 +2549,37 @@ namespace
             {
                 RdLamp cur = snap.lamps[snap.selected];
                 bool lampChanged = false;
-                lampChanged |= ImGui::ColorEdit3("Color##lamp", cur.color, ImGuiColorEditFlags_Float);
-                lampChanged |= ImGui::SliderFloat("Intensity##lamp", &cur.intensity, 0.0f, 8.0f);
-                lampChanged |= ImGui::SliderFloat("Radius##lamp", &cur.radius, 20.0f, 3000.0f, "%.1f", ImGuiSliderFlags_Logarithmic);
+                bool lampActivated = false;   // FEAT-UNDO
+                bool lampDeactivated = false; // FEAT-UNDO
+                auto trackLampEdit = [&](bool changedItem) {
+                    lampChanged |= changedItem;
+                    lampActivated |= ImGui::IsItemActivated();
+                    lampDeactivated |= ImGui::IsItemDeactivated();
+                };
+                trackLampEdit(ImGui::ColorEdit3("Color##lamp", cur.color, ImGuiColorEditFlags_Float));
+                trackLampEdit(ImGui::SliderFloat("Intensity##lamp", &cur.intensity, 0.0f, 8.0f));
+                trackLampEdit(ImGui::SliderFloat("Radius##lamp", &cur.radius, 20.0f, 3000.0f, "%.1f", ImGuiSliderFlags_Logarithmic));
+                trackLampEdit(ImGui::SliderFloat("Glow##lamp", &cur.glow, 0.0f, 2.0f)); // FEAT-GLOW
+                trackLampEdit(ImGui::SliderFloat("Glow size##lamp", &cur.glowSize, 5.0f, 300.0f, "%.1f", ImGuiSliderFlags_Logarithmic)); // FEAT-GLOW
+                trackLampEdit(ImGui::SliderFloat("Flicker##lamp", &cur.flicker, 0.0f, 1.0f)); // FEAT-GLOW
+                if (lampActivated)
+                    ps2xLampsBeginUndoGroup(); // FEAT-UNDO
                 if (lampChanged)
                 {
+                    ps2xLampsUpdate(snap.selected, cur);
+                }
+                if (lampDeactivated)
+                    ps2xLampsEndUndoGroup(); // FEAT-UNDO
+                if (ImGui::Button("Torch preset##lamp")) // FEAT-GLOW
+                {
+                    cur.color[0] = 1.0f;
+                    cur.color[1] = 0.55f;
+                    cur.color[2] = 0.2f;
+                    cur.intensity = 1.8f;
+                    cur.radius = 220.0f;
+                    cur.glow = 0.8f;
+                    cur.glowSize = 30.0f;
+                    cur.flicker = 0.5f;
                     ps2xLampsUpdate(snap.selected, cur);
                 }
                 ImGui::BeginDisabled(!fc.active);
@@ -2453,6 +2595,88 @@ namespace
                 if (ImGui::Button("Delete##lamp"))
                 {
                     ps2xLampsDelete(snap.selected);
+                }
+            }
+        }
+        ImGui::PopID();
+
+        if (group("Beams")) // FEAT-BEAM
+        {
+            const RdLampSnapshot snap = ps2xLampsSnapshot();
+            const Ps2FreeCamInfo fc = ps2xFreeCamGetInfo();
+            bool showBeams = snap.showBeams;
+            if (ImGui::Checkbox("Show beams", &showBeams))
+            {
+                ps2xBeamsSetShow(showBeams);
+            }
+            ImGui::BeginDisabled(!fc.active || snap.beams.size() >= kRdMaxBeams);
+            if (ImGui::Button("Add at camera##beam"))
+            {
+                ps2xBeamsAddAt(fc.pos, fc.fwd);
+            }
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+            ImGui::BeginDisabled(snap.stage.empty());
+            if (ImGui::Button("Save lamps##beam"))
+            {
+                ps2xLampsSave();
+            }
+            ImGui::EndDisabled();
+            if (snap.unsaved)
+            {
+                ImGui::SameLine();
+                ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.2f, 1.0f), "unsaved");
+            }
+            for (int i = 0; i < static_cast<int>(snap.beams.size()); ++i)
+            {
+                char label[96];
+                std::snprintf(label, sizeof(label), "Beam %d (%.0f, %.0f, %.0f)##beam%d",
+                              i + 1, snap.beams[i].pos[0], snap.beams[i].pos[1], snap.beams[i].pos[2], i);
+                if (ImGui::Selectable(label, i == snap.selectedBeam))
+                {
+                    ps2xBeamsSelect(i);
+                }
+            }
+            if (snap.selectedBeam >= 0 && snap.selectedBeam < static_cast<int>(snap.beams.size()))
+            {
+                RdBeam cur = snap.beams[snap.selectedBeam];
+                bool beamChanged = false;
+                bool beamActivated = false;   // FEAT-UNDO
+                bool beamDeactivated = false; // FEAT-UNDO
+                auto trackBeamEdit = [&](bool changedItem) {
+                    beamChanged |= changedItem;
+                    beamActivated |= ImGui::IsItemActivated();
+                    beamDeactivated |= ImGui::IsItemDeactivated();
+                };
+                trackBeamEdit(ImGui::ColorEdit3("Color##beam", cur.color, ImGuiColorEditFlags_Float));
+                trackBeamEdit(ImGui::SliderFloat("Strength##beam", &cur.intensity, 0.0f, 4.0f));
+                trackBeamEdit(ImGui::SliderFloat("Width##beam", &cur.width, 5.0f, 500.0f));
+                trackBeamEdit(ImGui::SliderFloat("Length##beam", &cur.length, 50.0f, 5000.0f));
+                trackBeamEdit(ImGui::SliderFloat("Spread##beam", &cur.spread, 0.0f, 3.0f));
+                if (beamActivated)
+                    ps2xLampsBeginUndoGroup(); // FEAT-UNDO
+                if (beamChanged)
+                {
+                    ps2xBeamsUpdate(snap.selectedBeam, cur);
+                }
+                if (beamDeactivated)
+                    ps2xLampsEndUndoGroup(); // FEAT-UNDO
+                ImGui::BeginDisabled(!fc.active);
+                if (ImGui::Button("Move to camera##beam"))
+                {
+                    cur.pos[0] = fc.pos[0]; cur.pos[1] = fc.pos[1]; cur.pos[2] = fc.pos[2];
+                    const float dl = std::sqrt(fc.fwd[0] * fc.fwd[0] + fc.fwd[1] * fc.fwd[1] + fc.fwd[2] * fc.fwd[2]);
+                    if (dl > 1e-6f)
+                    {
+                        cur.dir[0] = fc.fwd[0] / dl; cur.dir[1] = fc.fwd[1] / dl; cur.dir[2] = fc.fwd[2] / dl;
+                    }
+                    ps2xBeamsUpdate(snap.selectedBeam, cur);
+                }
+                ImGui::EndDisabled();
+                ImGui::SameLine();
+                if (ImGui::Button("Delete##beam"))
+                {
+                    ps2xBeamsDelete(snap.selectedBeam);
                 }
             }
         }
@@ -2705,7 +2929,8 @@ void PS2DebugPanel::draw(PS2Runtime &runtime)
         toggleVisible();
     }
 
-    if (!m_visible)
+    const bool perfOn = ps2xSdlActive() && ps2xPerfHudEnabled(); // FEAT-PERFHUD
+    if (!m_visible && !perfOn)
     {
         return;
     }
@@ -2719,6 +2944,8 @@ void PS2DebugPanel::draw(PS2Runtime &runtime)
         rlImGuiBegin();
     }
 
+    if (m_visible) // FEAT-PERFHUD: keep panel behaviour unchanged when hidden
+    {
     ImGui::SetNextWindowSize(ImVec2(780.0f, 620.0f), ImGuiCond_FirstUseEver);
     // FIX-P3b
     static const bool s_panelOpen = []() {
@@ -2819,6 +3046,45 @@ void PS2DebugPanel::draw(PS2Runtime &runtime)
         }
     }
     ImGui::End();
+    } // end if (m_visible)
+
+    if (perfOn) // FEAT-PERFHUD
+    {
+        RdPerfHudData ph{};
+        ps2xPerfHudGet(ph);
+        const ImGuiIO &io = ImGui::GetIO();
+        ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.28f, 10.0f), ImGuiCond_Always, ImVec2(0.0f, 0.0f));
+        ImGui::SetNextWindowBgAlpha(0.65f);
+        constexpr ImGuiWindowFlags kHudFlags = ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav |
+                                               ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoDecoration |
+                                               ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings;
+        if (ImGui::Begin("##PerfHud", nullptr, kHudFlags))
+        {
+            ImGui::Text("FPS %.1f  avg %.2f ms  worst %.2f ms  1%% low %.1f",
+                        ph.fps, ph.avgMs, ph.worstMs, ph.low1Fps);
+            if (ph.hasGameFps)
+                ImGui::Text("Game (3D) %.1f fps", ph.gameFps);
+            if (ph.gpuValid)
+            {
+                ImGui::Text("GPU %.2f ms  fx %.2f  bloom %.2f  shadow %.2f",
+                            ph.gpuFrameMs, ph.gpuFxMs, ph.gpuBloomMs, ph.gpuShadowMs);
+            }
+            else
+            {
+                ImGui::Text("GPU n/a  fx n/a  bloom n/a  shadow n/a");
+            }
+            if (ph.frameTimeCount > 0)
+            {
+                float maxMs = 33.3f;
+                for (int i = 0; i < ph.frameTimeCount; ++i)
+                    if (ph.frameTimesMs[i] > maxMs) maxMs = ph.frameTimesMs[i];
+                ImGui::PlotLines("##ft", ph.frameTimesMs, ph.frameTimeCount, 0, nullptr, 0.0f, maxMs, ImVec2(280.0f, 40.0f));
+            }
+            ImGui::Text("Lamps %d  Beams %d  Fog puffs %d  Grass blades %d",
+                        ph.lampCount, ph.beamCount, ph.puffCount, ph.grassBladesDrawn); // FEAT-GRASS
+        }
+        ImGui::End();
+    }
 
     if (ps2xSdlActive()) // DBG1
     {

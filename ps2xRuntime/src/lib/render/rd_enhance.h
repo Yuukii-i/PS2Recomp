@@ -96,6 +96,39 @@ struct RdEnhanceSettings {
         float shade[3] = {0.86f, 0.92f, 1.06f};
     } light;
 
+    // FEAT-NIGHT
+    struct World {
+        float brightness = 1.0f;
+        float tint[3] = {1.0f, 1.0f, 1.0f};
+        float sky = 1.0f;
+    } world;
+
+    // FEAT-MIST
+    struct Mist {
+        bool on = false;
+        float wisp = 0.0f;
+        float speed = 0.0f;
+        float angle = 0.0f;
+        float breath = 0.0f;
+        float steps = 8.0f;
+    } mist;
+
+    // FEAT-FORM
+    struct Form {
+        float strength = 0.0f;
+        float smooth = 0.0f;
+        float skyColor[3] = {0.85f, 0.93f, 1.12f};
+        float groundColor[3] = {1.12f, 0.99f, 0.85f};
+        float sun = 0.35f;
+    } form;
+
+    // FEAT-GRASS
+    struct Grass {
+        bool on = true;
+        float distance = 2500.0f;
+        float density = 1.0f;
+    } grass;
+
     float sunDir[3] = {0.0f, 1.0f, 0.0f};
     float sunColor[3] = {1.0f, 1.0f, 1.0f};
     float ambient[3] = {0.2f, 0.2f, 0.2f};
@@ -170,3 +203,31 @@ enum RdFsrEvent { kRdFsrHook, kRdFsrSkipNoRender, kRdFsrSkipMotion, kRdFsrSkipRe
                   kRdFsrSkipMatrices, kRdFsrEventCount };
 void ps2xFsrVkCount(RdFsrEvent);
 void ps2xFsrVkMark(const char *step); // string literals only
+
+// FEAT-PERFHUD
+struct RdPerfHudData
+{
+    bool enabled = false;
+    float fps = 0.0f;
+    float avgMs = 0.0f;
+    float worstMs = 0.0f;
+    float low1Fps = 0.0f;
+    bool hasGameFps = false;
+    float gameFps = 0.0f;
+    bool gpuValid = false;
+    bool gpuNa = false;
+    float gpuFrameMs = 0.0f;
+    float gpuFxMs = 0.0f;
+    float gpuBloomMs = 0.0f;
+    float gpuShadowMs = 0.0f;
+    float frameTimesMs[200] = {};
+    int frameTimeCount = 0;
+    int lampCount = 0;
+    int beamCount = 0;
+    int puffCount = 0;
+    int grassBladesDrawn = 0; // FEAT-GRASS
+};
+bool ps2xPerfHudEnabled();
+void ps2xPerfHudToggle();
+void ps2xPerfHudGet(RdPerfHudData &out);
+void ps2xPerfHudSetGrassBlades(int n); // FEAT-GRASS

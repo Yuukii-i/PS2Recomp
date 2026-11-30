@@ -113,6 +113,31 @@ static const FieldAccessor kFields[] = {
     SETTING_FIELD("sun.dir", ValueType::Float3, sunDir),
     SETTING_FIELD("sun.color", ValueType::Float3, sunColor),
     SETTING_FIELD("ambient", ValueType::Float3, ambient),
+
+    // FEAT-NIGHT: world light
+    SETTING_FIELD("world.brightness", ValueType::Float, world.brightness),
+    SETTING_FIELD("world.tint", ValueType::Float3, world.tint),
+    SETTING_FIELD("world.sky", ValueType::Float, world.sky),
+
+    // FEAT-MIST: painted fog
+    SETTING_FIELD("mist.on", ValueType::Bool, mist.on),
+    SETTING_FIELD("mist.wisp", ValueType::Float, mist.wisp),
+    SETTING_FIELD("mist.speed", ValueType::Float, mist.speed),
+    SETTING_FIELD("mist.angle", ValueType::Float, mist.angle),
+    SETTING_FIELD("mist.breath", ValueType::Float, mist.breath),
+    SETTING_FIELD("mist.steps", ValueType::Float, mist.steps),
+
+    // FEAT-FORM: surface-direction shading
+    SETTING_FIELD("form.strength", ValueType::Float, form.strength),
+    SETTING_FIELD("form.smooth", ValueType::Float, form.smooth),
+    SETTING_FIELD("form.skycolor", ValueType::Float3, form.skyColor),
+    SETTING_FIELD("form.groundcolor", ValueType::Float3, form.groundColor),
+    SETTING_FIELD("form.sun", ValueType::Float, form.sun),
+
+    // FEAT-GRASS: painted grass
+    SETTING_FIELD("grass.on", ValueType::Bool, grass.on),
+    SETTING_FIELD("grass.distance", ValueType::Float, grass.distance),
+    SETTING_FIELD("grass.density", ValueType::Float, grass.density),
 };
 
 #undef SETTING_FIELD

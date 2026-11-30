@@ -1,0 +1,41 @@
+#pragma once
+// FEAT-GRASS
+#include "rd_lamps.h"
+#include "rd_scenery.h"
+
+#include <cstdint>
+#include <memory>
+#include <vector>
+
+constexpr uint32_t kRdMaxGrassBlades = 200000u;
+
+struct RdGrassBlade
+{
+    float posH[4];     // xyz = world pos, w = height
+    float normYaw[4];  // xyz = surface normal, w = yaw (radians)
+    float colorBend[4];// rgb = color, w = bend
+    float phasePad[4]; // x = phase, yzw = 0
+};
+
+struct RdGrassBatch
+{
+    float center[3] = {0.0f, 0.0f, 0.0f};
+    float radius = 0.0f;
+    uint32_t firstBlade = 0;
+    uint32_t bladeCount = 0;
+};
+
+struct RdGrassField
+{
+    std::vector<RdGrassBlade> blades;
+    std::vector<RdGrassBatch> batches;
+    uint64_t version = 0;
+};
+
+// Rebuilds CPU blades only when strokes, scenery, or density multiplier change.
+void ps2xGrassBuildIfNeeded(const std::vector<RdGrassStroke> &strokes,
+                            uint64_t grassGen,
+                            float densityMul,
+                            const std::shared_ptr<const RdScenery> &scn,
+                            uint64_t scnGen,
+                            const RdGrassField *&outField);

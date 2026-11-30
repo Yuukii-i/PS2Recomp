@@ -3,6 +3,7 @@
 #include "rd_gfx_vk.h"
 #include "rd_enhance.h" // FEAT-ENH1
 #include "rd_lamps.h" // FEAT-LAMP
+#include "rd_grass.h" // FEAT-GRASS
 #include "rd_scenery.h" // FEAT-SCN2
 #include "../dev/free_cam.h" // FEAT-LAMP
 
@@ -22,6 +23,7 @@
 #include <vulkan/vulkan.h>
 
 #include <algorithm>
+#include <atomic> // FEAT-PERFHUD
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -868,10 +870,316 @@ void enhanceDestroyTargets(); // FEAT-ENH1 (rd_enhance_vk.inc)
 void sceneryDestroy(); // FEAT-SCN2 (rd_scenery_vk.inc)
 void enhanceVerifyCollect(uint32_t frameIdx); // PROBE-ENH1
 
+enum PerfTsSlot // FEAT-PERFHUD
+{
+    kPerfTsFrame0 = 0,
+    kPerfTsFrame1 = 1,
+    kPerfTsFx0 = 2,
+    kPerfTsFx1 = 3,
+    kPerfTsBloom0 = 4,
+    kPerfTsBloom1 = 5,
+    kPerfTsShadow0 = 6,
+    kPerfTsShadow1 = 7,
+    kPerfTsCount = 8
+};
+
+struct PerfHudState // FEAT-PERFHUD
+{
+    std::atomic<bool> enabled{[]() {
+        const char *e = std::getenv("PS2X_PERFHUD");
+        return e && (e[0] == '1' || std::strcmp(e, "true") == 0);
+    }()};
+    std::mutex mtx;
+    bool queriesInit = false;
+    bool gpuNa = false;
+    float timestampPeriod = 0.0f;
+    uint64_t tsMask = 0;
+    std::vector<VkQueryPool> pools;
+    std::vector<bool> frameWritten;
+    bool curFrameActive = false;
+
+    struct PresentSample
+    {
+        double tSec = 0.0;
+        float dtMs = 0.0f;
+        bool had3d = false;
+    };
+    static constexpr int kMaxHist = 512;
+    PresentSample hist[kMaxHist]{};
+    int histHead = 0;
+    int histCount = 0;
+
+    bool hasLastPresent = false;
+    std::chrono::steady_clock::time_point lastPresentTp{};
+    std::chrono::steady_clock::time_point t0{};
+    std::chrono::steady_clock::time_point lastStatsTp{};
+    std::chrono::steady_clock::time_point lastLogTp{};
+    bool hasStatsTp = false;
+    bool hasLogTp = false;
+
+    float lastGpuFrameMs = 0.0f;
+    float lastGpuFxMs = 0.0f;
+    float lastGpuBloomMs = 0.0f;
+    float lastGpuShadowMs = 0.0f;
+    bool lastGpuValid = false;
+    int lastGrassBlades = 0; // FEAT-GRASS
+
+    RdPerfHudData published{};
+} s_perf;
+
+void perfHudDestroyQueries() // FEAT-PERFHUD
+{
+    if (s_vk.device != VK_NULL_HANDLE)
+    {
+        for (VkQueryPool p : s_perf.pools)
+        {
+            if (p != VK_NULL_HANDLE)
+                vkDestroyQueryPool(s_vk.device, p, nullptr);
+        }
+    }
+    s_perf.pools.clear();
+    s_perf.frameWritten.clear();
+    s_perf.queriesInit = false;
+    s_perf.curFrameActive = false;
+}
+
+bool perfHudEnsureQueries() // FEAT-PERFHUD
+{
+    if (s_perf.queriesInit)
+        return !s_perf.gpuNa;
+    s_perf.queriesInit = true;
+    if (s_vk.device == VK_NULL_HANDLE || s_vk.physicalDevice == VK_NULL_HANDLE)
+    {
+        s_perf.gpuNa = true;
+        return false;
+    }
+    VkPhysicalDeviceProperties props{};
+    vkGetPhysicalDeviceProperties(s_vk.physicalDevice, &props);
+    uint32_t qfCount = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(s_vk.physicalDevice, &qfCount, nullptr);
+    std::vector<VkQueueFamilyProperties> qfs(qfCount);
+    if (qfCount > 0)
+        vkGetPhysicalDeviceQueueFamilyProperties(s_vk.physicalDevice, &qfCount, qfs.data());
+    const uint32_t qf = ps2xSdlVkQueueFamily();
+    const uint32_t validBits = (qf < qfCount) ? qfs[qf].timestampValidBits : 0u;
+    if (validBits == 0u || props.limits.timestampPeriod <= 0.0f)
+    {
+        s_perf.gpuNa = true;
+        return false;
+    }
+    s_perf.gpuNa = false;
+    s_perf.timestampPeriod = props.limits.timestampPeriod;
+    s_perf.tsMask = (validBits >= 64u) ? ~0ULL : ((1ULL << validBits) - 1ULL);
+    s_perf.pools.assign(s_vk.framesInFlight, VK_NULL_HANDLE);
+    s_perf.frameWritten.assign(s_vk.framesInFlight, false);
+    for (uint32_t i = 0; i < s_vk.framesInFlight; ++i)
+    {
+        VkQueryPoolCreateInfo qci{};
+        qci.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+        qci.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        qci.queryCount = kPerfTsCount;
+        if (vkCreateQueryPool(s_vk.device, &qci, nullptr, &s_perf.pools[i]) != VK_SUCCESS)
+        {
+            perfHudDestroyQueries();
+            s_perf.gpuNa = true;
+            s_perf.queriesInit = true;
+            return false;
+        }
+    }
+    return true;
+}
+
+void perfHudBeginFrame(uint32_t frameIdx, VkCommandBuffer cmd) // FEAT-PERFHUD
+{
+    s_perf.curFrameActive = false;
+    if (!s_perf.enabled.load(std::memory_order_relaxed))
+        return;
+    if (!perfHudEnsureQueries() || frameIdx >= s_perf.pools.size() || s_perf.pools[frameIdx] == VK_NULL_HANDLE)
+        return;
+
+    if (s_perf.frameWritten[frameIdx])
+    {
+        uint64_t raw[kPerfTsCount][2]{};
+        const VkResult res = vkGetQueryPoolResults(
+            s_vk.device, s_perf.pools[frameIdx], 0, kPerfTsCount,
+            sizeof(raw), raw, sizeof(uint64_t) * 2u,
+            VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+        if (res == VK_SUCCESS || res == VK_NOT_READY)
+        {
+            auto pairMs = [&](int a, int b, bool &ok) -> float {
+                if (raw[a][1] == 0 || raw[b][1] == 0)
+                {
+                    ok = false;
+                    return 0.0f;
+                }
+                ok = true;
+                const uint64_t delta = (raw[b][0] - raw[a][0]) & s_perf.tsMask;
+                return static_cast<float>(static_cast<double>(delta) * static_cast<double>(s_perf.timestampPeriod) * 1e-6);
+            };
+            bool frameOk = false, fxOk = false, bloomOk = false, shadowOk = false;
+            const float frameMs = pairMs(kPerfTsFrame0, kPerfTsFrame1, frameOk);
+            const float fxMs = pairMs(kPerfTsFx0, kPerfTsFx1, fxOk);
+            const float bloomMs = pairMs(kPerfTsBloom0, kPerfTsBloom1, bloomOk);
+            const float shadowMs = pairMs(kPerfTsShadow0, kPerfTsShadow1, shadowOk);
+            if (frameOk)
+            {
+                std::lock_guard<std::mutex> lock(s_perf.mtx);
+                s_perf.lastGpuFrameMs = frameMs;
+                s_perf.lastGpuFxMs = fxOk ? fxMs : 0.0f;
+                s_perf.lastGpuBloomMs = bloomOk ? bloomMs : 0.0f;
+                s_perf.lastGpuShadowMs = shadowOk ? shadowMs : 0.0f;
+                s_perf.lastGpuValid = true;
+            }
+        }
+    }
+
+    vkCmdResetQueryPool(cmd, s_perf.pools[frameIdx], 0, kPerfTsCount);
+    vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s_perf.pools[frameIdx], kPerfTsFrame0);
+    s_perf.frameWritten[frameIdx] = true;
+    s_perf.curFrameActive = true;
+}
+
+void perfHudWriteTimestamp(VkPipelineStageFlagBits stage, PerfTsSlot slot) // FEAT-PERFHUD
+{
+    if (!s_perf.curFrameActive || s_vk.curFrame >= s_perf.pools.size())
+        return;
+    VkQueryPool pool = s_perf.pools[s_vk.curFrame];
+    if (pool != VK_NULL_HANDLE)
+        vkCmdWriteTimestamp(s_vk.cmd, stage, pool, static_cast<uint32_t>(slot));
+}
+
+void perfHudEndFrame(bool had3d) // FEAT-PERFHUD
+{
+    if (s_perf.curFrameActive)
+    {
+        perfHudWriteTimestamp(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, kPerfTsFrame1);
+        s_perf.curFrameActive = false;
+    }
+    if (!s_perf.enabled.load(std::memory_order_relaxed))
+    {
+        s_perf.hasLastPresent = false;
+        s_perf.hasStatsTp = false;
+        s_perf.hasLogTp = false;
+        return;
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+    if (!s_perf.hasLastPresent)
+    {
+        s_perf.t0 = now;
+        s_perf.lastPresentTp = now;
+        s_perf.hasLastPresent = true;
+        s_perf.lastStatsTp = now;
+        s_perf.hasStatsTp = true;
+        s_perf.lastLogTp = now;
+        s_perf.hasLogTp = true;
+        return;
+    }
+    const float dtMs = static_cast<float>(std::chrono::duration<double, std::milli>(now - s_perf.lastPresentTp).count());
+    const double tSec = std::chrono::duration<double>(now - s_perf.t0).count();
+    s_perf.lastPresentTp = now;
+
+    s_perf.hist[s_perf.histHead] = {tSec, dtMs, had3d};
+    s_perf.histHead = (s_perf.histHead + 1) % PerfHudState::kMaxHist;
+    if (s_perf.histCount < PerfHudState::kMaxHist)
+        ++s_perf.histCount;
+
+    const double sinceStats = std::chrono::duration<double>(now - s_perf.lastStatsTp).count();
+    if (!s_perf.hasStatsTp || sinceStats >= 0.25)
+    {
+        s_perf.lastStatsTp = now;
+        s_perf.hasStatsTp = true;
+
+        std::vector<float> winDt;
+        winDt.reserve(static_cast<size_t>(s_perf.histCount));
+        double sumDt = 0.0;
+        float worstDt = 0.0f;
+        int gameFrames = 0;
+        double minT = tSec;
+
+        const int oldest = (s_perf.histHead - s_perf.histCount + PerfHudState::kMaxHist) % PerfHudState::kMaxHist;
+        for (int i = 0; i < s_perf.histCount; ++i)
+        {
+            const auto &smp = s_perf.hist[(oldest + i) % PerfHudState::kMaxHist];
+            if (tSec - smp.tSec <= 2.0)
+            {
+                winDt.push_back(smp.dtMs);
+                sumDt += smp.dtMs;
+                if (smp.dtMs > worstDt)
+                    worstDt = smp.dtMs;
+                if (smp.had3d)
+                    ++gameFrames;
+                if (smp.tSec < minT)
+                    minT = smp.tSec;
+            }
+        }
+
+        RdPerfHudData next{};
+        next.enabled = true;
+        if (!winDt.empty())
+        {
+            next.avgMs = static_cast<float>(sumDt / static_cast<double>(winDt.size()));
+            next.fps = (next.avgMs > 1e-4f) ? (1000.0f / next.avgMs) : 0.0f;
+            next.worstMs = worstDt;
+            std::sort(winDt.begin(), winDt.end(), std::greater<float>());
+            const size_t kLow = std::max<size_t>(1u, winDt.size() / 100u);
+            double lowSum = 0.0;
+            for (size_t i = 0; i < kLow; ++i)
+                lowSum += winDt[i];
+            const float lowAvgMs = static_cast<float>(lowSum / static_cast<double>(kLow));
+            next.low1Fps = (lowAvgMs > 1e-4f) ? (1000.0f / lowAvgMs) : 0.0f;
+            const double spanSec = std::max(tSec - minT, static_cast<double>(next.avgMs) * 1e-3);
+            next.hasGameFps = true;
+            next.gameFps = (spanSec > 1e-4) ? static_cast<float>(static_cast<double>(gameFrames) / spanSec) : 0.0f;
+        }
+
+        const int graphN = std::min(s_perf.histCount, 200);
+        next.frameTimeCount = graphN;
+        const int gStart = (s_perf.histHead - graphN + PerfHudState::kMaxHist) % PerfHudState::kMaxHist;
+        for (int i = 0; i < graphN; ++i)
+            next.frameTimesMs[i] = s_perf.hist[(gStart + i) % PerfHudState::kMaxHist].dtMs;
+
+        const RdLampSnapshot lampSnap = ps2xLampsSnapshot();
+        next.lampCount = static_cast<int>(lampSnap.lamps.size());
+        next.beamCount = static_cast<int>(lampSnap.beams.size());
+        next.puffCount = static_cast<int>(lampSnap.puffs.size());
+
+        {
+            std::lock_guard<std::mutex> lock(s_perf.mtx);
+            next.gpuNa = s_perf.gpuNa;
+            next.gpuValid = !s_perf.gpuNa && s_perf.lastGpuValid;
+            next.gpuFrameMs = s_perf.lastGpuFrameMs;
+            next.gpuFxMs = s_perf.lastGpuFxMs;
+            next.gpuBloomMs = s_perf.lastGpuBloomMs;
+            next.gpuShadowMs = s_perf.lastGpuShadowMs;
+            next.grassBladesDrawn = s_perf.lastGrassBlades; // FEAT-GRASS
+            s_perf.published = next;
+        }
+
+        const double sinceLog = std::chrono::duration<double>(now - s_perf.lastLogTp).count();
+        if (!s_perf.hasLogTp || sinceLog >= 5.0)
+        {
+            s_perf.lastLogTp = now;
+            s_perf.hasLogTp = true;
+            if (next.gpuValid)
+            {
+                ps2xSafeLog("[perfhud] fps=%.1f worst=%.2f gpu=%.2f fx=%.2f bloom=%.2f shadow=%.2f\n",
+                            next.fps, next.worstMs, next.gpuFrameMs, next.gpuFxMs, next.gpuBloomMs, next.gpuShadowMs);
+            }
+            else
+            {
+                ps2xSafeLog("[perfhud] fps=%.1f worst=%.2f gpu=n/a fx=n/a bloom=n/a shadow=n/a\n",
+                            next.fps, next.worstMs);
+            }
+        }
+    }
+}
+
 void destroyTargets()
 {
     if (s_vk.device == VK_NULL_HANDLE)
         return;
+    perfHudDestroyQueries(); // FEAT-PERFHUD
     enhanceDestroyTargets(); // FEAT-ENH1
     sceneryDestroy(); // FEAT-SCN2
     if (s_vk.colorView != VK_NULL_HANDLE)
@@ -2232,6 +2540,7 @@ void beginFrame()
     }
 
     enhanceVerifyCollect(frameIdx); // PROBE-ENH1: this slot's fence has completed
+    perfHudBeginFrame(frameIdx, cmd); // FEAT-PERFHUD
 
     s_vk.cmd = cmd;
     s_vk.swapImage = swapImg;
@@ -2410,6 +2719,7 @@ void endFrame()
                  VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                  fsrSwap ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
 
+    perfHudEndFrame(s_vk.enh3dCount > 0u); // FEAT-PERFHUD
     ps2xSdlVkEndRdFrame();
     s_vk.frameActive = false;
 
@@ -4174,6 +4484,30 @@ bool ps2xRdSunLastDir(float outDir[3], float outCam[3]) // FEAT-LIGHT1
     if (!rdgfx_vk::active())
         return false;
     return rdgfx_vk::sunGetLastDir(outDir, outCam);
+}
+
+bool ps2xPerfHudEnabled() // FEAT-PERFHUD
+{
+    return rdgfx_vk::s_perf.enabled.load(std::memory_order_relaxed);
+}
+
+void ps2xPerfHudToggle() // FEAT-PERFHUD
+{
+    const bool next = !rdgfx_vk::s_perf.enabled.load(std::memory_order_relaxed);
+    rdgfx_vk::s_perf.enabled.store(next, std::memory_order_relaxed);
+    ps2xSafeLog("[perfhud] %s\n", next ? "on" : "off");
+}
+
+void ps2xPerfHudGet(RdPerfHudData &out) // FEAT-PERFHUD
+{
+    std::lock_guard<std::mutex> lock(rdgfx_vk::s_perf.mtx);
+    out = rdgfx_vk::s_perf.published;
+    out.enabled = rdgfx_vk::s_perf.enabled.load(std::memory_order_relaxed);
+}
+
+void ps2xPerfHudSetGrassBlades(int n) // FEAT-GRASS
+{
+    rdgfx_vk::s_perf.lastGrassBlades = n;
 }
 
 #endif // PS2X_HAS_SDL3

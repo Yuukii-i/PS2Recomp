@@ -99,6 +99,8 @@ namespace
         bool active = false;
         bool shouldClose = false;
         bool framebufferResized = false;
+        std::atomic<int32_t> presentDstX{0}, presentDstY{0}, presentDstW{0}, presentDstH{0}; // FEAT-PICK
+        std::atomic<uint32_t> presentSwapW{0}, presentSwapH{0}; // FEAT-PICK
 
         SDL_Window *window = nullptr;
         SDL_Gamepad *gamepad = nullptr;
@@ -1512,12 +1514,56 @@ namespace // FIX-RDG4Q
                 {
                     ps2xFreeCamToggle();
                 }
+                if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat && ev.key.scancode == SDL_SCANCODE_F3 && !ps2xSdlImGuiWantsKeyboard()) // FEAT-PERFHUD
+                {
+                    ps2xPerfHudToggle();
+                }
                 if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat && ev.key.scancode == SDL_SCANCODE_L &&
                     !ps2xSdlImGuiWantsKeyboard() && ps2xFreeCamActive()) // FEAT-LAMP
                 {
                     const Ps2FreeCamInfo fc = ps2xFreeCamGetInfo();
                     if (fc.active)
                         ps2xLampsAddAt(fc.pos);
+                }
+                if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat && ev.key.scancode == SDL_SCANCODE_B &&
+                    !ps2xSdlImGuiWantsKeyboard() && ps2xFreeCamActive()) // FEAT-BEAM
+                {
+                    const Ps2FreeCamInfo fc = ps2xFreeCamGetInfo();
+                    if (fc.active)
+                        ps2xBeamsAddAt(fc.pos, fc.fwd);
+                }
+                if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat && ev.key.scancode == SDL_SCANCODE_G &&
+                    !ps2xSdlImGuiWantsKeyboard() && ps2xFreeCamActive()) // FEAT-MIST
+                {
+                    ps2xMistBrushToggle();
+                }
+                if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat && ev.key.scancode == SDL_SCANCODE_H &&
+                    !ps2xSdlImGuiWantsKeyboard() && ps2xFreeCamActive()) // FEAT-GRASS
+                {
+                    ps2xGrassBrushToggle();
+                }
+                if (ev.type == SDL_EVENT_KEY_DOWN && !ps2xSdlImGuiWantsKeyboard() &&
+                    ps2xFreeCamActive() && (ps2xMistBrushActive() || ps2xGrassBrushActive())) // FEAT-MIST FEAT-GRASS
+                {
+                    if (ev.key.scancode == SDL_SCANCODE_LEFTBRACKET)
+                    {
+                        if (ps2xGrassBrushActive()) ps2xGrassBrushScaleRadius(1.0f / 1.25f);
+                        else ps2xMistBrushScaleRadius(1.0f / 1.25f);
+                    }
+                    else if (ev.key.scancode == SDL_SCANCODE_RIGHTBRACKET)
+                    {
+                        if (ps2xGrassBrushActive()) ps2xGrassBrushScaleRadius(1.25f);
+                        else ps2xMistBrushScaleRadius(1.25f);
+                    }
+                }
+                if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat &&
+                    !ps2xSdlImGuiWantsKeyboard() && ps2xFreeCamActive() &&
+                    (ev.key.mod & SDL_KMOD_CTRL) != 0) // FEAT-UNDO
+                {
+                    if (ev.key.scancode == SDL_SCANCODE_Z)
+                        ps2xLampsUndo();
+                    else if (ev.key.scancode == SDL_SCANCODE_Y)
+                        ps2xLampsRedo();
                 }
                 if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat) // PROBE-AN1b
                 {
@@ -1532,6 +1578,14 @@ namespace // FIX-RDG4Q
                     const bool down = (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN);
                     if (!down || !ps2xSdlImGuiWantsMouse())
                         ps2xFreeCamSetRmb(down);
+                }
+                else if (ev.button.button == SDL_BUTTON_LEFT) // FEAT-PICK
+                {
+                    const bool down = (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN);
+                    if (!down)
+                        ps2xLampsPushMouseButton(false);
+                    else if (ps2xFreeCamActive() && !ps2xFreeCamWantsRelativeMouse() && !ps2xSdlImGuiWantsMouse())
+                        ps2xLampsPushMouseButton(true);
                 }
                 break;
             case SDL_EVENT_MOUSE_MOTION: // FEAT-FREECAM
@@ -1594,6 +1648,40 @@ namespace // FIX-RDG4Q
             {
                 SDL_SetWindowRelativeMouseMode(g_sdl.window, wantRel);
                 s_fcRelMouse = wantRel;
+                if (!wantRel)
+                    SDL_ShowCursor(); // FEAT-PICK
+            }
+            if (ps2xFreeCamActive() && !wantRel && !ps2xSdlImGuiWantsMouse() && g_sdl.window) // FEAT-PICK
+            {
+                const bool ctrl = (g_sdl.keys[SDL_SCANCODE_LCTRL].load(std::memory_order_relaxed) ||
+                                   g_sdl.keys[SDL_SCANCODE_RCTRL].load(std::memory_order_relaxed)) &&
+                                  !ps2xSdlImGuiWantsKeyboard(); // FEAT-MIST
+                ps2xMistSetCtrl(ctrl); // FEAT-MIST
+                SDL_ShowCursor();
+                const int32_t dstW = g_sdl.presentDstW.load(std::memory_order_relaxed);
+                const int32_t dstH = g_sdl.presentDstH.load(std::memory_order_relaxed);
+                const uint32_t swapW = g_sdl.presentSwapW.load(std::memory_order_relaxed);
+                const uint32_t swapH = g_sdl.presentSwapH.load(std::memory_order_relaxed);
+                int winW = 0, winH = 0;
+                SDL_GetWindowSize(g_sdl.window, &winW, &winH);
+                if (dstW > 0 && dstH > 0 && winW > 0 && winH > 0 && swapW > 0 && swapH > 0)
+                {
+                    float mx = 0.0f, my = 0.0f;
+                    SDL_GetMouseState(&mx, &my);
+                    const float px = mx * (static_cast<float>(swapW) / static_cast<float>(winW));
+                    const float py = my * (static_cast<float>(swapH) / static_cast<float>(winH));
+                    const float u = (px - static_cast<float>(g_sdl.presentDstX.load(std::memory_order_relaxed))) / static_cast<float>(dstW);
+                    const float v = (py - static_cast<float>(g_sdl.presentDstY.load(std::memory_order_relaxed))) / static_cast<float>(dstH);
+                    ps2xLampsSetPointer(u >= 0.0f && u <= 1.0f && v >= 0.0f && v <= 1.0f, u, v);
+                }
+                else
+                {
+                    ps2xLampsSetPointer(false, 0.0f, 0.0f);
+                }
+            }
+            else
+            {
+                ps2xLampsSetPointer(false, 0.0f, 0.0f);
             }
         }
     }
@@ -1866,6 +1954,12 @@ void ps2xSdlPresent()
         const int32_t dstH = static_cast<int32_t>(dstHeight); // FIX-P2
         const int32_t dstX = (static_cast<int32_t>(screenWidth) - dstW) / 2; // FIX-P2
         const int32_t dstY = (static_cast<int32_t>(screenHeight) - dstH) / 2; // FIX-P2
+        g_sdl.presentDstX.store(dstX, std::memory_order_relaxed); // FEAT-PICK
+        g_sdl.presentDstY.store(dstY, std::memory_order_relaxed); // FEAT-PICK
+        g_sdl.presentDstW.store(dstW, std::memory_order_relaxed); // FEAT-PICK
+        g_sdl.presentDstH.store(dstH, std::memory_order_relaxed); // FEAT-PICK
+        g_sdl.presentSwapW.store(g_sdl.swapchainExtent.width, std::memory_order_relaxed); // FEAT-PICK
+        g_sdl.presentSwapH.store(g_sdl.swapchainExtent.height, std::memory_order_relaxed); // FEAT-PICK
 
         VkImageBlit blit{};
         blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};

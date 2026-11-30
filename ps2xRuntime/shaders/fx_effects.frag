@@ -51,6 +51,23 @@ layout(std140, set = 0, binding = 6) uniform Settings {
     vec4 uLampInfo;         // FEAT-LAMP: x = count, y = markers (0/1), z = selected
     vec4 uLampPosRadius[32];// FEAT-LAMP: xyz = pos, w = radius
     vec4 uLampColor[32];    // FEAT-LAMP: rgb = color, w = intensity
+    vec4 uWorldTint;        // FEAT-NIGHT: rgb = tint, w = brightness
+    vec4 uWorldExtra;       // FEAT-NIGHT: x = sky
+    vec4 uLampPreview;      // FEAT-PICK: xyz = place point, w = valid
+    vec4 uBeamInfo;         // FEAT-BEAM: x = count, y = selected
+    vec4 uBeamPosLen[16];   // FEAT-BEAM: xyz = pos, w = length
+    vec4 uBeamDirWidth[16]; // FEAT-BEAM: xyz = dir, w = width
+    vec4 uBeamColor[16];    // FEAT-BEAM: rgb = color, w = intensity
+    vec4 uBeamExtra[16];    // FEAT-BEAM: x = spread
+    vec4 uMistInfo;         // FEAT-MIST: x = count, y = time s, z = wisp, w = steps
+    vec4 uMistDrift;        // FEAT-MIST: xyz = velocity, w = breath
+    vec4 uMistPosR[128];    // FEAT-MIST: xyz = pos, w = radius
+    vec4 uMistColH[128];    // FEAT-MIST: rgb = color, w = height
+    vec4 uMistDens[32];     // FEAT-MIST: 4 densities per vec4
+    vec4 uLampGlow[32];     // FEAT-GLOW: x = glow, y = glowSize
+    vec4 uFormSky;          // FEAT-FORM: rgb = skycolor, w = strength
+    vec4 uFormGround;       // FEAT-FORM: rgb = groundcolor, w = smooth
+    vec4 uFormExtra;        // FEAT-FORM: x = sun
 };
 
 layout(set = 0, binding = 7) uniform sampler2DShadow uSunMap; // FEAT-SCN4
@@ -149,9 +166,61 @@ vec3 normalAt(Surface s, vec2 p)
     return dot(n, toCam) < 0.0 ? -n : n;
 }
 
+vec3 smoothNormal(Surface s, vec2 p, vec3 n) // FEAT-FORM
+{
+    const vec2 offs[8] = vec2[8](
+        vec2( 3.0,  0.0), vec2(-3.0,  0.0), vec2( 0.0,  3.0), vec2( 0.0, -3.0),
+        vec2( 5.0,  5.0), vec2(-5.0,  5.0), vec2( 5.0, -5.0), vec2(-5.0, -5.0)
+    );
+    vec3 sum = n;
+    for (int i = 0; i < 8; ++i)
+    {
+        vec2 q = p + offs[i];
+        if (!inRect(q))
+            continue;
+        Surface sk = surfaceAt(q);
+        if (sk.sky || abs(sk.dist - s.dist) > 0.02 * s.dist)
+            continue;
+        vec3 nk = normalAt(sk, q);
+        float w = pow(max(dot(nk, n), 0.0), 4.0);
+        sum += nk * w;
+    }
+    float len = length(sum);
+    return (len > 1e-6) ? (sum / len) : n;
+}
+
 float noiseAt(vec2 p) // fixed per pixel, so the pattern does not flicker
 {
     return fract(52.9829189 * fract(dot(floor(p), vec2(0.06711056, 0.00583715))));
+}
+
+float hash31(vec3 p) // FEAT-MIST
+{
+    p = fract(p * 0.1031);
+    p += dot(p, p.yzx + 33.33);
+    return fract((p.x + p.y) * p.z);
+}
+
+float valueNoise3(vec3 p) // FEAT-MIST
+{
+    vec3 i = floor(p);
+    vec3 f = fract(p);
+    vec3 u = f * f * (3.0 - 2.0 * f);
+    float n000 = hash31(i + vec3(0.0, 0.0, 0.0));
+    float n100 = hash31(i + vec3(1.0, 0.0, 0.0));
+    float n010 = hash31(i + vec3(0.0, 1.0, 0.0));
+    float n110 = hash31(i + vec3(1.0, 1.0, 0.0));
+    float n001 = hash31(i + vec3(0.0, 0.0, 1.0));
+    float n101 = hash31(i + vec3(1.0, 0.0, 1.0));
+    float n011 = hash31(i + vec3(0.0, 1.0, 1.0));
+    float n111 = hash31(i + vec3(1.0, 1.0, 1.0));
+    return mix(mix(mix(n000, n100, u.x), mix(n010, n110, u.x), u.y),
+               mix(mix(n001, n101, u.x), mix(n011, n111, u.x), u.y), u.z);
+}
+
+float mistNoise(vec3 p) // FEAT-MIST: 2-octave 3D value noise
+{
+    return 0.65 * valueNoise3(p) + 0.35 * valueNoise3(p * 2.03 + vec3(13.7, 7.1, 29.3));
 }
 
 float ambientOcclusion(Surface s, vec3 n, vec2 p, float error)
@@ -530,7 +599,8 @@ void main()
         return;
     }
 
-    vec3 color = source.rgb;
+    vec3 worldFactor = uWorldTint.rgb * (s.sky ? uWorldExtra.x : uWorldTint.w); // FEAT-NIGHT
+    vec3 color = source.rgb * worldFactor;
     float shade = 1.0;
     float vShadow = 1.0; // FEAT-LIGHT1
     vec3 nSurf = vec3(0.0, 1.0, 0.0); // FEAT-LIGHT1
@@ -559,13 +629,27 @@ void main()
     }
 
     int lampCount = clamp(int(uLampInfo.x + 0.5), 0, 32); // FEAT-LAMP
-    if (!s.sky && lampCount > 0)
+    vec3 nUse = nSurf; // FEAT-FORM
+    if (!s.sky && (uFormSky.w > 0.0 || lampCount > 0)) // FEAT-FORM FEAT-LAMP
     {
         if (!hasNormal)
         {
             nSurf = normalAt(s, p);
             hasNormal = true;
         }
+        nUse = (uFormGround.w > 0.0) ? normalize(mix(nSurf, smoothNormal(s, p, nSurf), uFormGround.w)) : nSurf;
+    }
+
+    if (!s.sky && uFormSky.w > 0.0) // FEAT-FORM
+    {
+        vec3 hemi = mix(uFormGround.rgb, uFormSky.rgb, clamp(nUse.y * 0.5 + 0.5, 0.0, 1.0));
+        float ndlForm = (uSunDir.w > 0.5) ? dot(nUse, uSunDir.xyz) : 0.0;
+        float side = 1.0 + uFormExtra.x * (ndlForm * 0.5);
+        color *= mix(vec3(1.0), hemi * side, uFormSky.w);
+    }
+
+    if (!s.sky && lampCount > 0)
+    {
         vec3 lampSum = vec3(0.0);
         for (int i = 0; i < lampCount; ++i)
         {
@@ -577,7 +661,7 @@ void main()
                 float t = d / r;
                 float f = 1.0 - t * t;
                 f *= f;
-                float k = max(dot(nSurf, v / d), 0.0) * 0.8 + 0.2;
+                float k = max(dot(nUse, v / d), 0.0) * 0.8 + 0.2;
                 lampSum += source.rgb * uLampColor[i].rgb * uLampColor[i].w * f * k;
             }
         }
@@ -615,6 +699,82 @@ void main()
 
     float fog = uFogColor.a > 0.0 ? fogAmount(s) : 0.0;
     color = mix(color, fogCol, fog);
+
+    int puffCount = clamp(int(uMistInfo.x + 0.5), 0, 128); // FEAT-MIST: painted fog volumes
+    if (puffCount > 0)
+    {
+        float surfT = s.sky ? 1e6 : raySurfDist;
+        int mistSteps = clamp(int(uMistInfo.w + 0.5), 4, 16);
+        float mJitter = noiseAt(p);
+        float totalOd = 0.0;
+        vec3 mistColSum = vec3(0.0);
+        for (int i = 0; i < puffCount; ++i)
+        {
+            float dens = uMistDens[i >> 2][i & 3];
+            if (dens <= 0.0)
+                continue;
+            vec3 p0 = uMistPosR[i].xyz;
+            float rad = max(uMistPosR[i].w, 1.0);
+            float hgt = max(uMistColH[i].w, 1.0);
+            vec3 sScale = vec3(1.0, rad / hgt, 1.0);
+            vec3 roS = (uCamPos.xyz - p0) * sScale;
+            vec3 rdS = viewDir * sScale;
+            float aQ = dot(rdS, rdS);
+            float bQ = dot(roS, rdS);
+            float cQ = dot(roS, roS) - rad * rad;
+            float disc = bQ * bQ - aQ * cQ;
+            if (disc <= 0.0 || aQ <= 1e-12)
+                continue;
+            float sq = sqrt(disc);
+            float t0 = max(0.0, (-bQ - sq) / aQ);
+            float t1 = min(surfT, (-bQ + sq) / aQ);
+            if (t1 <= t0)
+                continue;
+
+            float segLen = t1 - t0;
+            float dtStep = segLen / float(mistSteps);
+            float puffOd = 0.0;
+            float breathMul = 1.0 + uMistDrift.w * sin(uMistInfo.y * 0.35 + float(i) * 1.7);
+            vec3 driftOff = uMistDrift.xyz * uMistInfo.y;
+            vec3 slowOff = vec3(uMistInfo.y * 0.04, uMistInfo.y * 0.025, -uMistInfo.y * 0.03);
+            for (int k = 0; k < mistSteps; ++k)
+            {
+                float tSample = t0 + (float(k) + mJitter) * dtStep;
+                vec3 wp = uCamPos.xyz + viewDir * tSample;
+                vec3 dS = (wp - p0) * sScale;
+                float r2 = clamp(dot(dS, dS) / (rad * rad), 0.0, 1.0);
+                float falloff = (1.0 - r2) * (1.0 - r2);
+                float n = mistNoise((wp - driftOff) / (rad * 0.6) + slowOff);
+                float wispTerm = mix(1.0, smoothstep(0.3, 0.7, n) * 2.0, uMistInfo.z);
+                float d = dens * falloff * wispTerm * breathMul;
+                puffOd += d * dtStep / 120.0;
+            }
+            if (puffOd > 0.0)
+            {
+                vec3 pCol = uMistColH[i].rgb;
+                vec3 midWp = uCamPos.xyz + viewDir * (0.5 * (t0 + t1));
+                for (int li = 0; li < lampCount; ++li)
+                {
+                    float lr = uLampPosRadius[li].w;
+                    float ld = length(uLampPosRadius[li].xyz - midWp);
+                    if (ld < lr && lr > 1e-5)
+                    {
+                        float lt = ld / lr;
+                        float lf = 1.0 - lt * lt;
+                        lf *= lf;
+                        pCol += uLampColor[li].rgb * uLampColor[li].w * lf;
+                    }
+                }
+                totalOd += puffOd;
+                mistColSum += pCol * puffOd;
+            }
+        }
+        if (totalOd > 0.0)
+        {
+            vec3 mistCol = (mistColSum / totalOd) * worldFactor;
+            color = mix(color, mistCol, 1.0 - exp(-totalOd));
+        }
+    }
 
     if (uRays.w > 0.0 && uRaysParam.x > 0.0 && uSunDir.w > 0.5 && (uScenery.x > 0.5 || uFarScenery.x > 0.5)) // FEAT-ATMO: shadow-map light rays
     {
@@ -663,12 +823,71 @@ void main()
     if (uShafts.y > 0.0)
         color += lightShafts(p);
 
+    int beamCount = clamp(int(uBeamInfo.x + 0.5), 0, 16); // FEAT-BEAM: analytic light beams
+    if (beamCount > 0)
+    {
+        float tMax = s.sky ? 1e6 : raySurfDist;
+        for (int i = 0; i < beamCount; ++i)
+        {
+            vec3 p0 = uBeamPosLen[i].xyz;
+            float bLen = max(uBeamPosLen[i].w, 1e-4);
+            vec3 bDir = uBeamDirWidth[i].xyz;
+            float bWidth = max(uBeamDirWidth[i].w, 1e-4);
+            float bSpread = max(uBeamExtra[i].x, 0.0);
+
+            vec3 r = uCamPos.xyz - p0;
+            float bDot = dot(viewDir, bDir);
+            float cDot = dot(viewDir, r);
+            float fDot = dot(bDir, r);
+            float denom = 1.0 - bDot * bDot;
+
+            float t = 0.0;
+            float sSeg = 0.0;
+            if (denom > 1e-5)
+                sSeg = (fDot - bDot * cDot) / denom;
+            else
+                sSeg = fDot;
+            sSeg = clamp(sSeg, 0.0, bLen);
+            t = max(0.0, dot(p0 + sSeg * bDir - uCamPos.xyz, viewDir));
+            if (t <= 0.0)
+                sSeg = clamp(fDot, 0.0, bLen);
+
+            vec3 pRay = uCamPos.xyz + t * viewDir;
+            vec3 pSeg = p0 + sSeg * bDir;
+            float d = length(pRay - pSeg);
+            float sNorm = sSeg / bLen;
+            float w = bWidth * (1.0 + bSpread * sNorm);
+            float across = exp(-(d / w) * (d / w) * 2.0);
+            float along = smoothstep(0.0, 0.1, sNorm) * (1.0 - smoothstep(0.6, 1.0, sNorm));
+            float hidden = 1.0 - smoothstep(-w, w, t - tMax);
+            color += uBeamColor[i].rgb * uBeamColor[i].w * across * along * hidden;
+        }
+    }
+
+    if (lampCount > 0) // FEAT-GLOW: lamp halos
+    {
+        for (int i = 0; i < lampCount; ++i)
+        {
+            float glow = uLampGlow[i].x;
+            if (glow <= 0.0)
+                continue;
+            float glowSize = max(uLampGlow[i].y, 1.0);
+            vec3 toLamp = uLampPosRadius[i].xyz - uCamPos.xyz;
+            float t = max(0.0, dot(toLamp, viewDir));
+            float d = length((uCamPos.xyz + viewDir * t) - uLampPosRadius[i].xyz);
+            float q = d / glowSize;
+            float halo = exp(-q * q) + 0.25 * exp(-d / (glowSize * 2.5));
+            float hidden = s.sky ? 1.0 : (1.0 - smoothstep(-glowSize, glowSize, t - raySurfDist));
+            color += uLampColor[i].rgb * uLampColor[i].w * glow * halo * hidden;
+        }
+    }
+
     // Only the picture's detail is blurred; the darkening and fog above stay.
     if (!s.sky && uDof.x > 0.0)
-        color += depthOfFieldDelta(s, p, source.rgb) * shade * (1.0 - fog);
+        color += depthOfFieldDelta(s, p, source.rgb) * worldFactor * shade * (1.0 - fog); // FEAT-NIGHT
 
     if (uBloom.x > 0.0)
-        color += bloomColor(p);
+        color += bloomColor(p) * worldFactor; // FEAT-NIGHT
 
     if (uGrade.x > 0.0)
         color = grading(color);
@@ -700,6 +919,48 @@ void main()
                     color = uLampColor[i].rgb;
                 else if (distPx <= rimR)
                     color = isSel ? vec3(1.0) : vec3(0.05);
+            }
+        }
+    }
+    if (uLampInfo.y > 0.5 && uLampPreview.w > 0.5) // FEAT-PICK: preview ring at place point
+    {
+        vec4 clipP = uClipFromWorld * vec4(uLampPreview.xyz, 1.0);
+        if (clipP.w > 0.0)
+        {
+            vec2 pp = (clipP.xy / clipP.w * 0.5 + 0.5) * uViewport.zw + uViewport.xy;
+            float dRing = abs(length(p - pp) - 7.0);
+            if (dRing <= 1.5)
+            {
+                if (uLampPreview.w > 2.5)
+                    color = vec3(1.0, 0.2, 0.2); // FEAT-MIST: erasing
+                else if (uLampPreview.w > 1.5)
+                    color = vec3(0.4, 0.9, 1.0); // FEAT-MIST: brush paint
+                else
+                    color = vec3(1.0, 0.9, 0.4); // FEAT-PICK: lamp
+            }
+        }
+    }
+    if (uLampInfo.y > 0.5 && beamCount > 0) // FEAT-BEAM: start & end markers
+    {
+        int selBeam = int(uBeamInfo.y + (uBeamInfo.y >= 0.0 ? 0.5 : -0.5));
+        for (int i = 0; i < beamCount; ++i)
+        {
+            bool isSel = (i == selBeam);
+            vec3 rimCol = isSel ? vec3(1.0) : vec3(0.05);
+            vec3 pts[2] = {uBeamPosLen[i].xyz, uBeamPosLen[i].xyz + uBeamDirWidth[i].xyz * uBeamPosLen[i].w};
+            float radii[2] = {isSel ? 4.5 : 3.5, isSel ? 2.8 : 2.0};
+            for (int k = 0; k < 2; ++k)
+            {
+                vec4 clipB = uClipFromWorld * vec4(pts[k], 1.0);
+                if (clipB.w > 0.0)
+                {
+                    vec2 bp = (clipB.xy / clipB.w * 0.5 + 0.5) * uViewport.zw + uViewport.xy;
+                    float distPx = length(p - bp);
+                    if (distPx <= radii[k])
+                        color = uBeamColor[i].rgb;
+                    else if (distPx <= radii[k] + 1.5)
+                        color = rimCol;
+                }
             }
         }
     }
