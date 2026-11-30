@@ -987,35 +987,64 @@ void main()
             vec3 bDir = uBeamDirWidth[i].xyz;
             float bWidth = max(uBeamDirWidth[i].w, 1e-4);
             float bSpread = max(uBeamExtra[i].x, 0.0);
+            bool isSunBeam = (uBeamExtra[i].y > 0.5); // FEAT-BEAMSUN
 
-            vec3 r = uCamPos.xyz - p0;
             float bDot = dot(viewDir, bDir);
-            float cDot = dot(viewDir, r);
-            float fDot = dot(bDir, r);
             float denom = 1.0 - bDot * bDot;
-
             float t = 0.0;
             float sSeg = 0.0;
-            if (denom > 1e-5)
-                sSeg = (fDot - bDot * cDot) / denom;
+            float distToTarget = 0.0;
+            vec3 pSeg = p0;
+
+            if (isSunBeam) // FEAT-BEAMSUN: closest-point math relative to Target for float precision
+            {
+                vec3 tgt = p0 + bDir * bLen;
+                vec3 rTgt = uCamPos.xyz - tgt;
+                float cDot = dot(viewDir, rTgt);
+                float fDotTgt = dot(-bDir, rTgt);
+                float bDotTgt = -bDot;
+                if (denom > 1e-5)
+                    distToTarget = (fDotTgt - bDotTgt * cDot) / denom;
+                else
+                    distToTarget = fDotTgt;
+                distToTarget = clamp(distToTarget, 0.0, bLen);
+                pSeg = tgt - distToTarget * bDir;
+                t = max(0.0, dot(pSeg - uCamPos.xyz, viewDir));
+                if (t <= 0.0)
+                {
+                    distToTarget = clamp(fDotTgt, 0.0, bLen);
+                    pSeg = tgt - distToTarget * bDir;
+                }
+            }
             else
-                sSeg = fDot;
-            sSeg = clamp(sSeg, 0.0, bLen);
-            t = max(0.0, dot(p0 + sSeg * bDir - uCamPos.xyz, viewDir));
-            if (t <= 0.0)
-                sSeg = clamp(fDot, 0.0, bLen);
+            {
+                vec3 r = uCamPos.xyz - p0;
+                float cDot = dot(viewDir, r);
+                float fDot = dot(bDir, r);
+                if (denom > 1e-5)
+                    sSeg = (fDot - bDot * cDot) / denom;
+                else
+                    sSeg = fDot;
+                sSeg = clamp(sSeg, 0.0, bLen);
+                t = max(0.0, dot(p0 + sSeg * bDir - uCamPos.xyz, viewDir));
+                if (t <= 0.0)
+                    sSeg = clamp(fDot, 0.0, bLen);
+                pSeg = p0 + sSeg * bDir;
+            }
 
             vec3 pRay = uCamPos.xyz + t * viewDir;
-            vec3 pSeg = p0 + sSeg * bDir;
             float d = length(pRay - pSeg);
             float sNorm = sSeg / bLen;
-            float w = bWidth * (1.0 + bSpread * sNorm);
+            float nearTgt = 1.0 - clamp(distToTarget / 600.0, 0.0, 1.0);
+            float w = isSunBeam ? (bWidth * (1.0 + bSpread * nearTgt)) : (bWidth * (1.0 + bSpread * sNorm));
             float across = exp(-(d / w) * (d / w) * 2.0);
-            float along = smoothstep(0.0, 0.1, sNorm) * (1.0 - smoothstep(0.6, 1.0, sNorm));
+            float along = isSunBeam
+                ? (smoothstep(0.0, 90.0, distToTarget) * exp(-distToTarget / 6000.0))
+                : (smoothstep(0.0, 0.1, sNorm) * (1.0 - smoothstep(0.6, 1.0, sNorm)));
             float hidden = 1.0 - smoothstep(-w, w, t - tMax);
             float beamVal = across * along;
 
-            if (rayAmt > 0.0) // FEAT-BEAMRAYS
+            if (rayAmt > 0.0) // FEAT-BEAMRAYS FEAT-BEAMSUN
             {
                 float seed = float(i) * 17.31;
                 vec3 cp = cross(bDir, viewDir);
@@ -1097,10 +1126,21 @@ void main()
                 float meanEst = mix(0.18, 0.42, raySoft);
                 float streak = pow(clamp((rawStreak - 0.12) / 0.88, 0.0, 1.0), sharp) / meanEst;
 
-                float rStart = 0.02 + 0.14 * rayStartN;
-                float rEnd = mix(0.55, 1.0, rayEndN);
-                float alongRay = smoothstep(0.0, rStart + 0.06, sNorm) * (1.0 - smoothstep(rEnd * 0.55, rEnd, sNorm));
-                alongRay *= 0.85 + 0.15 * sin(sNorm * 8.0 - shim * 2.2 + seed);
+                float alongRay = 0.0;
+                if (isSunBeam) // FEAT-BEAMSUN: uneven ray ends only near Target; gentle distance fade, no source fade
+                {
+                    float tgtFadeIn = smoothstep(0.0, 90.0 * (0.3 + 1.1 * rayStartN), distToTarget);
+                    float tgtEdge = mix(1.0, 1.0 - smoothstep(0.0, 120.0, 180.0 * (1.0 - rayEndN) - distToTarget), nearTgt);
+                    alongRay = tgtFadeIn * tgtEdge * exp(-distToTarget / 6000.0);
+                    alongRay *= 0.85 + 0.15 * sin(distToTarget * 0.013 - shim * 2.2 + seed);
+                }
+                else
+                {
+                    float rStart = 0.02 + 0.14 * rayStartN;
+                    float rEnd = mix(0.55, 1.0, rayEndN);
+                    alongRay = smoothstep(0.0, rStart + 0.06, sNorm) * (1.0 - smoothstep(rEnd * 0.55, rEnd, sNorm));
+                    alongRay *= 0.85 + 0.15 * sin(sNorm * 8.0 - shim * 2.2 + seed);
+                }
 
                 float envPow = mix(1.3, 0.9, raySoft);
                 float env = exp(-(d / w) * (d / w) * envPow) * (1.0 - smoothstep(1.25, 2.1, d / w));
@@ -1409,7 +1449,7 @@ void main()
             vec3 rimCol = isSel ? vec3(1.0) : vec3(0.05);
             vec3 pts[2] = {uBeamPosLen[i].xyz, uBeamPosLen[i].xyz + uBeamDirWidth[i].xyz * uBeamPosLen[i].w};
             float radii[2] = {isSel ? 4.5 : 3.5, isSel ? 2.8 : 2.0};
-            for (int k = 0; k < 2; ++k)
+            for (int k = (uBeamExtra[i].y > 0.5) ? 1 : 0; k < 2; ++k)
             {
                 vec4 clipB = uClipFromWorld * vec4(pts[k], 1.0);
                 if (clipB.w > 0.0)
@@ -1424,8 +1464,9 @@ void main()
             }
         }
     }
-    if (uLampInfo.y > 0.5 && uBeamDraftSrc.w > 0.5) // FEAT-BEAMDRAFT: draft beam outline, rings & handles
+    if (uLampInfo.y > 0.5 && uBeamDraftSrc.w > 0.5) // FEAT-BEAMDRAFT FEAT-BEAMSUN: draft beam outline, rings & handles
     {
+        bool isSunDraft = (uBeamDraftSrc.w > 1.5);
         vec3 src = uBeamDraftSrc.xyz;
         vec3 dst = uBeamDraftDst.xyz;
         vec3 dVec = dst - src;
@@ -1434,7 +1475,9 @@ void main()
         float bLen = max(uBeamDraftParam.x, 1.0);
         float bWidth = max(uBeamDraftParam.y, 1.0);
         float bSpread = max(uBeamDraftParam.z, 0.0);
-        vec3 beamEnd = src + dir * bLen;
+        vec3 visSrc = isSunDraft ? (dst - dir * min(bLen, 600.0)) : src;
+        vec3 beamEnd = isSunDraft ? dst : (src + dir * bLen);
+        float visLen = isSunDraft ? min(bLen, 600.0) : bLen;
 
         vec3 upRef = (abs(dir.y) < 0.99) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
         vec3 bRight = normalize(cross(upRef, dir));
@@ -1477,24 +1520,24 @@ void main()
             } \
         }
 
-        // Centre line Source -> Target
-        DRAW_DRAFT_SEG(src, dst, vec3(1.0, 0.95, 0.55), 1.6);
+        // Centre line Source -> Target (or 600 units above Target for sun draft)
+        DRAW_DRAFT_SEG(visSrc, dst, vec3(1.0, 0.95, 0.55), 1.6);
 
-        // 4 edge lines using beam lighting radius formula: bWidth * (1 + bSpread * sNorm)
+        // 4 edge lines using beam lighting radius formula
         float r0 = bWidth;
         float r1 = bWidth * (1.0 + bSpread);
         vec3 edgeCol = vec3(0.45, 0.88, 1.0);
-        DRAW_DRAFT_SEG(src + bRight * r0, beamEnd + bRight * r1, edgeCol, 1.3);
-        DRAW_DRAFT_SEG(src - bRight * r0, beamEnd - bRight * r1, edgeCol, 1.3);
-        DRAW_DRAFT_SEG(src + bUp * r0, beamEnd + bUp * r1, edgeCol, 1.3);
-        DRAW_DRAFT_SEG(src - bUp * r0, beamEnd - bUp * r1, edgeCol, 1.3);
+        DRAW_DRAFT_SEG(visSrc + bRight * r0, beamEnd + bRight * r1, edgeCol, 1.3);
+        DRAW_DRAFT_SEG(visSrc - bRight * r0, beamEnd - bRight * r1, edgeCol, 1.3);
+        DRAW_DRAFT_SEG(visSrc + bUp * r0, beamEnd + bUp * r1, edgeCol, 1.3);
+        DRAW_DRAFT_SEG(visSrc - bUp * r0, beamEnd - bUp * r1, edgeCol, 1.3);
 
         // Rings at start (0.0), middle (0.5), end (1.0)
         float ringT[3] = float[3](0.0, 0.5, 1.0);
         for (int ri = 0; ri < 3; ++ri)
         {
             float sn = ringT[ri];
-            vec3 rc = src + dir * (bLen * sn);
+            vec3 rc = visSrc + dir * (visLen * sn);
             float rr = bWidth * (1.0 + bSpread * sn);
             for (int si = 0; si < 16; ++si)
             {
@@ -1517,11 +1560,11 @@ void main()
                 color = mix(color, vec3(1.0, 0.95, 0.45), 0.95);
         }
 
-        // Source (0) and Target (1) handles
+        // Source (0) and Target (1) handles (hide Source in sun mode)
         int selHandle = int(uBeamDraftDst.w + 0.5);
         vec3 hPts[2] = {src, dst};
         vec3 hCols[2] = {vec3(1.0, 0.72, 0.25), vec3(0.30, 0.95, 1.0)};
-        for (int hi = 0; hi < 2; ++hi)
+        for (int hi = isSunDraft ? 1 : 0; hi < 2; ++hi)
         {
             vec4 clipH = uClipFromWorld * vec4(hPts[hi], 1.0);
             if (clipH.w > 0.0)

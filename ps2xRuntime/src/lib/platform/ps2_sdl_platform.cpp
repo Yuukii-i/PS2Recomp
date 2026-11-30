@@ -1542,12 +1542,14 @@ namespace // FIX-RDG4Q
                         ps2xBeamDraftStartFromCamera(fc.pos, fc.fwd);
                 }
                 if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat &&
-                    !ps2xSdlImGuiWantsKeyboard() && ps2xFreeCamActive() && ps2xBeamDraftActive()) // FEAT-BEAMDRAFT
+                    !ps2xSdlImGuiWantsKeyboard() && ps2xFreeCamActive() && ps2xBeamDraftActive()) // FEAT-BEAMDRAFT FEAT-BEAMSUN
                 {
                     if (ev.key.scancode == SDL_SCANCODE_RETURN || ev.key.scancode == SDL_SCANCODE_KP_ENTER)
                         ps2xBeamDraftConfirm();
                     else if (ev.key.scancode == SDL_SCANCODE_ESCAPE)
                         ps2xBeamDraftCancel();
+                    else if (ev.key.scancode == SDL_SCANCODE_U) // FEAT-BEAMSUN
+                        ps2xBeamDraftToggleFromSun();
                 }
                 if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat && ev.key.scancode == SDL_SCANCODE_G &&
                     !ps2xSdlImGuiWantsKeyboard() && ps2xFreeCamActive()) // FEAT-MIST

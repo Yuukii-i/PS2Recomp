@@ -14,6 +14,8 @@
 #include "Kernel/Stubs/MemoryCard.h"
 #include "Kernel/Stubs/Pad.h"
 
+extern void ps2xSafeLog(const char *fmt, ...); // FEAT-BEAMSUN
+
 #if defined(PS2X_ENABLE_DEBUG_UI) && !defined(PLATFORM_VITA)
 #include "imgui.h"
 #include "rlImGui.h"
@@ -2895,38 +2897,69 @@ namespace
                 ImGui::SameLine();
                 ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.2f, 1.0f), "unsaved");
             }
-            if (snap.beamDraft.active) // FEAT-BEAMDRAFT
+            if (snap.beamDraft.active) // FEAT-BEAMDRAFT FEAT-BEAMSUN
             {
                 RdBeamDraft d = snap.beamDraft;
                 bool dChanged = false;
+                static bool s_draftSunRefused = false;
+                const RdEnhanceSettings esSun = ps2xEnhanceSettings();
+                const float sunL = std::sqrt(esSun.sunDir[0] * esSun.sunDir[0] + esSun.sunDir[1] * esSun.sunDir[1] + esSun.sunDir[2] * esSun.sunDir[2]);
+                const bool sunAboveHorizon = (sunL > 1e-4f && (esSun.sunDir[1] / sunL) > 0.05f);
                 ImGui::SeparatorText(d.editIndex >= 0 ? "Editing beam in world" : "New beam draft");
+                bool fromSun = d.fromSun;
+                if (ImGui::Checkbox("From the sun (U)##beamDraftSun", &fromSun))
+                {
+                    if (!ps2xBeamDraftSetFromSun(fromSun))
+                        s_draftSunRefused = true;
+                    else
+                    {
+                        s_draftSunRefused = false;
+                        d.fromSun = fromSun;
+                        if (fromSun) d.selectedHandle = 1;
+                    }
+                }
+                if (s_draftSunRefused && !sunAboveHorizon)
+                {
+                    ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.3f, 1.0f), "Our sun is below the horizon.");
+                }
                 dChanged |= ImGui::ColorEdit3("Color##beamDraft", d.color, ImGuiColorEditFlags_Float);
                 dChanged |= ImGui::SliderFloat("Intensity##beamDraft", &d.intensity, 0.0f, 4.0f);
                 dChanged |= ImGui::SliderFloat("Width##beamDraft", &d.width, 5.0f, 500.0f);
                 dChanged |= ImGui::SliderFloat("Spread##beamDraft", &d.spread, 0.0f, 3.0f);
-                dChanged |= ImGui::Checkbox("Stop at target##beamDraft", &d.stopAtTarget);
-                if (d.stopAtTarget)
+                if (!d.fromSun)
                 {
-                    const float dx = d.target[0] - d.source[0];
-                    const float dy = d.target[1] - d.source[1];
-                    const float dz = d.target[2] - d.source[2];
-                    float distLen = std::sqrt(dx * dx + dy * dy + dz * dz);
-                    ImGui::BeginDisabled(true);
-                    ImGui::SliderFloat("Length##beamDraft", &distLen, 50.0f, 5000.0f);
-                    ImGui::EndDisabled();
-                }
-                else
-                {
-                    dChanged |= ImGui::SliderFloat("Length##beamDraft", &d.length, 50.0f, 5000.0f);
+                    dChanged |= ImGui::Checkbox("Stop at target##beamDraft", &d.stopAtTarget);
+                    if (d.stopAtTarget)
+                    {
+                        const float dx = d.target[0] - d.source[0];
+                        const float dy = d.target[1] - d.source[1];
+                        const float dz = d.target[2] - d.source[2];
+                        float distLen = std::sqrt(dx * dx + dy * dy + dz * dz);
+                        ImGui::BeginDisabled(true);
+                        ImGui::SliderFloat("Length##beamDraft", &distLen, 50.0f, 5000.0f);
+                        ImGui::EndDisabled();
+                    }
+                    else
+                    {
+                        dChanged |= ImGui::SliderFloat("Length##beamDraft", &d.length, 50.0f, 5000.0f);
+                    }
                 }
                 if (dChanged)
                     ps2xBeamDraftSet(d);
                 if (ImGui::Button("Confirm##beamDraft"))
+                {
+                    s_draftSunRefused = false;
                     ps2xBeamDraftConfirm();
+                }
                 ImGui::SameLine();
                 if (ImGui::Button("Cancel##beamDraft"))
+                {
+                    s_draftSunRefused = false;
                     ps2xBeamDraftCancel();
-                ImGui::TextDisabled("Click/drag: move handle  Alt+Wheel: height  Ctrl+Wheel: width  Shift+Wheel: spread  Enter: confirm  Esc: cancel");
+                }
+                ImGui::TextDisabled(d.fromSun
+                    ? "Click/drag: move target  Alt+Wheel: height  Ctrl+Wheel: width  Shift+Wheel: spread  U: sun  Enter: confirm  Esc: cancel"
+                    : "Click/drag: move handle  Alt+Wheel: height  Ctrl+Wheel: width  Shift+Wheel: spread  U: sun  Enter: confirm  Esc: cancel");
             }
             for (int i = 0; i < static_cast<int>(snap.beams.size()); ++i)
             {
@@ -2952,8 +2985,32 @@ namespace
                 trackBeamEdit(ImGui::ColorEdit3("Color##beam", cur.color, ImGuiColorEditFlags_Float));
                 trackBeamEdit(ImGui::SliderFloat("Strength##beam", &cur.intensity, 0.0f, 4.0f));
                 trackBeamEdit(ImGui::SliderFloat("Width##beam", &cur.width, 5.0f, 500.0f));
-                trackBeamEdit(ImGui::SliderFloat("Length##beam", &cur.length, 50.0f, 5000.0f));
+                if (!cur.fromSun)
+                    trackBeamEdit(ImGui::SliderFloat("Length##beam", &cur.length, 50.0f, 5000.0f));
                 trackBeamEdit(ImGui::SliderFloat("Spread##beam", &cur.spread, 0.0f, 3.0f));
+                static bool s_savedSunRefused = false;
+                const RdEnhanceSettings esSavedSun = ps2xEnhanceSettings();
+                const float sSunL = std::sqrt(esSavedSun.sunDir[0] * esSavedSun.sunDir[0] + esSavedSun.sunDir[1] * esSavedSun.sunDir[1] + esSavedSun.sunDir[2] * esSavedSun.sunDir[2]);
+                const bool sSunAbove = (sSunL > 1e-4f && (esSavedSun.sunDir[1] / sSunL) > 0.05f);
+                bool bFromSun = cur.fromSun;
+                if (ImGui::Checkbox("From the sun##beamSun", &bFromSun))
+                {
+                    if (bFromSun && !sSunAbove)
+                    {
+                        s_savedSunRefused = true;
+                        ps2xSafeLog("[beam] fromSun refused: our sun is below the horizon\n");
+                    }
+                    else
+                    {
+                        s_savedSunRefused = false;
+                        cur.fromSun = bFromSun;
+                        beamChanged = true;
+                    }
+                }
+                if (s_savedSunRefused && !sSunAbove)
+                {
+                    ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.3f, 1.0f), "Our sun is below the horizon.");
+                }
                 if (beamActivated)
                     ps2xLampsBeginUndoGroup(); // FEAT-UNDO
                 if (beamChanged)

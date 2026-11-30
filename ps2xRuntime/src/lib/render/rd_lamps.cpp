@@ -1,5 +1,6 @@
 // FEAT-LAMP
 #include "rd_lamps.h"
+#include "rd_enhance.h" // FEAT-BEAMSUN
 
 #include <algorithm> // FEAT-COLOR
 #include <cctype>
@@ -78,7 +79,7 @@ bool beamEqual(const RdBeam &a, const RdBeam &b) // FEAT-UNDO
            a.dir[0] == b.dir[0] && a.dir[1] == b.dir[1] && a.dir[2] == b.dir[2] &&
            a.length == b.length && a.width == b.width && a.spread == b.spread &&
            a.color[0] == b.color[0] && a.color[1] == b.color[1] && a.color[2] == b.color[2] &&
-           a.intensity == b.intensity;
+           a.intensity == b.intensity && a.fromSun == b.fromSun; // FEAT-BEAMSUN
 }
 
 bool puffEqual(const RdPuff &a, const RdPuff &b) // FEAT-UNDO
@@ -297,16 +298,19 @@ void loadLampsLocked(const std::filesystem::path &path)
                     g_lamps.push_back(l);
                 }
             }
-            else if (key == "beam" && g_beams.size() < kRdMaxBeams) // FEAT-BEAM
+            else if (key == "beam" && g_beams.size() < kRdMaxBeams) // FEAT-BEAM FEAT-BEAMSUN
             {
                 RdBeam b;
-                if (std::sscanf(val.c_str(), "%f,%f,%f,%f,%f,%f,%f,%f,%f,%f,%f,%f,%f",
-                                &b.pos[0], &b.pos[1], &b.pos[2],
-                                &b.dir[0], &b.dir[1], &b.dir[2],
-                                &b.length, &b.width, &b.spread,
-                                &b.color[0], &b.color[1], &b.color[2],
-                                &b.intensity) == 13)
+                int fromSunInt = 0;
+                const int nRead = std::sscanf(val.c_str(), "%f,%f,%f,%f,%f,%f,%f,%f,%f,%f,%f,%f,%f,%d",
+                                              &b.pos[0], &b.pos[1], &b.pos[2],
+                                              &b.dir[0], &b.dir[1], &b.dir[2],
+                                              &b.length, &b.width, &b.spread,
+                                              &b.color[0], &b.color[1], &b.color[2],
+                                              &b.intensity, &fromSunInt);
+                if (nRead >= 13)
                 {
+                    b.fromSun = (nRead >= 14 && fromSunInt != 0);
                     const float dl = std::sqrt(b.dir[0] * b.dir[0] + b.dir[1] * b.dir[1] + b.dir[2] * b.dir[2]);
                     if (dl > 1e-6f)
                     {
@@ -609,15 +613,15 @@ bool ps2xLampsSave()
                       l.glow, l.glowSize, l.flicker); // FEAT-GLOW
         f << buf;
     }
-    for (const RdBeam &b : g_beams) // FEAT-BEAM
+    for (const RdBeam &b : g_beams) // FEAT-BEAM FEAT-BEAMSUN
     {
         char buf[320];
-        std::snprintf(buf, sizeof(buf), "beam=%.3f,%.3f,%.3f,%.5f,%.5f,%.5f,%.2f,%.2f,%.3f,%.4f,%.4f,%.4f,%.4f\n",
+        std::snprintf(buf, sizeof(buf), "beam=%.3f,%.3f,%.3f,%.5f,%.5f,%.5f,%.2f,%.2f,%.3f,%.4f,%.4f,%.4f,%.4f,%d\n",
                       b.pos[0], b.pos[1], b.pos[2],
                       b.dir[0], b.dir[1], b.dir[2],
                       b.length, b.width, b.spread,
                       b.color[0], b.color[1], b.color[2],
-                      b.intensity);
+                      b.intensity, b.fromSun ? 1 : 0);
         f << buf;
     }
     for (const RdPuff &p : g_puffs) // FEAT-MIST
@@ -862,7 +866,8 @@ bool ps2xBeamDraftStartEdit(int index) // FEAT-BEAMDRAFT
     d.color[1] = b.color[1];
     d.color[2] = b.color[2];
     d.intensity = b.intensity;
-    d.pendingInitHit = true;
+    d.fromSun = b.fromSun; // FEAT-BEAMSUN
+    d.pendingInitHit = !b.fromSun;
     g_beamDraft = d;
     return true;
 }
@@ -901,12 +906,33 @@ void ps2xBeamDraftAdjustSpread(float delta) // FEAT-BEAMDRAFT
     g_beamDraft.spread = std::clamp(g_beamDraft.spread + delta, 0.0f, 3.0f);
 }
 
-bool ps2xBeamDraftConfirm() // FEAT-BEAMDRAFT
+bool ps2xBeamDraftConfirm() // FEAT-BEAMDRAFT FEAT-BEAMSUN
 {
+    float sunDir[3]{};
+    const bool sunOk = [&]() {
+        const RdEnhanceSettings es = ps2xEnhanceSettings();
+        const float len = std::sqrt(es.sunDir[0] * es.sunDir[0] + es.sunDir[1] * es.sunDir[1] + es.sunDir[2] * es.sunDir[2]);
+        if (len <= 1e-4f || (es.sunDir[1] / len) <= 0.05f)
+            return false;
+        sunDir[0] = es.sunDir[0] / len;
+        sunDir[1] = es.sunDir[1] / len;
+        sunDir[2] = es.sunDir[2] / len;
+        return true;
+    }();
     std::lock_guard<std::mutex> lock(g_lampsMutex);
     if (!g_beamDraft.active)
         return false;
-    const RdBeam b = rdBeamFromDraft(g_beamDraft);
+    RdBeam b = rdBeamFromDraft(g_beamDraft);
+    if (b.fromSun && sunOk)
+    {
+        b.pos[0] = g_beamDraft.target[0] + sunDir[0] * 20000.0f;
+        b.pos[1] = g_beamDraft.target[1] + sunDir[1] * 20000.0f;
+        b.pos[2] = g_beamDraft.target[2] + sunDir[2] * 20000.0f;
+        b.dir[0] = -sunDir[0];
+        b.dir[1] = -sunDir[1];
+        b.dir[2] = -sunDir[2];
+        b.length = 20000.0f;
+    }
     const int editIdx = g_beamDraft.editIndex;
     g_beamDraft = RdBeamDraft{};
     if (editIdx >= 0 && editIdx < static_cast<int>(g_beams.size()))
@@ -934,6 +960,39 @@ void ps2xBeamDraftCancel() // FEAT-BEAMDRAFT
 {
     std::lock_guard<std::mutex> lock(g_lampsMutex);
     g_beamDraft = RdBeamDraft{};
+}
+
+bool ps2xBeamDraftSetFromSun(bool on) // FEAT-BEAMSUN
+{
+    if (on)
+    {
+        const RdEnhanceSettings es = ps2xEnhanceSettings();
+        const float len = std::sqrt(es.sunDir[0] * es.sunDir[0] + es.sunDir[1] * es.sunDir[1] + es.sunDir[2] * es.sunDir[2]);
+        if (len <= 1e-4f || (es.sunDir[1] / len) <= 0.05f)
+        {
+            ps2xSafeLog("[beam] fromSun refused: our sun is below the horizon\n");
+            return false;
+        }
+    }
+    std::lock_guard<std::mutex> lock(g_lampsMutex);
+    if (!g_beamDraft.active)
+        return false;
+    g_beamDraft.fromSun = on;
+    if (on)
+        g_beamDraft.selectedHandle = 1;
+    return true;
+}
+
+bool ps2xBeamDraftToggleFromSun() // FEAT-BEAMSUN
+{
+    bool cur = false;
+    {
+        std::lock_guard<std::mutex> lock(g_lampsMutex);
+        if (!g_beamDraft.active)
+            return false;
+        cur = g_beamDraft.fromSun;
+    }
+    return ps2xBeamDraftSetFromSun(!cur);
 }
 
 void ps2xMistBrushToggle() // FEAT-MIST

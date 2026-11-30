@@ -169,6 +169,7 @@ struct RdBeam // FEAT-BEAM
     float spread = 0.5f;
     float color[3] = {1.0f, 0.9f, 0.7f};
     float intensity = 0.6f;
+    bool fromSun = false; // FEAT-BEAMSUN
 };
 
 struct RdBeamDraft // FEAT-BEAMDRAFT
@@ -184,6 +185,7 @@ struct RdBeamDraft // FEAT-BEAMDRAFT
     float spread = 0.5f;
     float color[3] = {1.0f, 0.9f, 0.7f};
     float intensity = 0.6f;
+    bool fromSun = false; // FEAT-BEAMSUN
     bool pendingInitHit = false;
 };
 
@@ -217,6 +219,7 @@ inline RdBeam rdBeamFromDraft(const RdBeamDraft &d) // FEAT-BEAMDRAFT
     b.color[1] = d.color[1];
     b.color[2] = d.color[2];
     b.intensity = d.intensity;
+    b.fromSun = d.fromSun; // FEAT-BEAMSUN
     return b;
 }
 
@@ -272,6 +275,8 @@ void ps2xBeamDraftAdjustWidth(float mul); // FEAT-BEAMDRAFT
 void ps2xBeamDraftAdjustSpread(float delta); // FEAT-BEAMDRAFT
 bool ps2xBeamDraftConfirm(); // FEAT-BEAMDRAFT
 void ps2xBeamDraftCancel(); // FEAT-BEAMDRAFT
+bool ps2xBeamDraftSetFromSun(bool on); // FEAT-BEAMSUN
+bool ps2xBeamDraftToggleFromSun(); // FEAT-BEAMSUN
 
 void ps2xMistBrushToggle(); // FEAT-MIST
 bool ps2xMistBrushActive(); // FEAT-MIST

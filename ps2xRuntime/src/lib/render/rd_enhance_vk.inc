@@ -3628,12 +3628,14 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
                 }
                 s_hasLastPaint = false;
                 RdBeamDraft d = lampSnap.beamDraft;
+                if (d.fromSun) // FEAT-BEAMSUN: only Target handle exists
+                    d.selectedHandle = 1;
                 if (pressed)
                 {
                     const float *pts[2] = {d.source, d.target};
                     int hitH = -1;
                     float bestD2 = 16.0f * 16.0f;
-                    for (int hIdx = 0; hIdx < 2; ++hIdx)
+                    for (int hIdx = d.fromSun ? 1 : 0; hIdx < 2; ++hIdx)
                     {
                         float clip[4]{};
                         for (int r = 0; r < 4; ++r)
@@ -4181,7 +4183,21 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
         const uint32_t maxSaved = (hasDraft && lampSnap.beamDraft.editIndex < 0)
                                       ? (kRdMaxBeams - 1u)
                                       : kRdMaxBeams;
-        auto writeBeam = [&](uint32_t slot, const RdBeam &b) {
+        auto writeBeam = [&](uint32_t slot, const RdBeam &inB, const float *overrideTarget = nullptr) { // FEAT-BEAM FEAT-BEAMSUN
+            RdBeam b = inB;
+            if (b.fromSun && u.sunDir[3] > 0.5f && u.sunDir[1] > 0.05f)
+            {
+                const float tx = overrideTarget ? overrideTarget[0] : (b.pos[0] + b.dir[0] * b.length);
+                const float ty = overrideTarget ? overrideTarget[1] : (b.pos[1] + b.dir[1] * b.length);
+                const float tz = overrideTarget ? overrideTarget[2] : (b.pos[2] + b.dir[2] * b.length);
+                b.pos[0] = tx + u.sunDir[0] * 20000.0f;
+                b.pos[1] = ty + u.sunDir[1] * 20000.0f;
+                b.pos[2] = tz + u.sunDir[2] * 20000.0f;
+                b.dir[0] = -u.sunDir[0];
+                b.dir[1] = -u.sunDir[1];
+                b.dir[2] = -u.sunDir[2];
+                b.length = 20000.0f;
+            }
             u.beamPosLen[slot][0] = b.pos[0];
             u.beamPosLen[slot][1] = b.pos[1];
             u.beamPosLen[slot][2] = b.pos[2];
@@ -4195,12 +4211,15 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
             u.beamColor[slot][2] = b.color[2];
             u.beamColor[slot][3] = b.intensity;
             u.beamExtra[slot][0] = b.spread;
+            u.beamExtra[slot][1] = b.fromSun ? 1.0f : 0.0f; // FEAT-BEAMSUN
         };
         if (lampSnap.showBeams)
         {
             for (size_t i = 0; i < lampSnap.beams.size() && nBeams < maxSaved; ++i)
             {
                 if (hasDraft && static_cast<int>(i) == lampSnap.beamDraft.editIndex)
+                    continue;
+                if (lampSnap.beams[i].fromSun && !(u.sunDir[3] > 0.5f && u.sunDir[1] > 0.05f))
                     continue;
                 writeBeam(nBeams++, lampSnap.beams[i]);
             }
@@ -4210,16 +4229,16 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
         {
             draftSlot = static_cast<int>(nBeams);
             const RdBeam db = rdBeamFromDraft(lampSnap.beamDraft);
-            writeBeam(nBeams++, db);
-            u.beamDraftSrc[0] = lampSnap.beamDraft.source[0];
-            u.beamDraftSrc[1] = lampSnap.beamDraft.source[1];
-            u.beamDraftSrc[2] = lampSnap.beamDraft.source[2];
-            u.beamDraftSrc[3] = 1.0f;
+            writeBeam(nBeams++, db, lampSnap.beamDraft.target);
+            u.beamDraftSrc[0] = u.beamPosLen[draftSlot][0];
+            u.beamDraftSrc[1] = u.beamPosLen[draftSlot][1];
+            u.beamDraftSrc[2] = u.beamPosLen[draftSlot][2];
+            u.beamDraftSrc[3] = lampSnap.beamDraft.fromSun ? 2.0f : 1.0f; // FEAT-BEAMSUN
             u.beamDraftDst[0] = lampSnap.beamDraft.target[0];
             u.beamDraftDst[1] = lampSnap.beamDraft.target[1];
             u.beamDraftDst[2] = lampSnap.beamDraft.target[2];
-            u.beamDraftDst[3] = static_cast<float>(lampSnap.beamDraft.selectedHandle);
-            u.beamDraftParam[0] = db.length;
+            u.beamDraftDst[3] = static_cast<float>(lampSnap.beamDraft.fromSun ? 1 : lampSnap.beamDraft.selectedHandle);
+            u.beamDraftParam[0] = u.beamPosLen[draftSlot][3];
             u.beamDraftParam[1] = db.width;
             u.beamDraftParam[2] = db.spread;
             u.beamDraftParam[3] = lampSnap.beamDraft.stopAtTarget ? 1.0f : 0.0f;
