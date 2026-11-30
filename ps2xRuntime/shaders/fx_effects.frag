@@ -83,6 +83,7 @@ layout(std140, set = 0, binding = 6) uniform Settings {
     vec4 uBeamLook;         // FEAT-BEAMRAYS: x = rays (0..1), y = count (3..30), z = softness (0..1), w = shimmerPhase
     vec4 uBounceOriginCell; // FEAT-BOUNCE: xyz = grid origin, w = cell size (0 when not ready)
     vec4 uBounceCounts;     // FEAT-BOUNCE: x = nx, y = ny, z = nz, w = debugView7 (0/1)
+    vec4 uBounceParams;     // FEAT-BOUNCE2: x = strength, y = sat, z = sky, w = fade (0..1)
 };
 
 layout(set = 0, binding = 7) uniform sampler2DShadow uSunMap; // FEAT-SCN4
@@ -597,13 +598,18 @@ vec3 grading(vec3 color)
     return mix(color, g, clamp(uGrade.x, 0.0, 1.0));
 }
 
-vec4 sampleBounceLight(vec3 worldPos, vec3 n) // FEAT-BOUNCE
+vec4 sampleBounceLight(vec3 worldPos, vec3 n, out float gridFade) // FEAT-BOUNCE FEAT-BOUNCE2
 {
     float cell = uBounceOriginCell.w;
     vec3 pSample = worldPos + n * (0.5 * cell);
     ivec3 counts = ivec3(uBounceCounts.xyz);
     ivec3 maxIdx = max(counts - 1, ivec3(0));
-    vec3 g = clamp((pSample - uBounceOriginCell.xyz) / cell, vec3(0.0), vec3(maxIdx));
+    vec3 gridMin = uBounceOriginCell.xyz;
+    vec3 gridMax = gridMin + vec3(maxIdx) * cell;
+    vec3 outside = max(max(gridMin - pSample, pSample - gridMax), vec3(0.0));
+    gridFade = 1.0 - smoothstep(0.0, 2.0 * cell, length(outside));
+
+    vec3 g = clamp((pSample - gridMin) / cell, vec3(0.0), vec3(maxIdx));
     ivec3 i0 = min(ivec3(floor(g)), maxIdx);
     ivec3 i1 = min(i0 + 1, maxIdx);
     vec3 f = g - vec3(i0);
@@ -622,9 +628,11 @@ vec4 sampleBounceLight(vec3 worldPos, vec3 n) // FEAT-BOUNCE
             {
                 int ix = (dx == 0) ? i0.x : i1.x;
                 float wx = (dx == 0) ? (1.0 - f.x) : f.x;
-                vec3 probePos = uBounceOriginCell.xyz + vec3(ix, iy, iz) * cell;
+                vec3 probePos = gridMin + vec3(ix, iy, iz) * cell;
                 vec3 toProbe = probePos - worldPos;
-                float frontW = (dot(n, toProbe) <= 0.0) ? 0.02 : 1.0;
+                float dLen = length(toProbe);
+                float nd = (dLen > 1e-4) ? dot(n, toProbe / dLen) : 1.0;
+                float frontW = mix(0.02, 1.0, smoothstep(-0.25, 0.35, nd));
                 float w = wx * wy * wz * frontW;
                 uint baseIdx = uint((iz * counts.y + iy) * counts.x + ix) * 6u;
                 f0 += uBounceProbes[baseIdx + 0u] * w;
@@ -682,9 +690,12 @@ void main()
             oColor = vec4(0.0, 0.0, 0.0, 1.0);
             return;
         }
-        vec3 n = normalAt(s, p);
-        vec4 b = sampleBounceLight(s.world, n);
-        oColor = vec4(b.rgb * 2.0 + vec3(0.25 * b.a), 1.0);
+        vec3 nRaw = normalAt(s, p);
+        vec4 gmDbg = texelFetch(uGrassMask, ivec2(p), 0);
+        vec3 n = (gmDbg.a > 0.0) ? normalize(mix(nRaw, normalize(gmDbg.rgb * 2.0 - 1.0), gmDbg.a)) : smoothNormal(s, p, nRaw);
+        float gridFade = 1.0;
+        vec4 b = sampleBounceLight(s.world, n, gridFade);
+        oColor = vec4((b.rgb * 2.0 + vec3(0.25 * b.a)) * gridFade, 1.0);
         return;
     }
 
@@ -766,6 +777,31 @@ void main()
             }
         }
         color += lampSum;
+    }
+
+    if (!s.sky && uBounceParams.w > 0.0 && uBounceOriginCell.w > 0.0) // FEAT-BOUNCE2
+    {
+        if (!hasNormal)
+        {
+            nSurf = normalAt(s, p);
+            if (gm.a > 0.0) // FEAT-GRASSMASK
+                nSurf = normalize(mix(nSurf, gmGroundN, gm.a));
+            hasNormal = true;
+        }
+        vec3 nBounce = (gm.a > 0.0) ? nSurf : smoothNormal(s, p, nSurf);
+        float gridFade = 1.0;
+        vec4 b = sampleBounceLight(s.world, nBounce, gridFade);
+        float bWeight = uBounceParams.w * gridFade;
+        if (bWeight > 0.0)
+        {
+            float lum = dot(b.rgb, vec3(0.2126, 0.7152, 0.0722));
+            vec3 indirect = max(vec3(0.0), mix(vec3(lum), b.rgb, uBounceParams.y));
+            float sunlit = (uShadow.x > 0.0) ? clamp((vShadow - (1.0 - uShadow.x)) / uShadow.x, 0.0, 1.0) : 1.0;
+            if (uSunDir.w > 0.5)
+                sunlit *= smoothstep(0.0, 0.35, dot(nSurf, uSunDir.xyz));
+            color += color * indirect * (uBounceParams.x * bWeight * (1.0 - 0.6 * sunlit));
+            color *= max(0.0, 1.0 + (uBounceParams.z * bWeight) * (b.a - 0.5) * 0.5);
+        }
     }
 
     vec3 viewDir = vec3(0.0, 1.0, 0.0); // FEAT-ATMO

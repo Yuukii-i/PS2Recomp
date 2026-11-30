@@ -190,9 +190,12 @@ struct RdEnhanceSettings {
         float shimmer = 0.4f;
     } beams;
 
-    // FEAT-BOUNCE
+    // FEAT-BOUNCE FEAT-BOUNCE2
     struct Bounce {
         bool on = false;
+        float strength = 1.2f;
+        float sat = 1.0f;
+        float sky = 0.4f;
     } bounce;
 
     float sunDir[3] = {0.0f, 1.0f, 0.0f};

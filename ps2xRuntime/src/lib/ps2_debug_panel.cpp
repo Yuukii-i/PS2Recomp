@@ -2759,9 +2759,12 @@ namespace
         }
         ImGui::PopID();
 
-        if (group("Bounce light")) // FEAT-BOUNCE
+        if (group("Bounce light")) // FEAT-BOUNCE FEAT-BOUNCE2
         {
-            changed |= ImGui::Checkbox("Bake bounce light##bounceOn", &s.bounce.on);
+            changed |= ImGui::Checkbox("Bounce light on##bounceOn", &s.bounce.on);
+            slider("Strength##bounceStrength", s.bounce.strength, 0.0f, 4.0f);
+            slider("Saturation##bounceSat", s.bounce.sat, 0.0f, 2.0f);
+            slider("Sky fill##bounceSky", s.bounce.sky, 0.0f, 1.0f);
         }
         ImGui::PopID();
 

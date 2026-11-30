@@ -370,6 +370,7 @@ struct Bvh
 struct BakeJob
 {
     uint64_t id = 0;
+    const char *reason = "first"; // FEAT-BOUNCE2
     std::string stage;
     std::shared_ptr<const RdScenery> scn;
     Vec3 sunDir{0.0f, 1.0f, 0.0f};
@@ -641,8 +642,8 @@ std::shared_ptr<const RdBounceGrid> runBakeJob(const BakeJob &job)
     }
 
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    ps2xSafeLog("[bounce] probes=%zu tris=%zu rays=%zu ms=%.0f\n",
-                totalProbes, bvh.tris.size(), raysTraced, ms);
+    ps2xSafeLog("[bounce] probes=%zu tris=%zu rays=%zu ms=%.0f reason=%s\n",
+                totalProbes, bvh.tris.size(), raysTraced, ms, job.reason); // FEAT-BOUNCE2
     return grid;
 }
 
@@ -710,11 +711,13 @@ void ps2xBounceUpdate(bool wanted,
     }
 
     const Vec3 normSun = normalize3({sunDir[0], sunDir[1], sunDir[2]});
-    const bool layoutChanged = (scn->layoutHash != s_bounce.targetLayoutHash) || (s_bounce.targetLayoutHash == 0);
+    const bool firstBake = (s_bounce.targetLayoutHash == 0);
+    const bool layoutChanged = (scn->layoutHash != s_bounce.targetLayoutHash) || firstBake;
     const bool sunChanged = !s_bounce.hasTargetSun || (dot3(normSun, s_bounce.targetSunDir) < kSunTurnCosThreshold);
     if (!layoutChanged && !sunChanged)
         return;
 
+    const char *reason = firstBake ? "first" : (layoutChanged ? "layout" : "sun"); // FEAT-BOUNCE2
     s_bounce.targetLayoutHash = scn->layoutHash;
     s_bounce.targetSunDir = normSun;
     s_bounce.hasTargetSun = true;
@@ -728,6 +731,7 @@ void ps2xBounceUpdate(bool wanted,
             s_bounce.worker = std::thread(workerLoop);
         }
         s_bounce.pending.id = newId;
+        s_bounce.pending.reason = reason; // FEAT-BOUNCE2
         s_bounce.pending.stage = stage;
         s_bounce.pending.scn = scn;
         s_bounce.pending.sunDir = normSun;

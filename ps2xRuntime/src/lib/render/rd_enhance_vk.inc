@@ -93,8 +93,9 @@ struct EnhFxUniforms // FEAT-ENH4: std140, matches shaders/fx_effects.frag
     float beamLook[4];          // FEAT-BEAMRAYS: x = rays (0..1), y = count (3..30), z = softness (0..1), w = shimmerPhase
     float bounceOriginCell[4];  // FEAT-BOUNCE: xyz = grid origin, w = cell size (0 when not ready)
     float bounceCounts[4];      // FEAT-BOUNCE: x = nx, y = ny, z = nz, w = debugView7 (0/1)
+    float bounceParams[4];      // FEAT-BOUNCE2: x = strength, y = sat, z = sky, w = fade (0..1)
 };
-static_assert(sizeof(EnhFxUniforms) == (6 * 16 + 531 * 4) * sizeof(float), "std140 layout"); // FEAT-ENH4 FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FEAT-LIGHT1 FEAT-ATMO FIX-SHAFT2 FEAT-LAMP FEAT-NIGHT FEAT-PICK FEAT-BEAM FEAT-MIST FEAT-GLOW FEAT-FORM FIX-PREVIEW FEAT-GRASS2 FEAT-OURSUN FEAT-SHAPE FEAT-AREA FEAT-AREA2 FEAT-BEAMDRAFT FEAT-VOLFOG FEAT-BEAMRAYS FEAT-BOUNCE
+static_assert(sizeof(EnhFxUniforms) == (6 * 16 + 532 * 4) * sizeof(float), "std140 layout"); // FEAT-ENH4 FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FEAT-LIGHT1 FEAT-ATMO FIX-SHAFT2 FEAT-LAMP FEAT-NIGHT FEAT-PICK FEAT-BEAM FEAT-MIST FEAT-GLOW FEAT-FORM FIX-PREVIEW FEAT-GRASS2 FEAT-OURSUN FEAT-SHAPE FEAT-AREA FEAT-AREA2 FEAT-BEAMDRAFT FEAT-VOLFOG FEAT-BEAMRAYS FEAT-BOUNCE FEAT-BOUNCE2
 
 struct EnhVolFogUniforms // FEAT-VOLFOG: std140, matches shaders/fog_light.frag & shaders/fog_integrate.frag
 {
@@ -257,6 +258,11 @@ struct EnhFx // FEAT-ENH4: created on first use, destroyed with the other post t
     BufferCopy bounceBuf{};
     uint64_t bounceUploadedGen = 0;
     std::vector<RetiredBounceBuf> bounceRetired;
+    float bounceFade = 0.0f; // FEAT-BOUNCE2
+    uint64_t bounceFadeGen = 0;
+    std::chrono::steady_clock::time_point bounceFadeTime{};
+    bool bounceHasFadeTime = false;
+    std::string bounceStage;
 };
 
 struct EnhState
@@ -3426,7 +3432,7 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
         const std::shared_ptr<const RdScenery> bScn = ps2xSceneryCurrent(bScnGen);
         ps2xBounceUpdate(bounceWanted, stage, bScn, bSunDir, settings.sunColor);
     }
-    if (stage.empty() || (!enhAnyEffect(settings) && !hasLamps && debugView != 6 && debugView != 7)) // FIX-SCN16 FEAT-LAMP FEAT-BOUNCE
+    if (stage.empty() || (!enhAnyEffect(settings) && !hasLamps && debugView != 6 && debugView != 7 && !settings.bounce.on && s_enh.fx.bounceFade <= 0.0f)) // FIX-SCN16 FEAT-LAMP FEAT-BOUNCE FEAT-BOUNCE2
     {
         s_loggedStage.clear();
         if (outGap) *outGap = kFxGapOther; // FIX-SCN17
@@ -4419,6 +4425,36 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
         }
         u.bounceCounts[3] = (debugView == 7) ? 1.0f : 0.0f;
     }
+
+    // FEAT-BOUNCE2: ~1s fade when a new bake arrives or bounce.on toggles
+    if (s_enh.fx.bounceStage != stage)
+    {
+        s_enh.fx.bounceStage = stage;
+        s_enh.fx.bounceFade = 0.0f;
+        s_enh.fx.bounceFadeGen = 0;
+        s_enh.fx.bounceHasFadeTime = false;
+    }
+    const auto bounceNow = std::chrono::steady_clock::now();
+    float bounceDt = 0.016f;
+    if (s_enh.fx.bounceHasFadeTime)
+        bounceDt = std::clamp(std::chrono::duration<float>(bounceNow - s_enh.fx.bounceFadeTime).count(), 0.0f, 0.1f);
+    s_enh.fx.bounceFadeTime = bounceNow;
+    s_enh.fx.bounceHasFadeTime = true;
+    if (bounceGrid && !bounceGrid->probes.empty() && bounceGrid->generation != s_enh.fx.bounceFadeGen)
+    {
+        s_enh.fx.bounceFadeGen = bounceGrid->generation;
+        s_enh.fx.bounceFade = 0.0f;
+    }
+    const bool bounceActive = settings.bounce.on && (s_enh.fx.bounceBuf.buffer != VK_NULL_HANDLE) && (u.bounceOriginCell[3] > 0.0f);
+    const float bounceTarget = bounceActive ? 1.0f : 0.0f;
+    if (s_enh.fx.bounceFade < bounceTarget)
+        s_enh.fx.bounceFade = std::min(bounceTarget, s_enh.fx.bounceFade + bounceDt);
+    else if (s_enh.fx.bounceFade > bounceTarget)
+        s_enh.fx.bounceFade = std::max(bounceTarget, s_enh.fx.bounceFade - bounceDt);
+    u.bounceParams[0] = settings.bounce.strength;
+    u.bounceParams[1] = settings.bounce.sat;
+    u.bounceParams[2] = settings.bounce.sky;
+    u.bounceParams[3] = s_enh.fx.bounceFade;
     const VkDescriptorBufferInfo bounceInfo{
         (s_enh.fx.bounceBuf.buffer != VK_NULL_HANDLE) ? s_enh.fx.bounceBuf.buffer : s_enh.fx.bounceDummyBuf.buffer,
         0, VK_WHOLE_SIZE};
