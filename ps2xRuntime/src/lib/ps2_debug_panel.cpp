@@ -2361,25 +2361,77 @@ namespace
         // The sun has no on/strength fields in RdEnhanceSettings
         if (group("Sun"))
         {
+            const Ps2FreeCamInfo fc = ps2xFreeCamGetInfo(); // FEAT-OURSUN
+            constexpr float kRadToDeg = 180.0f / 3.14159265358979323846f;
+            constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
+            const float dLen = std::sqrt(s.sunDir[0] * s.sunDir[0] + s.sunDir[1] * s.sunDir[1] + s.sunDir[2] * s.sunDir[2]);
+            const float ny = (dLen > 1e-6f) ? std::clamp(s.sunDir[1] / dLen, -1.0f, 1.0f) : 1.0f;
+            float sunHeightDeg = std::asin(ny) * kRadToDeg;
+            float sunCompassDeg = (dLen > 1e-6f) ? (std::atan2(s.sunDir[0], s.sunDir[2]) * kRadToDeg) : 0.0f;
+            if (sunCompassDeg < 0.0f) sunCompassDeg += 360.0f;
+            ImGui::Text("Our sun: height %.0f deg, compass %.0f deg", sunHeightDeg, sunCompassDeg);
+            bool angleChanged = false;
+            angleChanged |= ImGui::SliderFloat("Height", &sunHeightDeg, -10.0f, 90.0f, "%.0f deg");
+            angleChanged |= ImGui::SliderFloat("Compass", &sunCompassDeg, 0.0f, 360.0f, "%.0f deg");
+            if (angleChanged)
+            {
+                const float el = sunHeightDeg * kDegToRad;
+                const float az = sunCompassDeg * kDegToRad;
+                const float ce = std::cos(el);
+                s.sunDir[0] = ce * std::sin(az);
+                s.sunDir[1] = std::sin(el);
+                s.sunDir[2] = ce * std::cos(az);
+                changed = true;
+            }
             changed |= ImGui::SliderFloat3("Direction", s.sunDir, -1.0f, 1.0f);
+            bool showOur = fc.active && ps2xShowOurSun();
+            ImGui::BeginDisabled(!fc.active);
+            if (ImGui::Checkbox("Show our sun (O)", &showOur))
+                ps2xSetShowOurSun(showOur);
+            if (ImGui::Button("Set sun from camera view"))
+            {
+                const float fl = std::sqrt(fc.fwd[0] * fc.fwd[0] + fc.fwd[1] * fc.fwd[1] + fc.fwd[2] * fc.fwd[2]);
+                if (fl > 1e-6f)
+                {
+                    s.sunDir[0] = fc.fwd[0] / fl;
+                    s.sunDir[1] = fc.fwd[1] / fl;
+                    s.sunDir[2] = fc.fwd[2] / fl;
+                    changed = true;
+                }
+            }
+            ImGui::EndDisabled();
             color("Color", s.sunColor);
             color("Ambient", s.ambient);
             float gameSunDir[3]{}; // FEAT-LIGHT1
             if (ps2xRdSunLastDir(gameSunDir))
             {
-                ImGui::Text("Game sun: %.3f, %.3f, %.3f", gameSunDir[0], gameSunDir[1], gameSunDir[2]);
-                if (ImGui::Button("Point shadows at the game's sun"))
+                const float gl = std::sqrt(gameSunDir[0] * gameSunDir[0] + gameSunDir[1] * gameSunDir[1] + gameSunDir[2] * gameSunDir[2]);
+                const float gny = (gl > 1e-6f) ? std::clamp(gameSunDir[1] / gl, -1.0f, 1.0f) : 0.0f;
+                const float gHeightDeg = std::asin(gny) * kRadToDeg;
+                ImGui::Text("Game sun: %.3f, %.3f, %.3f (height %.0f deg)", gameSunDir[0], gameSunDir[1], gameSunDir[2], gHeightDeg);
+                if (gameSunDir[1] <= 0.05f)
+                {
+                    ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.3f, 1.0f), "The level's sun is below the horizon, not used.");
+                }
+                ImGui::BeginDisabled(gameSunDir[1] <= 0.05f);
+                if (ImGui::Button("Point shadows at the game's sun") && gameSunDir[1] > 0.05f)
                 {
                     s.sunDir[0] = gameSunDir[0];
                     s.sunDir[1] = gameSunDir[1];
                     s.sunDir[2] = gameSunDir[2];
                     changed = true;
                 }
+                ImGui::EndDisabled();
             }
             else
             {
                 ImGui::TextUnformatted("Game sun: not seen yet");
             }
+            ImGui::Separator(); // FEAT-OURSUN: visible sky sun / moon
+            changed |= ImGui::Checkbox("Visible sun / moon", &s.skySun.on);
+            slider("Sky sun size (deg)", s.skySun.size, 0.2f, 10.0f);
+            color("Sky sun color", s.skySun.color);
+            slider("Sky sun glow", s.skySun.glow, 0.0f, 2.0f);
         }
         ImGui::PopID();
 
@@ -2428,8 +2480,12 @@ namespace
             brChanged |= ImGui::SliderFloat("Brush height", &br.height, 10.0f, 800.0f, "%.0f");
             brChanged |= ImGui::SliderFloat("Brush density", &br.density, 0.0f, 1.0f);
             brChanged |= ImGui::ColorEdit3("Brush colour", br.color, ImGuiColorEditFlags_Float);
+            brChanged |= ImGui::Checkbox("No stacking (N)", &br.noStack); // FEAT-AIDS
             if (brChanged)
                 ps2xMistBrushSet(br);
+            bool hlMist = mSnap.highlightMist; // FEAT-AIDS
+            if (ImGui::Checkbox("Highlight fog (M)", &hlMist))
+                ps2xMistSetHighlight(hlMist);
             ImGui::Text("Puffs: %zu / %u", mSnap.puffs.size(), kRdMaxPuffs);
             static bool s_confirmClear = false;
             if (!s_confirmClear)
@@ -2480,6 +2536,7 @@ namespace
             gbChanged |= ImGui::SliderFloat("Brush density##grassBrush", &gb.density, 10.0f, 1500.0f, "%.0f", ImGuiSliderFlags_Logarithmic); // FEAT-GRASS3
             gbChanged |= ImGui::ColorEdit3("Brush colour", gb.color, ImGuiColorEditFlags_Float);
             gbChanged |= ImGui::Checkbox("Place once", &gb.placeOnce);
+            gbChanged |= ImGui::Checkbox("No stacking (N)", &gb.noStack); // FEAT-AIDS
             gbChanged |= ImGui::Checkbox("Stay level", &gb.stayLevel); // FEAT-GRASS3
             if (gb.stayLevel)
             {
@@ -2951,8 +3008,9 @@ void PS2DebugPanel::draw(PS2Runtime &runtime)
 
     const bool perfOn = ps2xSdlActive() && ps2xPerfHudEnabled(); // FEAT-PERFHUD
     const RdLampSnapshot hudBrushSnap = ps2xSdlActive() ? ps2xLampsSnapshot() : RdLampSnapshot{}; // FEAT-GRASS3
-    const bool brushHintOn = ps2xSdlActive() && ps2xFreeCamActive() &&
-                             (hudBrushSnap.brush.active || hudBrushSnap.grassBrush.active); // FEAT-GRASS3
+    const bool showOurSunHint = ps2xSdlActive() && ps2xFreeCamActive() && ps2xShowOurSun(); // FEAT-OURSUN
+    const bool brushHintOn = (ps2xSdlActive() && ps2xFreeCamActive() &&
+                             (hudBrushSnap.brush.active || hudBrushSnap.grassBrush.active)) || showOurSunHint; // FEAT-GRASS3 FEAT-OURSUN
     if (!m_visible && !perfOn && !brushHintOn)
     {
         return;
@@ -3125,18 +3183,32 @@ void PS2DebugPanel::draw(PS2Runtime &runtime)
                     "1 Plant", "2 Taller", "3 Shorter", "4 Thicker", "5 Thinner", "6 Recolour", "7 Trim"
                 };
                 const int ti = std::clamp(hudBrushSnap.grassBrush.tool - 1, 0, 6);
-                ImGui::Text("Grass: %s  R=%.0f  D=%.0f  H=%.0f  Soft=%.2f%s%s",
+                ImGui::Text("Grass: %s  R=%.0f  D=%.0f  H=%.0f  Soft=%.2f%s%s%s",
                             kNames[ti], hudBrushSnap.grassBrush.radius, hudBrushSnap.grassBrush.density,
                             hudBrushSnap.grassBrush.height, hudBrushSnap.grassBrush.softEdge,
                             hudBrushSnap.grassBrush.placeOnce ? "  [Once]" : "",
-                            hudBrushSnap.grassBrush.stayLevel ? "  [Level]" : "");
-                ImGui::Text("LMB paint  Ctrl+LMB erase  1-7 tool  F size  Shift+F dens  [/] size  Shift+[/] soft  Ctrl+Whl size  Alt+Whl H  T once  V level");
+                            hudBrushSnap.grassBrush.stayLevel ? "  [Level]" : "",
+                            hudBrushSnap.grassBrush.noStack ? "  [NoStack]" : "");
+                ImGui::Text("LMB paint  Ctrl+LMB erase  1-7 tool  F size  Shift+F dens  [/] size  Shift+[/] soft  Ctrl+Whl size  Alt+Whl H  T once  V level  N no-stack  M highlight");
             }
-            else
+            else if (hudBrushSnap.brush.active)
             {
-                ImGui::Text("Fog brush  R=%.0f  H=%.0f  D=%.2f",
-                            hudBrushSnap.brush.radius, hudBrushSnap.brush.height, hudBrushSnap.brush.density);
-                ImGui::Text("LMB paint  Ctrl+LMB erase  F size  Shift+F dens  [/] size  Ctrl+Whl size  Alt+Whl H");
+                ImGui::Text("Fog brush  R=%.0f  H=%.0f (top = %.0f units above ground)  D=%.2f%s%s",
+                            hudBrushSnap.brush.radius, hudBrushSnap.brush.height, hudBrushSnap.brush.height * 1.5f,
+                            hudBrushSnap.brush.density,
+                            hudBrushSnap.brush.noStack ? "  [NoStack]" : "",
+                            hudBrushSnap.highlightMist ? "  [Highlight]" : "");
+                ImGui::Text("LMB paint  Ctrl+LMB erase  F size  Shift+F dens  [/] size  Ctrl+Whl size  Alt+Whl H  N no-stack  M highlight");
+            }
+            if (showOurSunHint) // FEAT-OURSUN
+            {
+                const RdEnhanceSettings curEnh = ps2xEnhanceSettings();
+                const float dl = std::sqrt(curEnh.sunDir[0] * curEnh.sunDir[0] + curEnh.sunDir[1] * curEnh.sunDir[1] + curEnh.sunDir[2] * curEnh.sunDir[2]);
+                const float ny = (dl > 1e-6f) ? std::clamp(curEnh.sunDir[1] / dl, -1.0f, 1.0f) : 1.0f;
+                const float hDeg = std::asin(ny) * (180.0f / 3.14159265358979323846f);
+                float cDeg = (dl > 1e-6f) ? (std::atan2(curEnh.sunDir[0], curEnh.sunDir[2]) * (180.0f / 3.14159265358979323846f)) : 0.0f;
+                if (cDeg < 0.0f) cDeg += 360.0f;
+                ImGui::Text("Our sun: height %.0f deg, compass %.0f deg  (O hide)", hDeg, cDeg);
             }
         }
         ImGui::End();

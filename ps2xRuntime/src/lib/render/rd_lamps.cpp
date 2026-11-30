@@ -26,6 +26,7 @@ RdGrassBrush g_grassBrush;                 // FEAT-GRASS
 uint64_t g_grassGen = 0;                   // FEAT-GRASS
 uint32_t g_grassNextSeed = 1u;             // FEAT-GRASS
 bool g_ctrlDown = false;     // FEAT-MIST
+bool g_highlightMist = false; // FEAT-AIDS
 bool g_unsaved = false;
 std::string g_stage;
 std::string g_filePath;
@@ -89,7 +90,8 @@ bool grassEqual(const RdGrassStroke &a, const RdGrassStroke &b) // FEAT-GRASS FE
            a.softEdge == b.softEdge && a.density == b.density &&
            a.color[0] == b.color[0] && a.color[1] == b.color[1] && a.color[2] == b.color[2] &&
            a.seed == b.seed && a.tool == b.tool && a.strength == b.strength &&
-           a.refY == b.refY && a.maxSlopeDeg == b.maxSlopeDeg && a.heightRange == b.heightRange;
+           a.refY == b.refY && a.maxSlopeDeg == b.maxSlopeDeg && a.heightRange == b.heightRange &&
+           a.noStack == b.noStack; // FEAT-AIDS
 }
 
 bool statesEqual(const RdUndoState &a, const RdUndoState &b) // FEAT-UNDO
@@ -244,16 +246,17 @@ void loadLampsLocked(const std::filesystem::path &path)
                     g_puffs.push_back(p);
                 }
             }
-            else if (key == "grass" && g_grassStrokes.size() < kRdMaxGrassStrokes) // FEAT-GRASS FEAT-GRASS2 FEAT-GRASS3
+            else if (key == "grass" && g_grassStrokes.size() < kRdMaxGrassStrokes) // FEAT-GRASS FEAT-GRASS2 FEAT-GRASS3 FEAT-AIDS
             {
                 RdGrassStroke g;
-                const int n = std::sscanf(val.c_str(), "%f,%f,%f,%f,%f,%f,%f,%f,%f,%f,%f,%f,%u,%f,%f,%f,%f,%f",
+                int noStackInt = 0;
+                const int n = std::sscanf(val.c_str(), "%f,%f,%f,%f,%f,%f,%f,%f,%f,%f,%f,%f,%u,%f,%f,%f,%f,%f,%d",
                                           &g.pos[0], &g.pos[1], &g.pos[2],
                                           &g.normal[0], &g.normal[1], &g.normal[2],
                                           &g.radius, &g.height, &g.density,
                                           &g.color[0], &g.color[1], &g.color[2],
                                           &g.seed, &g.edgeHeight, &g.softEdge,
-                                          &g.refY, &g.maxSlopeDeg, &g.heightRange);
+                                          &g.refY, &g.maxSlopeDeg, &g.heightRange, &noStackInt);
                 if (n >= 13)
                 {
                     if (n < 15) // existing 13-value lines: edge = centre, soft = 0
@@ -267,6 +270,7 @@ void loadLampsLocked(const std::filesystem::path &path)
                         g.maxSlopeDeg = 90.0f;
                         g.heightRange = 1e9f;
                     }
+                    g.noStack = (n >= 19) ? (noStackInt != 0) : false;
                     g.isMod = false;
                     g.tool = kGrassPlant;
                     g_grassStrokes.push_back(g);
@@ -333,6 +337,7 @@ RdLampSnapshot ps2xLampsSnapshot()
     out.grassStrokes = g_grassStrokes; // FEAT-GRASS
     out.grassBrush = g_grassBrush;     // FEAT-GRASS
     out.grassGen = g_grassGen;         // FEAT-GRASS
+    out.highlightMist = g_highlightMist; // FEAT-AIDS
     out.undoCount = static_cast<int>(g_undoStack.size()); // FEAT-UNDO
     out.redoCount = static_cast<int>(g_redoStack.size()); // FEAT-UNDO
     out.unsaved = g_unsaved;
@@ -453,13 +458,14 @@ bool ps2xLampsSave()
         }
         else
         {
-            std::snprintf(buf, sizeof(buf), "grass=%.3f,%.3f,%.3f,%.5f,%.5f,%.5f,%.2f,%.2f,%.2f,%.4f,%.4f,%.4f,%u,%.2f,%.3f,%.3f,%.2f,%.2f\n",
+            std::snprintf(buf, sizeof(buf), "grass=%.3f,%.3f,%.3f,%.5f,%.5f,%.5f,%.2f,%.2f,%.2f,%.4f,%.4f,%.4f,%u,%.2f,%.3f,%.3f,%.2f,%.2f,%d\n",
                           g.pos[0], g.pos[1], g.pos[2],
                           g.normal[0], g.normal[1], g.normal[2],
                           g.radius, g.height, g.density,
                           g.color[0], g.color[1], g.color[2],
                           g.seed, g.edgeHeight, g.softEdge,
-                          g.refY, g.maxSlopeDeg, g.heightRange);
+                          g.refY, g.maxSlopeDeg, g.heightRange,
+                          g.noStack ? 1 : 0);
         }
         f << buf;
     }
@@ -628,11 +634,29 @@ bool ps2xMistCtrlDown() // FEAT-MIST
     return g_ctrlDown;
 }
 
-int ps2xMistAddPuff(const float pos[3]) // FEAT-MIST
+int ps2xMistAddPuff(const float pos[3]) // FEAT-MIST FEAT-AIDS
 {
     std::lock_guard<std::mutex> lock(g_lampsMutex);
     if (g_puffs.size() >= kRdMaxPuffs)
         return -1;
+    if (g_brush.noStack) // FEAT-AIDS
+    {
+        const float rNew = std::max(g_brush.radius, 1.0f);
+        const float hNew = std::max(g_brush.height, 1.0f);
+        for (const RdPuff &ep : g_puffs)
+        {
+            const float rOld = std::max(ep.radius, 1.0f);
+            const float hOld = std::max(ep.height, 1.0f);
+            if (std::fabs(pos[1] - ep.pos[1]) < (hNew + hOld))
+            {
+                const float dx = pos[0] - ep.pos[0];
+                const float dz = pos[2] - ep.pos[2];
+                const float minH = 0.8f * std::max(rNew, rOld);
+                if (dx * dx + dz * dz < minH * minH)
+                    return -1;
+            }
+        }
+    }
     recordUndoBeforeChangeLocked(); // FEAT-UNDO
     RdPuff p;
     p.pos[0] = pos[0]; p.pos[1] = pos[1]; p.pos[2] = pos[2];
@@ -800,6 +824,7 @@ int ps2xGrassAddStroke(const float pos[3], const float normal[3], float refY) //
         g.maxSlopeDeg = 90.0f;
         g.heightRange = 1e9f;
     }
+    g.noStack = g_grassBrush.noStack; // FEAT-AIDS
     g_grassStrokes.push_back(g);
     ++g_grassGen;
     g_unsaved = true;
@@ -855,6 +880,30 @@ void ps2xGrassAdjustSoftEdge(float delta) // FEAT-GRASS3
     if (s < 0.0f) s = 0.0f;
     if (s > 1.0f) s = 1.0f;
     g_grassBrush.softEdge = s;
+}
+
+void ps2xMistToggleNoStack() // FEAT-AIDS
+{
+    std::lock_guard<std::mutex> lock(g_lampsMutex);
+    g_brush.noStack = !g_brush.noStack;
+}
+
+void ps2xGrassToggleNoStack() // FEAT-AIDS
+{
+    std::lock_guard<std::mutex> lock(g_lampsMutex);
+    g_grassBrush.noStack = !g_grassBrush.noStack;
+}
+
+void ps2xMistToggleHighlight() // FEAT-AIDS
+{
+    std::lock_guard<std::mutex> lock(g_lampsMutex);
+    g_highlightMist = !g_highlightMist;
+}
+
+void ps2xMistSetHighlight(bool on) // FEAT-AIDS
+{
+    std::lock_guard<std::mutex> lock(g_lampsMutex);
+    g_highlightMist = on;
 }
 
 int ps2xGrassEraseNear(const float pos[3], float radius) // FEAT-GRASS

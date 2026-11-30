@@ -138,6 +138,12 @@ static const FieldAccessor kFields[] = {
     SETTING_FIELD("grass.on", ValueType::Bool, grass.on),
     SETTING_FIELD("grass.distance", ValueType::Float, grass.distance),
     SETTING_FIELD("grass.density", ValueType::Float, grass.density),
+
+    // FEAT-OURSUN: visible sun / moon
+    SETTING_FIELD("skysun.on", ValueType::Bool, skySun.on),
+    SETTING_FIELD("skysun.size", ValueType::Float, skySun.size),
+    SETTING_FIELD("skysun.color", ValueType::Float3, skySun.color),
+    SETTING_FIELD("skysun.glow", ValueType::Float, skySun.glow),
 };
 
 #undef SETTING_FIELD
@@ -646,4 +652,28 @@ bool ps2xEnhanceSave(bool wholeLevel) {
     g_unsaved = false;
     reloadProfiles(g_stageName, false);
     return true;
+}
+
+namespace // FEAT-OURSUN
+{
+std::mutex g_showSunMutex;
+bool g_showOurSun = false;
+} // namespace
+
+bool ps2xShowOurSun() // FEAT-OURSUN
+{
+    std::lock_guard<std::mutex> lock(g_showSunMutex);
+    return g_showOurSun;
+}
+
+void ps2xSetShowOurSun(bool on) // FEAT-OURSUN
+{
+    std::lock_guard<std::mutex> lock(g_showSunMutex);
+    g_showOurSun = on;
+}
+
+void ps2xToggleShowOurSun() // FEAT-OURSUN
+{
+    std::lock_guard<std::mutex> lock(g_showSunMutex);
+    g_showOurSun = !g_showOurSun;
 }

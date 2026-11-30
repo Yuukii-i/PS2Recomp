@@ -37,6 +37,7 @@ struct RdGrassStroke // FEAT-GRASS FEAT-GRASS2 FEAT-GRASS3
     float refY = 0.0f;
     float maxSlopeDeg = 90.0f;
     float heightRange = 1e9f;
+    bool noStack = false; // FEAT-AIDS
 };
 
 struct RdGrassBrush // FEAT-GRASS FEAT-GRASS2 FEAT-GRASS3
@@ -54,6 +55,7 @@ struct RdGrassBrush // FEAT-GRASS FEAT-GRASS2 FEAT-GRASS3
     bool stayLevel = true;
     float maxSlopeDeg = 45.0f;
     float heightRange = 40.0f;
+    bool noStack = true; // FEAT-AIDS
 };
 
 struct RdPuff // FEAT-MIST
@@ -72,6 +74,7 @@ struct RdMistBrush // FEAT-MIST
     float height = 60.0f;
     float density = 0.35f;
     float color[3] = {0.75f, 0.78f, 0.82f};
+    bool noStack = true; // FEAT-AIDS
 };
 
 struct RdLamp
@@ -108,6 +111,7 @@ struct RdLampSnapshot
     std::vector<RdGrassStroke> grassStrokes; // FEAT-GRASS
     RdGrassBrush grassBrush;                 // FEAT-GRASS
     uint64_t grassGen = 0;                   // FEAT-GRASS
+    bool highlightMist = false;              // FEAT-AIDS
     int undoCount = 0;         // FEAT-UNDO
     int redoCount = 0;         // FEAT-UNDO
     bool unsaved = false;
@@ -160,5 +164,9 @@ void ps2xGrassSetTool(int tool); // FEAT-GRASS2
 void ps2xGrassTogglePlaceOnce(); // FEAT-GRASS3
 void ps2xGrassToggleStayLevel(); // FEAT-GRASS3
 void ps2xGrassAdjustSoftEdge(float delta); // FEAT-GRASS3
+void ps2xMistToggleNoStack(); // FEAT-AIDS
+void ps2xGrassToggleNoStack(); // FEAT-AIDS
+void ps2xMistToggleHighlight(); // FEAT-AIDS
+void ps2xMistSetHighlight(bool on); // FEAT-AIDS
 int ps2xGrassEraseNear(const float pos[3], float radius); // FEAT-GRASS
 void ps2xGrassClearAll(); // FEAT-GRASS

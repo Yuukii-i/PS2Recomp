@@ -1575,6 +1575,23 @@ namespace // FIX-RDG4Q
                     else if (ev.key.scancode == SDL_SCANCODE_V)
                         ps2xGrassToggleStayLevel();
                 }
+                if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat &&
+                    !ps2xSdlImGuiWantsKeyboard() && ps2xFreeCamActive()) // FEAT-AIDS: N no-stack, M highlight fog
+                {
+                    if (ev.key.scancode == SDL_SCANCODE_N)
+                    {
+                        if (ps2xGrassBrushActive()) ps2xGrassToggleNoStack();
+                        else if (ps2xMistBrushActive()) ps2xMistToggleNoStack();
+                    }
+                    else if (ev.key.scancode == SDL_SCANCODE_M)
+                    {
+                        ps2xMistToggleHighlight();
+                    }
+                    else if (ev.key.scancode == SDL_SCANCODE_O) // FEAT-OURSUN
+                    {
+                        ps2xToggleShowOurSun();
+                    }
+                }
                 if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat && !ps2xSdlImGuiWantsKeyboard()) // FEAT-GRASS3: F/Shift+F modal
                 {
                     const bool brushAny = ps2xFreeCamActive() && (ps2xMistBrushActive() || ps2xGrassBrushActive());

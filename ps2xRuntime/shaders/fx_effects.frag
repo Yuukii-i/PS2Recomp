@@ -69,7 +69,9 @@ layout(std140, set = 0, binding = 6) uniform Settings {
     vec4 uFormGround;       // FEAT-FORM: rgb = groundcolor, w = smooth
     vec4 uFormExtra;        // FEAT-FORM: x = sun
     vec4 uBrushPreview;     // FIX-PREVIEW: xyz = hit point, w = brush radius
-    vec4 uBrushShape;       // FEAT-GRASS2: x = centre height, y = edge height, z = show
+    vec4 uBrushShape;       // FEAT-GRASS2 FEAT-AIDS: z=0 off, z=1 grass (x=centreH, y=edgeH), z=2 fog (x=h), w=highlightMist
+    vec4 uSkySun;           // FEAT-OURSUN: rgb = color, w = size (rad, 0 = off)
+    vec4 uSkySunExtra;      // FEAT-OURSUN: x = glow, y = showOurSun (0/1)
 };
 
 layout(set = 0, binding = 7) uniform sampler2DShadow uSunMap; // FEAT-SCN4
@@ -798,22 +800,29 @@ void main()
 
             if (totalOd > 0.0)
             {
-                vec3 mistCol = mistColSum / totalOd;
-                vec3 meanWp = meanPosSum / totalOd;
-                for (int li = 0; li < lampCount; ++li)
+                if (uBrushShape.w > 0.5) // FEAT-AIDS: highlight fog
                 {
-                    float lr = uLampPosRadius[li].w;
-                    float ld = length(uLampPosRadius[li].xyz - meanWp);
-                    if (ld < lr && lr > 1e-5)
-                    {
-                        float lt = ld / lr;
-                        float lf = 1.0 - lt * lt;
-                        lf *= lf;
-                        mistCol += uLampColor[li].rgb * uLampColor[li].w * lf;
-                    }
+                    color = mix(color, vec3(1.0, 0.15, 0.9), max(1.0 - exp(-totalOd), 0.6));
                 }
-                mistCol *= worldFactor;
-                color = mix(color, mistCol, 1.0 - exp(-totalOd));
+                else
+                {
+                    vec3 mistCol = mistColSum / totalOd;
+                    vec3 meanWp = meanPosSum / totalOd;
+                    for (int li = 0; li < lampCount; ++li)
+                    {
+                        float lr = uLampPosRadius[li].w;
+                        float ld = length(uLampPosRadius[li].xyz - meanWp);
+                        if (ld < lr && lr > 1e-5)
+                        {
+                            float lt = ld / lr;
+                            float lf = 1.0 - lt * lt;
+                            lf *= lf;
+                            mistCol += uLampColor[li].rgb * uLampColor[li].w * lf;
+                        }
+                    }
+                    mistCol *= worldFactor;
+                    color = mix(color, mistCol, 1.0 - exp(-totalOd));
+                }
             }
         }
     }
@@ -864,6 +873,15 @@ void main()
 
     if (uShafts.y > 0.0)
         color += lightShafts(p);
+
+    if ((s.sky || s.dist > 20000.0) && uSunDir.w > 0.5 && uSkySun.w > 0.0) // FEAT-OURSUN: visible sky sun/moon
+    {
+        float sunSize = uSkySun.w;
+        float angle = acos(clamp(dot(viewDir, uSunDir.xyz), -1.0, 1.0));
+        float disc = 1.0 - smoothstep(sunSize * 0.85, sunSize, angle);
+        float glow = exp(-angle / (sunSize * 4.0)) * uSkySunExtra.x;
+        color = mix(color, uSkySun.rgb, disc) + uSkySun.rgb * glow * 0.5;
+    }
 
     int beamCount = clamp(int(uBeamInfo.x + 0.5), 0, 16); // FEAT-BEAM: analytic light beams
     if (beamCount > 0)
@@ -960,7 +978,7 @@ void main()
         else if (abs(r - radius * 0.5) < lw * 0.75)
             color = mix(color, bCol, 0.35);
 
-        if (uBrushShape.z > 0.5) // FEAT-GRASS2: 13 height-profile dots
+        if (uBrushShape.z > 0.5 && uBrushShape.z < 1.5) // FEAT-GRASS2: 13 height-profile dots
         {
             vec4 hNearC = uWorldFromNdc * vec4(0.0, 0.0, 0.2, 1.0);
             vec4 hFarC = uWorldFromNdc * vec4(0.0, 0.0, 0.8, 1.0);
@@ -987,6 +1005,62 @@ void main()
                     else if (distPx <= 4.5)
                         color = vec3(0.05);
                 }
+            }
+        }
+        else if (uBrushShape.z > 1.5) // FEAT-AIDS: fog volume ellipsoid preview (x = h, z = 2)
+        {
+            float fh = max(uBrushShape.x, 1.0);
+            float hitY = uBrushPreview.y;
+            vec3 cPos = uBrushPreview.xyz + vec3(0.0, 0.5 * fh, 0.0);
+            vec4 hNearC = uWorldFromNdc * vec4(0.0, 0.0, 0.2, 1.0);
+            vec4 hFarC = uWorldFromNdc * vec4(0.0, 0.0, 0.8, 1.0);
+            vec3 camFwdH = vec3(0.0, 0.0, 1.0);
+            vec3 camRightH = vec3(1.0, 0.0, 0.0);
+            if (abs(hNearC.w) > 1e-20 && abs(hFarC.w) > 1e-20)
+            {
+                vec3 fwd = (hFarC.xyz / hFarC.w) - (hNearC.xyz / hNearC.w);
+                vec3 fhDir = vec3(fwd.x, 0.0, fwd.z);
+                if (length(fhDir) > 1e-5)
+                    camFwdH = normalize(fhDir);
+                vec3 cr = cross(camFwdH, vec3(0.0, 1.0, 0.0));
+                if (length(cr) > 1e-5)
+                    camRightH = normalize(cr);
+            }
+            for (int k = 0; k < 24; ++k)
+            {
+                float ang = float(k) * (6.2831853 / 24.0);
+                float ca = cos(ang);
+                float sa = sin(ang);
+                vec3 pts[3] = {
+                    cPos + camRightH * (ca * radius) + vec3(0.0, sa * fh, 0.0),
+                    cPos + camFwdH * (ca * radius) + vec3(0.0, sa * fh, 0.0),
+                    cPos + (camRightH * ca + camFwdH * sa) * radius
+                };
+                for (int e = 0; e < 3; ++e)
+                {
+                    if (pts[e].y < hitY - 0.01)
+                        continue;
+                    vec4 clipD = uClipFromWorld * vec4(pts[e], 1.0);
+                    if (clipD.w > 0.0)
+                    {
+                        vec2 dp = (clipD.xy / clipD.w * 0.5 + 0.5) * uViewport.zw + uViewport.xy;
+                        float distPx = length(p - dp);
+                        if (distPx <= 2.5)
+                            color = vec3(0.4, 0.9, 1.0);
+                        else if (distPx <= 3.8)
+                            color = vec3(0.05);
+                    }
+                }
+            }
+            vec4 clipTop = uClipFromWorld * vec4(cPos + vec3(0.0, fh, 0.0), 1.0);
+            if (clipTop.w > 0.0)
+            {
+                vec2 tp = (clipTop.xy / clipTop.w * 0.5 + 0.5) * uViewport.zw + uViewport.xy;
+                float distTop = length(p - tp);
+                if (distTop <= 5.0)
+                    color = vec3(0.4, 0.9, 1.0);
+                else if (distTop <= 6.5)
+                    color = vec3(0.05);
             }
         }
     }
@@ -1054,6 +1128,46 @@ void main()
                     else if (distPx <= radii[k] + 1.5)
                         color = rimCol;
                 }
+            }
+        }
+    }
+
+    if (uSkySunExtra.y > 0.5 && uSunDir.w > 0.5) // FEAT-OURSUN: editor marker
+    {
+        vec4 clipS = uClipFromWorld * vec4(uSunDir.xyz, 0.0);
+        vec2 ndc = (abs(clipS.w) > 1e-5) ? (clipS.xy / abs(clipS.w)) : vec2(0.0, 1.0);
+        if (clipS.w <= 0.0)
+            ndc = -ndc;
+        if (clipS.w > 1e-5 && abs(ndc.x) <= 1.0 && abs(ndc.y) <= 1.0)
+        {
+            vec2 sp = (ndc * 0.5 + 0.5) * uViewport.zw + uViewport.xy;
+            float d = length(p - sp);
+            if (d <= 2.5)
+                color = vec3(1.0, 0.9, 0.15);
+            else if (d <= 4.0)
+                color = vec3(0.05);
+            else if (abs(d - 7.0) <= 1.2)
+                color = vec3(1.0, 0.9, 0.15);
+            else if (abs(d - 7.0) <= 2.4)
+                color = vec3(0.05);
+        }
+        else
+        {
+            float mAbs = max(abs(ndc.x), abs(ndc.y));
+            vec2 dir2 = (mAbs > 1e-5) ? (ndc / length(ndc)) : vec2(0.0, -1.0);
+            vec2 edgeNdc = (mAbs > 1e-5) ? (ndc / mAbs * 0.94) : vec2(0.0, -0.94);
+            vec2 sp = (edgeNdc * 0.5 + 0.5) * uViewport.zw + uViewport.xy;
+            vec2 perp = vec2(-dir2.y, dir2.x);
+            vec2 rel = p - sp;
+            float along = dot(rel, dir2);
+            float across = abs(dot(rel, perp));
+            float halfW = (1.0 - (along + 6.0) / 16.0) * 6.0;
+            if (along >= -6.0 && along <= 10.0)
+            {
+                if (across <= max(halfW, 0.0))
+                    color = vec3(1.0, 0.9, 0.15);
+                else if (across <= max(halfW + 1.5, 0.0))
+                    color = vec3(0.05);
             }
         }
     }

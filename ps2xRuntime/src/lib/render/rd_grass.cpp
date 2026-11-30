@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <unordered_set> // FEAT-AIDS
 
 extern void ps2xSafeLog(const char *fmt, ...);
 
@@ -42,6 +43,14 @@ inline float smoothstep01(float e0, float e1, float x)
         return (x >= e1) ? 1.0f : 0.0f;
     const float t = std::clamp((x - e0) / span, 0.0f, 1.0f);
     return t * t * (3.0f - 2.0f * t);
+}
+
+inline uint64_t packCell10(float x, float y, float z) // FEAT-AIDS: 10-unit 3D cell key
+{
+    const uint64_t ix = static_cast<uint64_t>(static_cast<int64_t>(std::floor(x / 10.0f)) + 1048576LL) & 0x1FFFFFULL;
+    const uint64_t iy = static_cast<uint64_t>(static_cast<int64_t>(std::floor(y / 10.0f)) + 1048576LL) & 0x1FFFFFULL;
+    const uint64_t iz = static_cast<uint64_t>(static_cast<int64_t>(std::floor(z / 10.0f)) + 1048576LL) & 0x1FFFFFULL;
+    return (ix << 42) | (iy << 21) | iz;
 }
 
 void computeBatchSphere(const std::vector<RdGrassBlade> &blades, RdGrassBatch &batch, float padHeight)
@@ -105,6 +114,17 @@ void ps2xGrassBuildIfNeeded(const std::vector<RdGrassStroke> &strokes,
     constexpr float kTwoPi = 6.28318530718f;
     constexpr float kClumpCell = 25.0f;
     bool anyRemoved = false;
+    bool anyNoStack = false; // FEAT-AIDS
+    for (const RdGrassStroke &s0 : strokes)
+    {
+        if (!s0.isMod && s0.noStack)
+        {
+            anyNoStack = true;
+            break;
+        }
+    }
+    std::unordered_set<uint64_t> occupiedCells; // FEAT-AIDS
+    bool cellsDirty = false;                    // FEAT-AIDS
 
     for (size_t si = 0; si < strokes.size(); ++si)
     {
@@ -167,6 +187,7 @@ void ps2xGrassBuildIfNeeded(const std::vector<RdGrassStroke> &strokes,
                         {
                             b.posH[3] = 0.0f; // mark dead; compacted at end
                             anyRemoved = true;
+                            cellsDirty = true; // FEAT-AIDS
                         }
                     }
                     else if (st.tool == kGrassThicker)
@@ -190,6 +211,11 @@ void ps2xGrassBuildIfNeeded(const std::vector<RdGrassStroke> &strokes,
             {
                 const uint32_t firstAdded = static_cast<uint32_t>(s_field.blades.size());
                 s_field.blades.insert(s_field.blades.end(), addedCopies.begin(), addedCopies.end());
+                if (anyNoStack && !cellsDirty) // FEAT-AIDS
+                {
+                    for (const RdGrassBlade &ab : addedCopies)
+                        occupiedCells.insert(packCell10(ab.posH[0], ab.posH[1], ab.posH[2]));
+                }
                 RdGrassBatch extraBatch{};
                 extraBatch.firstBlade = firstAdded;
                 extraBatch.bladeCount = static_cast<uint32_t>(addedCopies.size());
@@ -201,6 +227,16 @@ void ps2xGrassBuildIfNeeded(const std::vector<RdGrassStroke> &strokes,
 
         if (s_field.blades.size() >= kRdMaxGrassBlades)
             continue;
+        if (st.noStack && cellsDirty) // FEAT-AIDS: rebuild occupied cells from alive earlier blades after trim/thin
+        {
+            occupiedCells.clear();
+            for (const RdGrassBlade &eb : s_field.blades)
+            {
+                if (eb.posH[3] > 0.0f)
+                    occupiedCells.insert(packCell10(eb.posH[0], eb.posH[1], eb.posH[2]));
+            }
+            cellsDirty = false;
+        }
 
         const float bladesPerUnit2 = (std::clamp(st.density, 10.0f, 1500.0f) / 10000.0f) * clampedDens;
         const uint32_t firstBlade = static_cast<uint32_t>(s_field.blades.size());
@@ -305,6 +341,8 @@ void ps2xGrassBuildIfNeeded(const std::vector<RdGrassStroke> &strokes,
                         continue;
                     if (checkHeight && std::fabs(py - st.refY) > st.heightRange) // FEAT-GRASS3
                         continue;
+                    if (st.noStack && occupiedCells.count(packCell10(px, py, pz)) != 0u) // FEAT-AIDS
+                        continue;
 
                     const float rn = std::clamp(std::sqrt(dist2) / r, 0.0f, 1.0f);
                     if (soft > 0.0f)
@@ -367,6 +405,14 @@ void ps2xGrassBuildIfNeeded(const std::vector<RdGrassStroke> &strokes,
             batch.heightRange = st.heightRange; // FEAT-GRASS3
             computeBatchSphere(s_field.blades, batch, std::max(st.height, st.edgeHeight) * 1.3f);
             s_field.batches.push_back(batch);
+            if (anyNoStack && !cellsDirty) // FEAT-AIDS
+            {
+                for (uint32_t k = firstBlade; k < endBlade; ++k)
+                {
+                    const RdGrassBlade &sb = s_field.blades[k];
+                    occupiedCells.insert(packCell10(sb.posH[0], sb.posH[1], sb.posH[2]));
+                }
+            }
         }
     }
 

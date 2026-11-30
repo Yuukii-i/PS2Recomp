@@ -129,6 +129,14 @@ struct RdEnhanceSettings {
         float density = 1.0f;
     } grass;
 
+    // FEAT-OURSUN
+    struct SkySun {
+        bool on = false;
+        float size = 1.5f;
+        float color[3] = {1.0f, 0.95f, 0.8f};
+        float glow = 0.5f;
+    } skySun;
+
     float sunDir[3] = {0.0f, 1.0f, 0.0f};
     float sunColor[3] = {1.0f, 1.0f, 1.0f};
     float ambient[3] = {0.2f, 0.2f, 0.2f};
@@ -231,3 +239,7 @@ bool ps2xPerfHudEnabled();
 void ps2xPerfHudToggle();
 void ps2xPerfHudGet(RdPerfHudData &out);
 void ps2xPerfHudSetGrassBlades(int n); // FEAT-GRASS
+
+bool ps2xShowOurSun(); // FEAT-OURSUN
+void ps2xSetShowOurSun(bool on); // FEAT-OURSUN
+void ps2xToggleShowOurSun(); // FEAT-OURSUN

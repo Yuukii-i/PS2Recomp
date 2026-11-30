@@ -80,8 +80,10 @@ struct EnhFxUniforms // FEAT-ENH4: std140, matches shaders/fx_effects.frag
     float formExtra[4];         // FEAT-FORM: x = sun
     float brushPreview[4];      // FIX-PREVIEW: xyz = hit point, w = brush radius
     float brushShape[4];        // FEAT-GRASS2: x = centre height, y = edge height, z = show, w = 0
+    float skySun[4];            // FEAT-OURSUN: rgb = color, w = size (rad, 0 = off)
+    float skySunExtra[4];       // FEAT-OURSUN: x = glow, y = showOurSun (0/1)
 };
-static_assert(sizeof(EnhFxUniforms) == (6 * 16 + 487 * 4) * sizeof(float), "std140 layout"); // FEAT-ENH4 FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FEAT-LIGHT1 FEAT-ATMO FIX-SHAFT2 FEAT-LAMP FEAT-NIGHT FEAT-PICK FEAT-BEAM FEAT-MIST FEAT-GLOW FEAT-FORM FIX-PREVIEW FEAT-GRASS2
+static_assert(sizeof(EnhFxUniforms) == (6 * 16 + 489 * 4) * sizeof(float), "std140 layout"); // FEAT-ENH4 FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FEAT-LIGHT1 FEAT-ATMO FIX-SHAFT2 FEAT-LAMP FEAT-NIGHT FEAT-PICK FEAT-BEAM FEAT-MIST FEAT-GLOW FEAT-FORM FIX-PREVIEW FEAT-GRASS2 FEAT-OURSUN
 
 struct EnhShistUniforms // FIX-SCN22: std140, matches shaders/fx_shist.frag
 {
@@ -1540,7 +1542,8 @@ bool enhAnyEffect(const RdEnhanceSettings &s)
            (s.shadows.on && s.shadows.strength > 0.0f) ||
            (s.world.brightness != 1.0f || s.world.sky != 1.0f ||
             s.world.tint[0] != 1.0f || s.world.tint[1] != 1.0f || s.world.tint[2] != 1.0f) || // FEAT-NIGHT
-           (s.form.strength > 0.0f); // FEAT-FORM
+           (s.form.strength > 0.0f) || // FEAT-FORM
+           (s.skySun.on); // FEAT-OURSUN
 }
 
 // False: no usable camera this frame.
@@ -1674,6 +1677,11 @@ bool enhBuildFxUniforms(const RdEnhanceFrame &frame, const RdEnhanceSettings &s,
     u.formGround[2] = s.form.groundColor[2];               // FEAT-FORM
     u.formGround[3] = std::clamp(s.form.smooth, 0.0f, 1.0f); // FEAT-FORM
     u.formExtra[0] = std::clamp(s.form.sun, 0.0f, 1.0f);   // FEAT-FORM
+    u.skySun[0] = s.skySun.color[0];                       // FEAT-OURSUN
+    u.skySun[1] = s.skySun.color[1];                       // FEAT-OURSUN
+    u.skySun[2] = s.skySun.color[2];                       // FEAT-OURSUN
+    u.skySun[3] = s.skySun.on ? (std::clamp(s.skySun.size, 0.2f, 10.0f) * (3.14159265358979323846f / 180.0f)) : 0.0f; // FEAT-OURSUN
+    u.skySunExtra[0] = std::clamp(s.skySun.glow, 0.0f, 2.0f); // FEAT-OURSUN
     return true;
 }
 
@@ -2268,6 +2276,15 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
     const int debugView = ps2xEnhanceDebugView(); // FIX-SCN16
     RdLampSnapshot lampSnap = ps2xLampsSnapshot(); // FEAT-LAMP
     const bool freeCamOn = ps2xFreeCamActive(); // FEAT-LAMP FEAT-PICK
+    if (!freeCamOn && lampSnap.highlightMist) // FEAT-AIDS: turning free cam off turns highlight off
+    {
+        ps2xMistSetHighlight(false);
+        lampSnap.highlightMist = false;
+    }
+    if (!freeCamOn && ps2xShowOurSun()) // FEAT-OURSUN: turns off with free cam
+    {
+        ps2xSetShowOurSun(false);
+    }
     const bool hasBeams = lampSnap.showBeams && !lampSnap.beams.empty(); // FEAT-BEAM
     const bool hasMist = settings.mist.on && !lampSnap.puffs.empty(); // FEAT-MIST
     const bool hasLamps = !lampSnap.lamps.empty() || hasBeams || hasMist || freeCamOn; // FEAT-LAMP FEAT-PICK FEAT-BEAM FEAT-MIST
@@ -2423,7 +2440,12 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
                                     u.brushShape[0] = lampSnap.grassBrush.height;
                                     u.brushShape[1] = lampSnap.grassBrush.edgeHeight;
                                     u.brushShape[2] = 1.0f;
-                                    u.brushShape[3] = 0.0f;
+                                }
+                                else if (brushOn && !erasing) // FEAT-AIDS: fog ellipsoid preview (x = h, z = 2)
+                                {
+                                    u.brushShape[0] = std::max(lampSnap.brush.height, 1.0f);
+                                    u.brushShape[1] = 0.0f;
+                                    u.brushShape[2] = 2.0f;
                                 }
                             }
                             else
@@ -2600,6 +2622,8 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
         }
     }
     static const auto s_mistT0 = std::chrono::steady_clock::now(); // FEAT-GLOW FEAT-MIST
+    u.brushShape[3] = (freeCamOn && lampSnap.highlightMist) ? 1.0f : 0.0f; // FEAT-AIDS
+    u.skySunExtra[1] = (freeCamOn && ps2xShowOurSun()) ? 1.0f : 0.0f;      // FEAT-OURSUN
     const double fxSec = std::chrono::duration<double>(std::chrono::steady_clock::now() - s_mistT0).count();
     const float fxTime = static_cast<float>(std::fmod(fxSec, 10000.0));
     { // FEAT-LAMP FEAT-GLOW
