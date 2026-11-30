@@ -55,11 +55,13 @@ inline bool rdBrushInside(int shape, float angleDeg, float aspect, float radius,
     return ef <= 1.0f;
 }
 
-struct RdGrassStroke // FEAT-GRASS FEAT-GRASS2 FEAT-GRASS3 FEAT-SHAPE FEAT-AREA
+struct RdGrassStroke // FEAT-GRASS FEAT-GRASS2 FEAT-GRASS3 FEAT-SHAPE FEAT-AREA FEAT-AREA2
 {
     bool isMod = false;
-    bool isArea = false; // FEAT-AREA
-    std::vector<float> areaPts; // FEAT-AREA: flattened x,y,z triples
+    bool isArea = false;          // FEAT-AREA
+    bool areaLegacyRange = false; // FEAT-AREA2: old garea= lines without stayLevel,refY
+    bool stayLevel = true;        // FEAT-AREA2: per-area stayLevel flag
+    std::vector<float> areaPts;   // FEAT-AREA: flattened x,y,z triples
     float pos[3] = {0.0f, 0.0f, 0.0f};
     float normal[3] = {0.0f, 1.0f, 0.0f};
     float radius = 150.0f;
@@ -78,9 +80,18 @@ struct RdGrassStroke // FEAT-GRASS FEAT-GRASS2 FEAT-GRASS3 FEAT-SHAPE FEAT-AREA
     int shape = kBrushCircle; // FEAT-SHAPE
     float angle = 0.0f;       // FEAT-SHAPE
     float aspect = 1.0f;      // FEAT-SHAPE
+    bool hasColorGrid = false;       // FEAT-COLOR
+    bool matchGround = false;        // FEAT-COLOR
+    float matchStrength = 1.0f;      // FEAT-COLOR
+    bool skipOtherGround = false;    // FEAT-COLOR
+    float skipTolerance = 0.25f;     // FEAT-COLOR
+    float colorMinX = 0.0f, colorMaxX = 0.0f; // FEAT-COLOR
+    float colorMinZ = 0.0f, colorMaxZ = 0.0f; // FEAT-COLOR
+    float refColor[3] = {0.36f, 0.55f, 0.18f}; // FEAT-COLOR
+    float colorGrid[64][3]{};        // FEAT-COLOR: 8x8 XZ ground RGB samples
 };
 
-struct RdGrassBrush // FEAT-GRASS FEAT-GRASS2 FEAT-GRASS3 FEAT-SHAPE
+struct RdGrassBrush // FEAT-GRASS FEAT-GRASS2 FEAT-GRASS3 FEAT-SHAPE FEAT-COLOR
 {
     bool active = false;
     float radius = 150.0f;
@@ -99,6 +110,12 @@ struct RdGrassBrush // FEAT-GRASS FEAT-GRASS2 FEAT-GRASS3 FEAT-SHAPE
     int shape = kBrushCircle; // FEAT-SHAPE
     float angle = 0.0f;       // FEAT-SHAPE
     float aspect = 3.0f;      // FEAT-SHAPE
+    bool matchGround = false;        // FEAT-COLOR
+    float matchStrength = 1.0f;      // FEAT-COLOR
+    bool skipOtherGround = false;    // FEAT-COLOR
+    float skipTolerance = 0.25f;     // FEAT-COLOR
+    bool hasPickedColor = false;     // FEAT-COLOR
+    float pickedColor[3] = {0.36f, 0.55f, 0.18f}; // FEAT-COLOR
 };
 
 struct RdPuff // FEAT-MIST
@@ -270,6 +287,13 @@ inline float rdPolyAreaXZ(const float *pts3, size_t n)
     return static_cast<float>(std::fabs(sum) * 0.5);
 }
 
+enum RdAreaUse // FEAT-AREA2
+{
+    kAreaUseGrass = 0,
+    kAreaUseFog = 1,
+    kAreaUseCopy = 2
+};
+
 bool ps2xAreaMode();
 void ps2xAreaSetMode(bool on);
 void ps2xAreaToggleMode();
@@ -282,3 +306,51 @@ int ps2xGrassAddArea(const std::vector<float> &pts);
 bool ps2xGrassDeleteEntry(int index);
 bool ps2xGrassDeleteAreaAt(float px, float pz);
 int ps2xMistFillPuffs(const std::vector<RdPuff> &newPuffs);
+
+inline float rdColorGroundDist(const float a[3], const float b[3]) // FEAT-COLOR
+{
+    const float sumA = a[0] + a[1] + a[2] + 1e-4f;
+    const float sumB = b[0] + b[1] + b[2] + 1e-4f;
+    const float ca0 = a[0] / sumA, ca1 = a[1] / sumA, ca2 = a[2] / sumA;
+    const float cb0 = b[0] / sumB, cb1 = b[1] / sumB, cb2 = b[2] / sumB;
+    const float dChroma = std::sqrt((ca0 - cb0) * (ca0 - cb0) + (ca1 - cb1) * (ca1 - cb1) + (ca2 - cb2) * (ca2 - cb2));
+    const float lumA = (a[0] + a[1] + a[2]) / 3.0f;
+    const float lumB = (b[0] + b[1] + b[2]) / 3.0f;
+    return dChroma + 0.3f * std::fabs(lumA - lumB);
+}
+
+inline void rdColorSampleGrid(const RdGrassStroke &st, float px, float pz, float outRgb[3]) // FEAT-COLOR
+{
+    const float spanX = std::max(st.colorMaxX - st.colorMinX, 1e-3f);
+    const float spanZ = std::max(st.colorMaxZ - st.colorMinZ, 1e-3f);
+    float u = (px - st.colorMinX) / spanX * 7.0f;
+    float v = (pz - st.colorMinZ) / spanZ * 7.0f;
+    if (u < 0.0f) u = 0.0f;
+    if (u > 7.0f) u = 7.0f;
+    if (v < 0.0f) v = 0.0f;
+    if (v > 7.0f) v = 7.0f;
+    const int x0 = static_cast<int>(u);
+    const int z0 = static_cast<int>(v);
+    const int x1 = (x0 < 7) ? (x0 + 1) : 7;
+    const int z1 = (z0 < 7) ? (z0 + 1) : 7;
+    const float fx = u - static_cast<float>(x0);
+    const float fz = v - static_cast<float>(z0);
+    const float *c00 = st.colorGrid[z0 * 8 + x0];
+    const float *c10 = st.colorGrid[z0 * 8 + x1];
+    const float *c01 = st.colorGrid[z1 * 8 + x0];
+    const float *c11 = st.colorGrid[z1 * 8 + x1];
+    for (int k = 0; k < 3; ++k)
+    {
+        const float a = c00[k] + (c10[k] - c00[k]) * fx;
+        const float b = c01[k] + (c11[k] - c01[k]) * fx;
+        outRgb[k] = a + (b - a) * fz;
+    }
+}
+
+void ps2xMistSetAlt(bool down); // FEAT-COLOR
+bool ps2xMistAltDown();         // FEAT-COLOR
+void ps2xGrassToggleMatchGround(); // FEAT-COLOR
+void ps2xGrassPickColor(float r, float g, float b); // FEAT-COLOR
+RdGrassStroke ps2xGrassPrepareStroke(const float pos[3], const float normal[3], float refY); // FEAT-COLOR
+RdGrassStroke ps2xGrassPrepareArea(const std::vector<float> &pts); // FEAT-COLOR
+int ps2xGrassCommitSampledStroke(const RdGrassStroke &st); // FEAT-COLOR

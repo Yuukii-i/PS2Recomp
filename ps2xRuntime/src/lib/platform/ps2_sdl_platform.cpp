@@ -1566,14 +1566,17 @@ namespace // FIX-RDG4Q
                     }
                 }
                 if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat &&
-                    !ps2xSdlImGuiWantsKeyboard() && ps2xFreeCamActive() && ps2xGrassBrushActive()) // FEAT-GRASS2 FEAT-GRASS3
+                    !ps2xSdlImGuiWantsKeyboard() && ps2xFreeCamActive() &&
+                    (ps2xGrassBrushActive() || (ps2xMistBrushActive() && ps2xAreaMode()))) // FEAT-GRASS2 FEAT-GRASS3 FEAT-AREA2
                 {
-                    if (ev.key.scancode >= SDL_SCANCODE_1 && ev.key.scancode <= SDL_SCANCODE_7)
+                    if (ps2xGrassBrushActive() && ev.key.scancode >= SDL_SCANCODE_1 && ev.key.scancode <= SDL_SCANCODE_7)
                         ps2xGrassSetTool(1 + static_cast<int>(ev.key.scancode - SDL_SCANCODE_1));
-                    else if (ev.key.scancode == SDL_SCANCODE_T)
+                    else if (ps2xGrassBrushActive() && ev.key.scancode == SDL_SCANCODE_T)
                         ps2xGrassTogglePlaceOnce();
                     else if (ev.key.scancode == SDL_SCANCODE_V)
                         ps2xGrassToggleStayLevel();
+                    else if (ps2xGrassBrushActive() && ev.key.scancode == SDL_SCANCODE_C) // FEAT-COLOR
+                        ps2xGrassToggleMatchGround();
                 }
                 if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat &&
                     !ps2xSdlImGuiWantsKeyboard() && ps2xFreeCamActive()) // FEAT-AIDS: N no-stack, M highlight fog
@@ -1820,6 +1823,10 @@ namespace // FIX-RDG4Q
                                    g_sdl.keys[SDL_SCANCODE_RCTRL].load(std::memory_order_relaxed)) &&
                                   !ps2xSdlImGuiWantsKeyboard(); // FEAT-MIST
                 ps2xMistSetCtrl(ctrl); // FEAT-MIST
+                const bool alt = (g_sdl.keys[SDL_SCANCODE_LALT].load(std::memory_order_relaxed) ||
+                                  g_sdl.keys[SDL_SCANCODE_RALT].load(std::memory_order_relaxed)) &&
+                                 !ps2xSdlImGuiWantsKeyboard(); // FEAT-COLOR
+                ps2xMistSetAlt(alt); // FEAT-COLOR
                 SDL_ShowCursor();
                 const int32_t dstW = g_sdl.presentDstW.load(std::memory_order_relaxed);
                 const int32_t dstH = g_sdl.presentDstH.load(std::memory_order_relaxed);

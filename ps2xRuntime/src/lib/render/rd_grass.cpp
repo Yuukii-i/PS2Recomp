@@ -257,11 +257,12 @@ void ps2xGrassBuildIfNeeded(const std::vector<RdGrassStroke> &strokes,
         }
 
         const float soft = std::clamp(st.softEdge, 0.0f, 1.0f);
-        const bool checkSlope = (st.maxSlopeDeg < 89.9f); // FEAT-GRASS3
+        const bool areaUseLimits = !st.isArea || st.areaLegacyRange || st.stayLevel; // FEAT-AREA2
+        const bool checkSlope = areaUseLimits && (st.maxSlopeDeg < 89.9f); // FEAT-GRASS3 FEAT-AREA2
         const float cosMaxSlope = checkSlope
                                       ? std::cos(std::clamp(st.maxSlopeDeg, 0.0f, 90.0f) * (3.14159265358979323846f / 180.0f))
                                       : -1.0f;
-        const bool checkHeight = (st.heightRange < 1e8f); // FEAT-GRASS3
+        const bool checkHeight = areaUseLimits && (st.heightRange < 1e8f); // FEAT-GRASS3 FEAT-AREA2
 
         const size_t nAreaPts = st.isArea ? (st.areaPts.size() / 3u) : 0u; // FEAT-AREA
         if (st.isArea && nAreaPts < 3u)
@@ -289,8 +290,19 @@ void ps2xGrassBuildIfNeeded(const std::vector<RdGrassStroke> &strokes,
                 if (az < aabbMinZ) aabbMinZ = az;
                 if (az > aabbMaxZ) aabbMaxZ = az;
             }
-            yLow = checkHeight ? (minY - st.heightRange) : -1e30f;
-            yHigh = checkHeight ? (maxY + st.heightRange) : 1e30f;
+            if (checkHeight) // FEAT-AREA2
+            {
+                if (st.areaLegacyRange)
+                {
+                    yLow = minY - st.heightRange;
+                    yHigh = maxY + st.heightRange;
+                }
+                else
+                {
+                    yLow = st.refY - st.heightRange;
+                    yHigh = st.refY + st.heightRange;
+                }
+            }
             aabbMinY = yLow;
             aabbMaxY = yHigh;
             const float polyArea = rdPolyAreaXZ(st.areaPts.data(), nAreaPts);
@@ -398,6 +410,21 @@ void ps2xGrassBuildIfNeeded(const std::vector<RdGrassStroke> &strokes,
                         if (rand01(rng) < skipProb)
                             continue;
                     }
+                    float baseR = st.color[0], baseG = st.color[1], baseB = st.color[2]; // FEAT-COLOR
+                    if (st.hasColorGrid)
+                    {
+                        float gRgb[3]{};
+                        rdColorSampleGrid(st, px, pz, gRgb);
+                        if (st.skipOtherGround && rdColorGroundDist(gRgb, st.refColor) > st.skipTolerance)
+                            continue;
+                        if (st.matchGround)
+                        {
+                            const float ms = std::clamp(st.matchStrength, 0.0f, 1.0f);
+                            baseR = st.color[0] + (gRgb[0] - st.color[0]) * ms;
+                            baseG = st.color[1] + (gRgb[1] - st.color[1]) * ms;
+                            baseB = st.color[2] + (gRgb[2] - st.color[2]) * ms;
+                        }
+                    }
 
                     // Subtle clump hash so clumping does not hide the height profile
                     const int32_t cx = static_cast<int32_t>(std::floor(px / kClumpCell));
@@ -425,9 +452,9 @@ void ps2xGrassBuildIfNeeded(const std::vector<RdGrassStroke> &strokes,
                     b.normYaw[1] = ny;
                     b.normYaw[2] = nz;
                     b.normYaw[3] = yaw;
-                    b.colorBend[0] = st.color[0] * cMul;
-                    b.colorBend[1] = st.color[1] * cMul;
-                    b.colorBend[2] = st.color[2] * cMul;
+                    b.colorBend[0] = baseR * cMul;
+                    b.colorBend[1] = baseG * cMul;
+                    b.colorBend[2] = baseB * cMul;
                     b.colorBend[3] = bend;
                     b.phasePad[0] = phase;
                     s_field.blades.push_back(b);

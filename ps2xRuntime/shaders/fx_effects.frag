@@ -73,8 +73,9 @@ layout(std140, set = 0, binding = 6) uniform Settings {
     vec4 uSkySun;           // FEAT-OURSUN: rgb = color, w = size (rad, 0 = off)
     vec4 uSkySunExtra;      // FEAT-OURSUN: x = glow, y = showOurSun (0/1)
     vec4 uShapeInfo;        // FEAT-SHAPE: x = shape (0/1/2), y = angle (rad), z = aspect
-    vec4 uAreaInfo;         // FEAT-AREA: x = count, y = closed (0/1)
+    vec4 uAreaInfo;         // FEAT-AREA: x = count, y = closed (0/1), z = use (0=grass, 1=fog, 2=copy)
     vec4 uAreaPts[32];      // FEAT-AREA: xyz = point pos
+    vec4 uAreaLevel;        // FEAT-AREA2: x = stayLevel (0/1), y = refY, z = cosMaxSlope, w = heightRange
 };
 
 layout(set = 0, binding = 7) uniform sampler2DShadow uSunMap; // FEAT-SCN4
@@ -159,6 +160,13 @@ vec3 edgeDelta(Surface centre, vec2 p, vec2 axis)
         }
     }
     return best;
+}
+
+vec3 areaUseColor(int use) // FEAT-AREA2: grass green, fog cyan, copy orange
+{
+    if (use == 1) return vec3(0.2, 0.85, 1.0);
+    if (use == 2) return vec3(1.0, 0.55, 0.1);
+    return vec3(0.2, 0.9, 0.25);
 }
 
 vec3 normalAt(Surface s, vec2 p)
@@ -1102,32 +1110,60 @@ void main()
         }
     }
 
-    if (!s.sky && uLampInfo.y > 0.5 && uAreaInfo.x > 0.5) // FEAT-AREA: polygon selector preview
+    if (uLampInfo.y > 0.5 && uAreaInfo.x > 0.5) // FEAT-AREA FEAT-AREA2: polygon selector preview
     {
         int nPts = clamp(int(uAreaInfo.x + 0.5), 0, 32);
-        float lw = max(2.0, s.dist * 0.0025);
-        vec3 lineCol = vec3(0.35, 1.0, 0.55);
-        for (int i = 0; i + 1 < nPts; ++i)
+        vec3 lineCol = areaUseColor(int(uAreaInfo.z + 0.5));
+        if (!s.sky)
         {
-            vec2 a = uAreaPts[i].xz;
-            vec2 b = uAreaPts[i + 1].xz;
-            vec2 ab = b - a;
-            float ab2 = dot(ab, ab);
-            float t = (ab2 > 1e-6) ? clamp(dot(s.world.xz - a, ab) / ab2, 0.0, 1.0) : 0.0;
-            float d = length(s.world.xz - (a + ab * t));
-            if (d < lw)
-                color = mix(color, lineCol, 0.85);
-        }
-        if (uAreaInfo.y > 0.5 && nPts >= 3)
-        {
-            vec2 a = uAreaPts[nPts - 1].xz;
-            vec2 b = uAreaPts[0].xz;
-            vec2 ab = b - a;
-            float segLen = length(ab);
-            float t = (segLen > 1e-4) ? clamp(dot(s.world.xz - a, ab) / (segLen * segLen), 0.0, 1.0) : 0.0;
-            float d = length(s.world.xz - (a + ab * t));
-            if (d < lw && fract((t * segLen) / (lw * 6.0)) < 0.5)
-                color = mix(color, lineCol, 0.75);
+            if (nPts >= 3)
+            {
+                bool inside = false;
+                int j = nPts - 1;
+                for (int i = 0; i < nPts; j = i++)
+                {
+                    vec2 pi = uAreaPts[i].xz;
+                    vec2 pj = uAreaPts[j].xz;
+                    if (((pi.y > s.world.z) != (pj.y > s.world.z)) &&
+                        (s.world.x < (pj.x - pi.x) * (s.world.z - pi.y) / (pj.y - pi.y) + pi.x))
+                        inside = !inside;
+                }
+                if (inside)
+                {
+                    vec3 tintCol = lineCol;
+                    if (uAreaLevel.x > 0.5)
+                    {
+                        vec3 nSurf = normalAt(s, p);
+                        bool excluded = (abs(s.world.y - uAreaLevel.y) > uAreaLevel.w) || (abs(nSurf.y) < uAreaLevel.z);
+                        if (excluded)
+                            tintCol = vec3(1.0, 0.15, 0.15);
+                    }
+                    color = mix(color, tintCol, 0.20);
+                }
+            }
+            float lw = max(2.0, s.dist * 0.0025);
+            for (int i = 0; i + 1 < nPts; ++i)
+            {
+                vec2 a = uAreaPts[i].xz;
+                vec2 b = uAreaPts[i + 1].xz;
+                vec2 ab = b - a;
+                float ab2 = dot(ab, ab);
+                float t = (ab2 > 1e-6) ? clamp(dot(s.world.xz - a, ab) / ab2, 0.0, 1.0) : 0.0;
+                float d = length(s.world.xz - (a + ab * t));
+                if (d < lw)
+                    color = mix(color, lineCol, 0.85);
+            }
+            if (uAreaInfo.y > 0.5 && nPts >= 3)
+            {
+                vec2 a = uAreaPts[nPts - 1].xz;
+                vec2 b = uAreaPts[0].xz;
+                vec2 ab = b - a;
+                float segLen = length(ab);
+                float t = (segLen > 1e-4) ? clamp(dot(s.world.xz - a, ab) / (segLen * segLen), 0.0, 1.0) : 0.0;
+                float d = length(s.world.xz - (a + ab * t));
+                if (d < lw && fract((t * segLen) / (lw * 6.0)) < 0.5)
+                    color = mix(color, lineCol, 0.75);
+            }
         }
         for (int i = 0; i < nPts; ++i)
         {

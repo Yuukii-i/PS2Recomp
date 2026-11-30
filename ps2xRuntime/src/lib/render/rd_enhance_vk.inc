@@ -83,10 +83,11 @@ struct EnhFxUniforms // FEAT-ENH4: std140, matches shaders/fx_effects.frag
     float skySun[4];            // FEAT-OURSUN: rgb = color, w = size (rad, 0 = off)
     float skySunExtra[4];       // FEAT-OURSUN: x = glow, y = showOurSun (0/1)
     float shapeInfo[4];         // FEAT-SHAPE: x = shape (0/1/2), y = angle (rad), z = aspect
-    float areaInfo[4];          // FEAT-AREA: x = count, y = closed (0/1)
+    float areaInfo[4];          // FEAT-AREA: x = count, y = closed (0/1), z = use (0=grass, 1=fog, 2=copy)
     float areaPts[32][4];       // FEAT-AREA: xyz = point pos
+    float areaLevel[4];         // FEAT-AREA2: x = stayLevel (0/1), y = refY, z = cosMaxSlope, w = heightRange
 };
-static_assert(sizeof(EnhFxUniforms) == (6 * 16 + 523 * 4) * sizeof(float), "std140 layout"); // FEAT-ENH4 FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FEAT-LIGHT1 FEAT-ATMO FIX-SHAFT2 FEAT-LAMP FEAT-NIGHT FEAT-PICK FEAT-BEAM FEAT-MIST FEAT-GLOW FEAT-FORM FIX-PREVIEW FEAT-GRASS2 FEAT-OURSUN FEAT-SHAPE FEAT-AREA
+static_assert(sizeof(EnhFxUniforms) == (6 * 16 + 524 * 4) * sizeof(float), "std140 layout"); // FEAT-ENH4 FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FEAT-LIGHT1 FEAT-ATMO FIX-SHAFT2 FEAT-LAMP FEAT-NIGHT FEAT-PICK FEAT-BEAM FEAT-MIST FEAT-GLOW FEAT-FORM FIX-PREVIEW FEAT-GRASS2 FEAT-OURSUN FEAT-SHAPE FEAT-AREA FEAT-AREA2
 
 struct EnhShistUniforms // FIX-SCN22: std140, matches shaders/fx_shist.frag
 {
@@ -462,6 +463,8 @@ void enhDestroySunFlare() // FIX-SUN1
     s_sun = EnhSunState{};
 }
 
+void enhDestroyColorReadback(); // FEAT-COLOR
+
 // Caller guarantees the GPU is not using any of these (device idle, or never submitted).
 // The Enhanced post stage only. // FEAT-FSR1
 void enhDestroyPostTargets()
@@ -498,6 +501,7 @@ void enhDestroyPostTargets()
         vkDestroyImage(s_vk.device, s_enh.copyImage, nullptr);
     if (s_enh.copyMem != VK_NULL_HANDLE)
         vkFreeMemory(s_vk.device, s_enh.copyMem, nullptr);
+    enhDestroyColorReadback(); // FEAT-COLOR
 
     s_enh.pipeline = VK_NULL_HANDLE;
     s_enh.pipeLayout = VK_NULL_HANDLE;
@@ -887,9 +891,224 @@ EnhVerifySlot *enhVerifyAcquire() // PROBE-ENH1
     return &slot;
 }
 
+enum ColorReqKind // FEAT-COLOR
+{
+    kColorReqPick = 0,
+    kColorReqGrid = 1
+};
+
+struct ColorSampleCell // FEAT-COLOR
+{
+    bool valid = false;
+    int32_t px = 0;
+    int32_t py = 0;
+};
+
+struct ColorSampleReq // FEAT-COLOR
+{
+    ColorReqKind kind = kColorReqPick;
+    int32_t pickX = 0;
+    int32_t pickY = 0;
+    RdGrassStroke stroke{};
+    bool hasPickedRef = false;
+    ColorSampleCell cells[64]{};
+    int32_t rectX = 0;
+    int32_t rectY = 0;
+    uint32_t rectW = 0;
+    uint32_t rectH = 0;
+};
+
+struct ColorReadbackState // FEAT-COLOR
+{
+    std::vector<ColorSampleReq> queue;
+    bool inFlight = false;
+    bool recorded = false;
+    uint32_t frameIdx = 0;
+    ColorSampleReq active{};
+    BufferCopy buf{};
+    VkDeviceSize bufCap = 0;
+    bool coherent = true;
+} s_colorReadback;
+
+bool createColorReadbackBuffer(VkDeviceSize size, BufferCopy &out, bool &outCoherent) // FEAT-COLOR
+{
+    VkBufferCreateInfo bci{};
+    bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bci.size = size;
+    bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    if (vkCreateBuffer(s_vk.device, &bci, nullptr, &out.buffer) != VK_SUCCESS)
+        return false;
+
+    VkMemoryRequirements req{};
+    vkGetBufferMemoryRequirements(s_vk.device, out.buffer, &req);
+    uint32_t memType = findMemoryType(
+        req.memoryTypeBits,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+    if (memType == UINT32_MAX)
+    {
+        memType = findMemoryType(
+            req.memoryTypeBits,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    }
+    if (memType == UINT32_MAX)
+    {
+        vkDestroyBuffer(s_vk.device, out.buffer, nullptr);
+        out.buffer = VK_NULL_HANDLE;
+        return false;
+    }
+
+    VkPhysicalDeviceMemoryProperties mp{};
+    vkGetPhysicalDeviceMemoryProperties(s_vk.physicalDevice, &mp);
+    outCoherent = (mp.memoryTypes[memType].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+
+    VkMemoryAllocateInfo mai{};
+    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    mai.allocationSize = req.size;
+    mai.memoryTypeIndex = memType;
+    if (vkAllocateMemory(s_vk.device, &mai, nullptr, &out.memory) != VK_SUCCESS)
+    {
+        vkDestroyBuffer(s_vk.device, out.buffer, nullptr);
+        out.buffer = VK_NULL_HANDLE;
+        return false;
+    }
+    if (vkBindBufferMemory(s_vk.device, out.buffer, out.memory, 0) != VK_SUCCESS ||
+        vkMapMemory(s_vk.device, out.memory, 0, size, 0, &out.mapped) != VK_SUCCESS)
+    {
+        enhDestroyBuffer(out);
+        return false;
+    }
+    return true;
+}
+
+void enhDestroyColorReadback() // FEAT-COLOR
+{
+    enhDestroyBuffer(s_colorReadback.buf);
+    s_colorReadback.bufCap = 0;
+    s_colorReadback.coherent = true;
+    s_colorReadback.inFlight = false;
+    s_colorReadback.recorded = false;
+    s_colorReadback.queue.clear();
+}
+
+void enhanceColorCollect(uint32_t frameIdx) // FEAT-COLOR: called only after frameIdx fence signalled
+{
+    if (!s_colorReadback.inFlight || !s_colorReadback.recorded || s_colorReadback.frameIdx != frameIdx)
+        return;
+
+    const ColorSampleReq &req = s_colorReadback.active;
+    if (s_colorReadback.buf.mapped && req.rectW > 0 && req.rectH > 0)
+    {
+        if (!s_colorReadback.coherent)
+        {
+            VkMappedMemoryRange range{};
+            range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+            range.memory = s_colorReadback.buf.memory;
+            range.offset = 0;
+            range.size = VK_WHOLE_SIZE;
+            vkInvalidateMappedMemoryRanges(s_vk.device, 1, &range);
+        }
+
+        const uint8_t *pxData = static_cast<const uint8_t *>(s_colorReadback.buf.mapped);
+        auto readPixel = [&](int32_t x, int32_t y, float outRgb[3]) {
+            const int32_t cx = std::clamp(x, req.rectX, req.rectX + static_cast<int32_t>(req.rectW) - 1);
+            const int32_t cy = std::clamp(y, req.rectY, req.rectY + static_cast<int32_t>(req.rectH) - 1);
+            const size_t off = (static_cast<size_t>(cy - req.rectY) * req.rectW + static_cast<size_t>(cx - req.rectX)) * 4u;
+            outRgb[0] = static_cast<float>(pxData[off + 0u]) / 255.0f;
+            outRgb[1] = static_cast<float>(pxData[off + 1u]) / 255.0f;
+            outRgb[2] = static_cast<float>(pxData[off + 2u]) / 255.0f;
+        };
+
+        if (req.kind == kColorReqPick)
+        {
+            float sumR = 0.0f, sumG = 0.0f, sumB = 0.0f;
+            for (int32_t dy = -1; dy <= 1; ++dy)
+            {
+                for (int32_t dx = -1; dx <= 1; ++dx)
+                {
+                    float rgb[3]{};
+                    readPixel(req.pickX + dx, req.pickY + dy, rgb);
+                    sumR += rgb[0];
+                    sumG += rgb[1];
+                    sumB += rgb[2];
+                }
+            }
+            const float avgR = sumR / 9.0f;
+            const float avgG = sumG / 9.0f;
+            const float avgB = sumB / 9.0f;
+            ps2xGrassPickColor(avgR, avgG, avgB);
+            ps2xSafeLog("[color] pick=%.3f,%.3f,%.3f\n", avgR, avgG, avgB);
+        }
+        else
+        {
+            RdGrassStroke st = req.stroke;
+            int validCount = 0;
+            for (int i = 0; i < 64; ++i)
+            {
+                if (req.cells[i].valid)
+                {
+                    readPixel(req.cells[i].px, req.cells[i].py, st.colorGrid[i]);
+                    ++validCount;
+                }
+            }
+            if (validCount == 0)
+            {
+                st.hasColorGrid = false;
+                st.skipOtherGround = false;
+                ps2xSafeLog("[color] sample valid=0/64 (keeping brush colour)\n");
+            }
+            else
+            {
+                for (int i = 0; i < 64; ++i)
+                {
+                    if (req.cells[i].valid)
+                        continue;
+                    const int ix = i & 7;
+                    const int iz = i >> 3;
+                    int bestJ = -1;
+                    int bestD2 = 999999;
+                    for (int j = 0; j < 64; ++j)
+                    {
+                        if (!req.cells[j].valid)
+                            continue;
+                        const int jx = j & 7;
+                        const int jz = j >> 3;
+                        const int d2 = (ix - jx) * (ix - jx) + (iz - jz) * (iz - jz);
+                        if (d2 < bestD2)
+                        {
+                            bestD2 = d2;
+                            bestJ = j;
+                        }
+                    }
+                    if (bestJ >= 0)
+                    {
+                        st.colorGrid[i][0] = st.colorGrid[bestJ][0];
+                        st.colorGrid[i][1] = st.colorGrid[bestJ][1];
+                        st.colorGrid[i][2] = st.colorGrid[bestJ][2];
+                    }
+                }
+                st.hasColorGrid = true;
+                if (!req.hasPickedRef)
+                {
+                    const float refX = (st.isArea && st.areaPts.size() >= 3u) ? st.areaPts[0] : st.pos[0];
+                    const float refZ = (st.isArea && st.areaPts.size() >= 3u) ? st.areaPts[2] : st.pos[2];
+                    rdColorSampleGrid(st, refX, refZ, st.refColor);
+                }
+                ps2xSafeLog("[color] sample valid=%d/64\n", validCount);
+            }
+            ps2xGrassCommitSampledStroke(st);
+        }
+    }
+
+    s_colorReadback.inFlight = false;
+    s_colorReadback.recorded = false;
+}
+
 // Called once the fence of frameIdx has completed, so its copies are finished.
 void enhanceVerifyCollect(uint32_t frameIdx) // PROBE-ENH1
 {
+    enhanceColorCollect(frameIdx); // FEAT-COLOR
+    enhanceColorCollect(frameIdx); // FEAT-COLOR
     if (frameIdx >= s_enh.verify.size())
         return;
     EnhVerifySlot &slot = s_enh.verify[frameIdx];
@@ -906,6 +1125,140 @@ void enhanceVerifyCollect(uint32_t frameIdx) // PROBE-ENH1
 
     ps2xSafeLog("[enh] verify frame=%llu maxdiff=%d w=%u h=%u\n",
                 static_cast<unsigned long long>(slot.frame), maxDiff, slot.w, slot.h);
+}
+
+void enhQueueGridColorSample(RdGrassStroke st, // FEAT-COLOR
+                             const float clipFromWorld[16],
+                             const float viewport[4],
+                             const float camPos[3],
+                             uint32_t targetW,
+                             uint32_t targetH,
+                             bool hasPickedRef,
+                             float minX, float maxX,
+                             float minZ, float maxZ)
+{
+    uint64_t scnGen = 0;
+    const std::shared_ptr<const RdScenery> scn = ps2xSceneryCurrent(scnGen);
+    st.colorMinX = minX;
+    st.colorMaxX = maxX;
+    st.colorMinZ = minZ;
+    st.colorMaxZ = maxZ;
+
+    ColorSampleReq req{};
+    req.kind = kColorReqGrid;
+    req.stroke = std::move(st);
+    req.hasPickedRef = hasPickedRef;
+
+    int32_t rMinX = static_cast<int32_t>(targetW);
+    int32_t rMinY = static_cast<int32_t>(targetH);
+    int32_t rMaxX = -1;
+    int32_t rMaxY = -1;
+
+    auto raycastScn = [&](const float ro[3], const float rd[3], float maxT, float &outT) -> bool {
+        if (!scn)
+            return false;
+        float bestT = maxT;
+        bool hit = false;
+        for (const RdSceneryPiece &pc : scn->pieces)
+        {
+            const size_t nv = pc.positions.size() / 3u;
+            for (size_t ii = 0; ii + 2u < pc.indices.size(); ii += 3u)
+            {
+                const uint32_t i0 = pc.indices[ii], i1 = pc.indices[ii + 1u], i2 = pc.indices[ii + 2u];
+                if (i0 >= nv || i1 >= nv || i2 >= nv) continue;
+                const float *v0 = &pc.positions[i0 * 3u];
+                const float *v1 = &pc.positions[i1 * 3u];
+                const float *v2 = &pc.positions[i2 * 3u];
+                const float e1[3] = {v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2]};
+                const float e2[3] = {v2[0] - v0[0], v2[1] - v0[1], v2[2] - v0[2]};
+                const float pvec[3] = {rd[1] * e2[2] - rd[2] * e2[1], rd[2] * e2[0] - rd[0] * e2[2], rd[0] * e2[1] - rd[1] * e2[0]};
+                const float det = e1[0] * pvec[0] + e1[1] * pvec[1] + e1[2] * pvec[2];
+                if (std::fabs(det) < 1e-7f) continue;
+                const float invDet = 1.0f / det;
+                const float tvec[3] = {ro[0] - v0[0], ro[1] - v0[1], ro[2] - v0[2]};
+                const float bu = (tvec[0] * pvec[0] + tvec[1] * pvec[1] + tvec[2] * pvec[2]) * invDet;
+                if (bu < 0.0f || bu > 1.0f) continue;
+                const float qvec[3] = {tvec[1] * e1[2] - tvec[2] * e1[1], tvec[2] * e1[0] - tvec[0] * e1[2], tvec[0] * e1[1] - tvec[1] * e1[0]};
+                const float bv = (rd[0] * qvec[0] + rd[1] * qvec[1] + rd[2] * qvec[2]) * invDet;
+                if (bv < 0.0f || bu + bv > 1.0f) continue;
+                const float t = (e2[0] * qvec[0] + e2[1] * qvec[1] + e2[2] * qvec[2]) * invDet;
+                if (t > 1e-3f && t < bestT)
+                {
+                    bestT = t;
+                    hit = true;
+                }
+            }
+        }
+        outT = bestT;
+        return hit;
+    };
+
+    const float rayTopY = req.stroke.pos[1] + 5000.0f;
+    const float downDir[3] = {0.0f, -1.0f, 0.0f};
+    for (int iz = 0; iz < 8; ++iz)
+    {
+        const float sz = minZ + (static_cast<float>(iz) + 0.5f) / 8.0f * (maxZ - minZ);
+        for (int ix = 0; ix < 8; ++ix)
+        {
+            const float sx = minX + (static_cast<float>(ix) + 0.5f) / 8.0f * (maxX - minX);
+            const float ro[3] = {sx, rayTopY, sz};
+            float downT = 0.0f;
+            if (!raycastScn(ro, downDir, 1e30f, downT))
+                continue;
+            const float sy = rayTopY - downT;
+
+            float clip[4]{};
+            for (int r = 0; r < 4; ++r)
+                clip[r] = clipFromWorld[0 * 4 + r] * sx + clipFromWorld[1 * 4 + r] * sy +
+                          clipFromWorld[2 * 4 + r] * sz + clipFromWorld[3 * 4 + r];
+            if (clip[3] <= 0.0f)
+                continue;
+            const float fx = (clip[0] / clip[3] * 0.5f + 0.5f) * viewport[2] + viewport[0];
+            const float fy = (clip[1] / clip[3] * 0.5f + 0.5f) * viewport[3] + viewport[1];
+            const int32_t pixX = static_cast<int32_t>(std::floor(fx));
+            const int32_t pixY = static_cast<int32_t>(std::floor(fy));
+            if (pixX < 0 || pixX >= static_cast<int32_t>(targetW) ||
+                pixY < 0 || pixY >= static_cast<int32_t>(targetH))
+                continue;
+
+            const float dx = sx - camPos[0];
+            const float dy = sy - camPos[1];
+            const float dz = sz - camPos[2];
+            const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+            if (dist > 1e-3f)
+            {
+                const float camDir[3] = {dx / dist, dy / dist, dz / dist};
+                float occT = 0.0f;
+                if (raycastScn(camPos, camDir, dist * 0.99f, occT))
+                    continue; // hidden by scenery
+            }
+
+            ColorSampleCell &cell = req.cells[iz * 8 + ix];
+            cell.valid = true;
+            cell.px = pixX;
+            cell.py = pixY;
+            rMinX = std::min(rMinX, pixX);
+            rMinY = std::min(rMinY, pixY);
+            rMaxX = std::max(rMaxX, pixX);
+            rMaxY = std::max(rMaxY, pixY);
+        }
+    }
+
+    if (rMaxX >= rMinX && rMaxY >= rMinY)
+    {
+        req.rectX = rMinX;
+        req.rectY = rMinY;
+        req.rectW = static_cast<uint32_t>(rMaxX - rMinX + 1);
+        req.rectH = static_cast<uint32_t>(rMaxY - rMinY + 1);
+    }
+    else
+    {
+        req.rectX = 0;
+        req.rectY = 0;
+        req.rectW = 1;
+        req.rectH = 1;
+    }
+    s_colorReadback.queue.push_back(std::move(req));
 }
 
 // ---- FEAT-ENH2: debug views
@@ -2487,7 +2840,36 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
                     s_hasLastDragPos = false;
                     ps2xLampsEndUndoGroup();
                 }
-                if (lampSnap.areaMode) // FEAT-AREA: point-by-point selection; no painting or dragging
+                if (grassBrushOn && ps2xMistAltDown()) // FEAT-COLOR: Alt+click picks ground colour; no painting
+                {
+                    if (s_brushing)
+                    {
+                        s_brushing = false;
+                        ps2xLampsEndUndoGroup();
+                    }
+                    s_hasLastPaint = false;
+                    if (pressed && s_vk.targetW > 0 && s_vk.targetH > 0)
+                    {
+                        const int32_t maxW = static_cast<int32_t>(s_vk.targetW) - 1;
+                        const int32_t maxH = static_cast<int32_t>(s_vk.targetH) - 1;
+                        const int32_t pickX = std::clamp(static_cast<int32_t>(std::floor(px)), 0, maxW);
+                        const int32_t pickY = std::clamp(static_cast<int32_t>(std::floor(py)), 0, maxH);
+                        const int32_t rX0 = std::max(0, pickX - 1);
+                        const int32_t rY0 = std::max(0, pickY - 1);
+                        const int32_t rX1 = std::min(maxW, pickX + 1);
+                        const int32_t rY1 = std::min(maxH, pickY + 1);
+                        ColorSampleReq req{};
+                        req.kind = kColorReqPick;
+                        req.pickX = pickX;
+                        req.pickY = pickY;
+                        req.rectX = rX0;
+                        req.rectY = rY0;
+                        req.rectW = static_cast<uint32_t>(rX1 - rX0 + 1);
+                        req.rectH = static_cast<uint32_t>(rY1 - rY0 + 1);
+                        s_colorReadback.queue.push_back(std::move(req));
+                    }
+                }
+                else if (lampSnap.areaMode) // FEAT-AREA: point-by-point selection; no painting or dragging
                 {
                     if (s_brushing)
                     {
@@ -2564,9 +2946,24 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
                             int added = -1;
                             if (grassBrushOn)
                             {
-                                added = isGrassSculpt
-                                            ? ps2xGrassAddMod(paintPos, lampSnap.grassBrush.tool, lampSnap.grassBrush.strength)
-                                            : ps2xGrassAddStroke(paintPos, hitN, s_hasRefY ? s_refY : paintPos[1]);
+                                if (isGrassSculpt)
+                                {
+                                    added = ps2xGrassAddMod(paintPos, lampSnap.grassBrush.tool, lampSnap.grassBrush.strength);
+                                }
+                                else if (lampSnap.grassBrush.matchGround || lampSnap.grassBrush.skipOtherGround) // FEAT-COLOR
+                                {
+                                    RdGrassStroke st = ps2xGrassPrepareStroke(paintPos, hitN, s_hasRefY ? s_refY : paintPos[1]);
+                                    const float r = lampSnap.grassBrush.radius;
+                                    enhQueueGridColorSample(std::move(st), u.clipFromWorld, u.viewport, u.camPos,
+                                                            s_vk.targetW, s_vk.targetH, lampSnap.grassBrush.hasPickedColor,
+                                                            paintPos[0] - r, paintPos[0] + r,
+                                                            paintPos[2] - r, paintPos[2] + r);
+                                    added = 0;
+                                }
+                                else
+                                {
+                                    added = ps2xGrassAddStroke(paintPos, hitN, s_hasRefY ? s_refY : paintPos[1]);
+                                }
                             }
                             else
                             {
@@ -2664,7 +3061,7 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
             s_hasLastDragPos = false;
         }
     }
-    if (!freeCamOn || (!lampSnap.brush.active && !lampSnap.grassBrush.active)) // FEAT-AREA
+    if (!freeCamOn) // FEAT-AREA2: keep selection across brush switches; clear only on freeCam off / Esc / P / stage change
     {
         if (lampSnap.areaMode || !lampSnap.areaPts.empty())
         {
@@ -2674,7 +3071,7 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
             lampSnap.areaPts.clear();
         }
     }
-    else if (lampSnap.areaMode) // FEAT-AREA
+    else if (lampSnap.areaMode && (lampSnap.brush.active || lampSnap.grassBrush.active)) // FEAT-AREA FEAT-AREA2
     {
         std::vector<float> fillPts;
         if (ps2xAreaTakeFillRequest(fillPts))
@@ -2682,15 +3079,33 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
             const size_t nPts = fillPts.size() / 3u;
             if (!lampSnap.brush.active && lampSnap.grassBrush.active)
             {
-                const int idx = ps2xGrassAddArea(fillPts);
-                lampSnap = ps2xLampsSnapshot();
-                if (idx >= 0)
+                if (lampSnap.grassBrush.matchGround || lampSnap.grassBrush.skipOtherGround) // FEAT-COLOR
                 {
-                    uint64_t scnGen = 0;
-                    const std::shared_ptr<const RdScenery> scn = ps2xSceneryCurrent(scnGen);
-                    const RdGrassField *field = nullptr;
-                    ps2xGrassBuildIfNeeded(lampSnap.grassStrokes, lampSnap.grassGen, settings.grass.density, scn, scnGen, field);
-                    ps2xSafeLog("[area] grass pts=%zu blades=%u\n", nPts, ps2xGrassGetAreaBlades(static_cast<size_t>(idx)));
+                    float minX = 1e30f, maxX = -1e30f, minZ = 1e30f, maxZ = -1e30f;
+                    for (size_t k = 0; k < nPts; ++k)
+                    {
+                        minX = std::min(minX, fillPts[k * 3u + 0u]);
+                        maxX = std::max(maxX, fillPts[k * 3u + 0u]);
+                        minZ = std::min(minZ, fillPts[k * 3u + 2u]);
+                        maxZ = std::max(maxZ, fillPts[k * 3u + 2u]);
+                    }
+                    RdGrassStroke st = ps2xGrassPrepareArea(fillPts);
+                    enhQueueGridColorSample(std::move(st), u.clipFromWorld, u.viewport, u.camPos,
+                                            s_vk.targetW, s_vk.targetH, lampSnap.grassBrush.hasPickedColor,
+                                            minX, maxX, minZ, maxZ);
+                }
+                else
+                {
+                    const int idx = ps2xGrassAddArea(fillPts);
+                    lampSnap = ps2xLampsSnapshot();
+                    if (idx >= 0)
+                    {
+                        uint64_t scnGen = 0;
+                        const std::shared_ptr<const RdScenery> scn = ps2xSceneryCurrent(scnGen);
+                        const RdGrassField *field = nullptr;
+                        ps2xGrassBuildIfNeeded(lampSnap.grassStrokes, lampSnap.grassGen, settings.grass.density, scn, scnGen, field);
+                        ps2xSafeLog("[area] grass pts=%zu blades=%u\n", nPts, ps2xGrassGetAreaBlades(static_cast<size_t>(idx)));
+                    }
                 }
             }
             else if (lampSnap.brush.active)
@@ -2740,18 +3155,27 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
                         ps2xSafeLog("[area] fog enlarged radius=%.1f->%.1f (free=%zu)\n",
                                     lampSnap.brush.radius, puffRadius, freeSlots);
 
+                    const bool stayLevel = lampSnap.grassBrush.stayLevel; // FEAT-AREA2
+                    const float refY = fillPts[1];
+                    const float heightRange = lampSnap.grassBrush.heightRange;
+                    const bool checkSlope = stayLevel && (lampSnap.grassBrush.maxSlopeDeg < 89.9f);
+                    const float cosMaxSlope = checkSlope
+                                                  ? std::cos(std::clamp(lampSnap.grassBrush.maxSlopeDeg, 0.0f, 90.0f) *
+                                                             (3.14159265358979323846f / 180.0f))
+                                                  : -1.0f;
+                    const bool checkHeight = stayLevel && (heightRange < 1e8f);
+
                     std::vector<RdPuff> newPuffs;
                     if (scn && !gridXZ.empty())
                     {
-                        const float rayY0 = maxY + 300.0f;
-                        const float yMinOk = minY - 300.0f;
-                        const float yMaxOk = maxY + 300.0f;
+                        const float rayY0 = std::max(maxY, refY + heightRange) + 300.0f;
                         const float noStackR2 = (0.5f * puffRadius) * (0.5f * puffRadius);
                         for (const auto &pt : gridXZ)
                         {
                             const float gx = pt.first;
                             const float gz = pt.second;
                             float bestT = 1e30f;
+                            float bestNy = 1.0f;
                             for (const RdSceneryPiece &pc : scn->pieces)
                             {
                                 const size_t nv = pc.positions.size() / 3u;
@@ -2786,13 +3210,22 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
                                     if (bv < 0.0f || bu + bv > 1.0f) continue;
                                     const float t = (e2[0] * qvec[0] + e2[1] * qvec[1] + e2[2] * qvec[2]) * invDet;
                                     if (t > 0.0f && t < bestT)
+                                    {
+                                        const float nx = e1[1] * e2[2] - e1[2] * e2[1];
+                                        const float ny = e1[2] * e2[0] - e1[0] * e2[2];
+                                        const float nz = e1[0] * e2[1] - e1[1] * e2[0];
+                                        const float nl = std::sqrt(nx * nx + ny * ny + nz * nz);
                                         bestT = t;
+                                        bestNy = (nl > 1e-7f) ? (std::fabs(ny) / nl) : 1.0f;
+                                    }
                                 }
                             }
                             if (bestT >= 1e29f)
                                 continue;
                             const float hitY = rayY0 - bestT;
-                            if (hitY < yMinOk || hitY > yMaxOk)
+                            if (checkHeight && std::fabs(hitY - refY) > heightRange)
+                                continue;
+                            if (checkSlope && bestNy < cosMaxSlope)
                                 continue;
                             const float py = hitY + 0.5f * lampSnap.brush.height;
                             if (lampSnap.brush.noStack)
@@ -2834,6 +3267,8 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
         const size_t nArea = std::min<size_t>(lampSnap.areaPts.size() / 3u, kRdMaxAreaPoints);
         u.areaInfo[0] = static_cast<float>(nArea);
         u.areaInfo[1] = (nArea >= 3u) ? 1.0f : 0.0f;
+        u.areaInfo[2] = static_cast<float>(lampSnap.brush.active ? kAreaUseFog : kAreaUseGrass); // FEAT-AREA2
+        u.areaInfo[3] = 0.0f;
         for (size_t k = 0; k < nArea; ++k)
         {
             u.areaPts[k][0] = lampSnap.areaPts[k * 3u + 0u];
@@ -2841,6 +3276,11 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
             u.areaPts[k][2] = lampSnap.areaPts[k * 3u + 2u];
             u.areaPts[k][3] = 1.0f;
         }
+        u.areaLevel[0] = lampSnap.grassBrush.stayLevel ? 1.0f : 0.0f; // FEAT-AREA2
+        u.areaLevel[1] = (nArea > 0u) ? lampSnap.areaPts[1] : 0.0f;
+        u.areaLevel[2] = std::cos(std::clamp(lampSnap.grassBrush.maxSlopeDeg, 0.0f, 90.0f) *
+                                  (3.14159265358979323846f / 180.0f));
+        u.areaLevel[3] = lampSnap.grassBrush.heightRange;
     }
     static const auto s_mistT0 = std::chrono::steady_clock::now(); // FEAT-GLOW FEAT-MIST
     u.brushShape[3] = (freeCamOn && lampSnap.highlightMist) ? 1.0f : 0.0f; // FEAT-AIDS
@@ -3321,8 +3761,18 @@ void enhDrawGrass(const RdEnhanceFrame &frame) // FEAT-GRASS
 // The Enhanced post stage. Returns whether this host frame's motion and depth were written.
 bool enhStage(const RdEnhanceFrame &frame) // FEAT-FSR2: was the body of enhanceApply()
 {
+    if (!s_colorReadback.inFlight && !s_colorReadback.queue.empty() && ps2xEnhanceOn()) // FEAT-COLOR
+    {
+        s_colorReadback.active = std::move(s_colorReadback.queue.front());
+        s_colorReadback.queue.erase(s_colorReadback.queue.begin());
+        s_colorReadback.inFlight = true;
+        s_colorReadback.recorded = false;
+        s_colorReadback.frameIdx = s_vk.curFrame;
+    }
+    const bool skipGrassForSample = (s_colorReadback.inFlight && !s_colorReadback.recorded); // FEAT-COLOR
     // FEAT-FSR1: the inputs need only depth and the camera, so they also run with Enhanced off.
-    enhDrawGrass(frame); // FEAT-GRASS: draw into open world pass before enhEndRendering()
+    if (!skipGrassForSample)
+        enhDrawGrass(frame); // FEAT-GRASS: draw into open world pass before enhEndRendering()
     const int view = ps2xEnhanceDebugView(); // FEAT-ENH2
     const bool motionValid = (ps2xEnhanceFgInputsOn() || view == 3) && enhGenerateMotion(frame);
     if (!ps2xEnhanceOn() && !(view == 3 && motionValid))
@@ -3365,6 +3815,34 @@ bool enhStage(const RdEnhanceFrame &frame) // FEAT-FSR2: was the body of enhance
                  VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
                  VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
                  VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+
+    if (skipGrassForSample) // FEAT-COLOR
+    {
+        const ColorSampleReq &req = s_colorReadback.active;
+        const VkDeviceSize needBytes = static_cast<VkDeviceSize>(req.rectW) * req.rectH * 4u;
+        if (needBytes > s_colorReadback.bufCap)
+        {
+            enhDestroyBuffer(s_colorReadback.buf);
+            s_colorReadback.bufCap = 0;
+            const VkDeviceSize allocBytes = std::max<VkDeviceSize>(needBytes, 4096u);
+            if (createColorReadbackBuffer(allocBytes, s_colorReadback.buf, s_colorReadback.coherent))
+                s_colorReadback.bufCap = allocBytes;
+        }
+        if (s_colorReadback.buf.buffer != VK_NULL_HANDLE && s_colorReadback.bufCap >= needBytes)
+        {
+            VkBufferImageCopy creg{};
+            creg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            creg.imageOffset = {req.rectX, req.rectY, 0};
+            creg.imageExtent = {req.rectW, req.rectH, 1u};
+            vkCmdCopyImageToBuffer(s_vk.cmd, srcImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                   s_colorReadback.buf.buffer, 1, &creg);
+            s_colorReadback.recorded = true;
+        }
+        else
+        {
+            s_colorReadback.inFlight = false;
+        }
+    }
 
     EnhVerifySlot *verify = enhVerifyAcquire(); // PROBE-ENH1
     if (verify) // PROBE-ENH1

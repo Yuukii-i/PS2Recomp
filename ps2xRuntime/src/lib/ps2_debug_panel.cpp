@@ -2503,6 +2503,19 @@ namespace
             brChanged |= ImGui::Checkbox("No stacking (N)", &br.noStack); // FEAT-AIDS
             if (brChanged)
                 ps2xMistBrushSet(br);
+            if (br.active && mSnap.areaMode) // FEAT-AREA2: Stay level in fog area mode
+            {
+                RdGrassBrush gb = mSnap.grassBrush;
+                bool lvlChanged = false;
+                lvlChanged |= ImGui::Checkbox("Stay level (V)##fogAreaLevel", &gb.stayLevel);
+                if (gb.stayLevel)
+                {
+                    lvlChanged |= ImGui::SliderFloat("Max slope##fogAreaSlope", &gb.maxSlopeDeg, 0.0f, 90.0f, "%.0f deg");
+                    lvlChanged |= ImGui::SliderFloat("Height range##fogAreaHRange", &gb.heightRange, 5.0f, 300.0f, "%.0f");
+                }
+                if (lvlChanged)
+                    ps2xGrassBrushSet(gb);
+            }
             bool hlMist = mSnap.highlightMist; // FEAT-AIDS
             if (ImGui::Checkbox("Highlight fog (M)", &hlMist))
                 ps2xMistSetHighlight(hlMist);
@@ -2573,6 +2586,23 @@ namespace
             gbChanged |= ImGui::SliderFloat("Soft edge", &gb.softEdge, 0.0f, 1.0f, "%.2f");
             gbChanged |= ImGui::SliderFloat("Brush density##grassBrush", &gb.density, 10.0f, 1500.0f, "%.0f", ImGuiSliderFlags_Logarithmic); // FEAT-GRASS3
             gbChanged |= ImGui::ColorEdit3("Brush colour", gb.color, ImGuiColorEditFlags_Float);
+            { // FEAT-COLOR
+                const ImVec4 pCol = gb.hasPickedColor
+                                        ? ImVec4(gb.pickedColor[0], gb.pickedColor[1], gb.pickedColor[2], 1.0f)
+                                        : ImVec4(0.2f, 0.2f, 0.2f, 1.0f);
+                ImGui::ColorButton("##grassPickedSwatch", pCol, ImGuiColorEditFlags_NoTooltip, ImVec2(18, 18));
+                ImGui::SameLine();
+                if (gb.hasPickedColor)
+                    ImGui::Text("Picked: %.2f, %.2f, %.2f (Alt+LMB)", gb.pickedColor[0], gb.pickedColor[1], gb.pickedColor[2]);
+                else
+                    ImGui::TextDisabled("Picked: none (Alt+LMB to pick)");
+                gbChanged |= ImGui::Checkbox("Match ground (C)", &gb.matchGround);
+                if (gb.matchGround)
+                    gbChanged |= ImGui::SliderFloat("Match strength", &gb.matchStrength, 0.0f, 1.0f, "%.2f");
+                gbChanged |= ImGui::Checkbox("Skip other ground", &gb.skipOtherGround);
+                if (gb.skipOtherGround)
+                    gbChanged |= ImGui::SliderFloat("Skip tolerance", &gb.skipTolerance, 0.0f, 1.0f, "%.2f");
+            }
             gbChanged |= ImGui::Checkbox("Place once", &gb.placeOnce);
             gbChanged |= ImGui::Checkbox("No stacking (N)", &gb.noStack); // FEAT-AIDS
             gbChanged |= ImGui::Checkbox("Stay level", &gb.stayLevel); // FEAT-GRASS3
@@ -3247,25 +3277,28 @@ void PS2DebugPanel::draw(PS2Runtime &runtime)
                             hudBrushSnap.grassBrush.stayLevel ? "  [Level]" : "",
                             hudBrushSnap.grassBrush.noStack ? "  [NoStack]" : "",
                             hudBrushSnap.areaMode ? "  [AREA]" : "");
-                if (hudBrushSnap.areaMode) // FEAT-AREA
-                    ImGui::Text("Area (%zu/%u pts): LMB add  Backspace undo pt  Enter fill  Esc clear  Ctrl+LMB del area  P exit",
-                                hudBrushSnap.areaPts.size() / 3u, kRdMaxAreaPoints);
+                if (hudBrushSnap.areaMode) // FEAT-AREA FEAT-AREA2 FEAT-COLOR
+                    ImGui::Text("Area (%zu/%u pts%s): LMB add  Backspace undo pt  Enter fill  Esc clear  V level  C match  Alt+LMB pick  Ctrl+LMB del area  P exit",
+                                hudBrushSnap.areaPts.size() / 3u, kRdMaxAreaPoints,
+                                hudBrushSnap.grassBrush.stayLevel ? "  Level" : "");
                 else
-                    ImGui::Text("LMB paint  Ctrl+LMB erase  1-7 tool  R shape  Shift+Whl rot  F size  Shift+F dens  [/] size  Shift+[/] soft  Ctrl+Whl size  Alt+Whl H  T once  V level  N no-stack  M highlight  P area");
+                    ImGui::Text("LMB paint  Ctrl+LMB erase  Alt+LMB pick  1-7 tool  R shape  Shift+Whl rot  F size  Shift+F dens  [/] size  Shift+[/] soft  Ctrl+Whl size  Alt+Whl H  T once  V level  C match  N no-stack  M highlight  P area");
             }
             else if (hudBrushSnap.brush.active)
             {
                 const int si = std::clamp(hudBrushSnap.brush.shape, 0, 2);
-                ImGui::Text("Fog brush  Shape=%s(%.0f deg)  R=%.0f  H=%.0f (top = %.0f units above ground)  D=%.2f%s%s%s",
+                ImGui::Text("Fog brush  Shape=%s(%.0f deg)  R=%.0f  H=%.0f (top = %.0f units above ground)  D=%.2f%s%s%s%s",
                             kShapeNames[si], hudBrushSnap.brush.angle,
                             hudBrushSnap.brush.radius, hudBrushSnap.brush.height, hudBrushSnap.brush.height * 1.5f,
                             hudBrushSnap.brush.density,
                             hudBrushSnap.brush.noStack ? "  [NoStack]" : "",
                             hudBrushSnap.highlightMist ? "  [Highlight]" : "",
-                            hudBrushSnap.areaMode ? "  [AREA]" : "");
-                if (hudBrushSnap.areaMode) // FEAT-AREA
-                    ImGui::Text("Area (%zu/%u pts): LMB add  Backspace undo pt  Enter fill  Esc clear  P exit",
-                                hudBrushSnap.areaPts.size() / 3u, kRdMaxAreaPoints);
+                            hudBrushSnap.areaMode ? "  [AREA]" : "",
+                            (hudBrushSnap.areaMode && hudBrushSnap.grassBrush.stayLevel) ? "  [Level]" : "");
+                if (hudBrushSnap.areaMode) // FEAT-AREA FEAT-AREA2
+                    ImGui::Text("Area (%zu/%u pts%s): LMB add  Backspace undo pt  Enter fill  Esc clear  V level  P exit",
+                                hudBrushSnap.areaPts.size() / 3u, kRdMaxAreaPoints,
+                                hudBrushSnap.grassBrush.stayLevel ? "  Level" : "");
                 else
                     ImGui::Text("LMB paint  Ctrl+LMB erase  R shape  Shift+Whl rot  F size  Shift+F dens  [/] size  Ctrl+Whl size  Alt+Whl H  N no-stack  M highlight  P area");
             }
