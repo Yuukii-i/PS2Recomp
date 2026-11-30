@@ -2759,6 +2759,12 @@ namespace
         }
         ImGui::PopID();
 
+        if (group("Bounce light")) // FEAT-BOUNCE
+        {
+            changed |= ImGui::Checkbox("Bake bounce light##bounceOn", &s.bounce.on);
+        }
+        ImGui::PopID();
+
         if (changed)
         {
             ps2xEnhanceSetSettings(s);
@@ -2915,7 +2921,15 @@ namespace
                     {
                         s_draftSunRefused = false;
                         d.fromSun = fromSun;
-                        if (fromSun) d.selectedHandle = 1;
+                        if (fromSun)
+                        {
+                            d.selectedHandle = 1;
+                            if (d.intensity == 0.6f) d.intensity = 0.1f; // FIX-BEAMFLARE
+                        }
+                        else if (d.intensity == 0.1f)
+                        {
+                            d.intensity = 0.6f; // FIX-BEAMFLARE
+                        }
                     }
                 }
                 if (s_draftSunRefused && !sunAboveHorizon)
@@ -3150,7 +3164,7 @@ namespace
             ps2xEnhanceSetOn(enhanced);
         }
         int debugView = ps2xEnhanceDebugView(); // FEAT-ENH2
-        if (ImGui::Combo("Enhanced debug view", &debugView, "None\0Depth\0Grid\0Motion\0Scenery\0Characters\0Shadows\0")) // FEAT-ENH2 FEAT-FSR1 FEAT-SCN2 FEAT-SCN7 FIX-SCN16
+        if (ImGui::Combo("Enhanced debug view", &debugView, "None\0Depth\0Grid\0Motion\0Scenery\0Characters\0Shadows\0Bounce light\0")) // FEAT-ENH2 FEAT-FSR1 FEAT-SCN2 FEAT-SCN7 FIX-SCN16 FEAT-BOUNCE
         {
             ps2xEnhanceSetDebugView(debugView);
         }

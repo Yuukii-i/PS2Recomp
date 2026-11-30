@@ -187,6 +187,9 @@ static const FieldAccessor kFields[] = {
     SETTING_FIELD("beams.count", ValueType::Float, beams.count),
     SETTING_FIELD("beams.softness", ValueType::Float, beams.softness),
     SETTING_FIELD("beams.shimmer", ValueType::Float, beams.shimmer),
+
+    // FEAT-BOUNCE
+    SETTING_FIELD("bounce.on", ValueType::Bool, bounce.on),
 };
 
 #undef SETTING_FIELD

@@ -81,6 +81,8 @@ layout(std140, set = 0, binding = 6) uniform Settings {
     vec4 uBeamDraftParam;   // FEAT-BEAMDRAFT: x = length, y = width, z = spread, w = stopAtTarget (0/1)
     vec4 uFogvInfo;         // FEAT-VOLFOG FEAT-VOLFOG2: x = enabled (0/1), y = range, z = sky (0..1)
     vec4 uBeamLook;         // FEAT-BEAMRAYS: x = rays (0..1), y = count (3..30), z = softness (0..1), w = shimmerPhase
+    vec4 uBounceOriginCell; // FEAT-BOUNCE: xyz = grid origin, w = cell size (0 when not ready)
+    vec4 uBounceCounts;     // FEAT-BOUNCE: x = nx, y = ny, z = nz, w = debugView7 (0/1)
 };
 
 layout(set = 0, binding = 7) uniform sampler2DShadow uSunMap; // FEAT-SCN4
@@ -93,6 +95,9 @@ layout(set = 0, binding = 13) uniform sampler2D uGrassMask; // FEAT-GRASSMASK
 layout(set = 0, binding = 14) uniform sampler2D uFogVol; // FEAT-VOLFOG
 layout(set = 0, binding = 15) uniform sampler2D uFogLightEnd; // FEAT-VOLFOG
 layout(set = 0, binding = 16) uniform sampler2D uFogVolNonHaze; // FEAT-VOLFOG2
+layout(std430, set = 0, binding = 17) readonly buffer BounceGrid { // FEAT-BOUNCE
+    vec4 uBounceProbes[];
+};
 
 layout(location = 0) out vec4 oColor;
 
@@ -592,6 +597,54 @@ vec3 grading(vec3 color)
     return mix(color, g, clamp(uGrade.x, 0.0, 1.0));
 }
 
+vec4 sampleBounceLight(vec3 worldPos, vec3 n) // FEAT-BOUNCE
+{
+    float cell = uBounceOriginCell.w;
+    vec3 pSample = worldPos + n * (0.5 * cell);
+    ivec3 counts = ivec3(uBounceCounts.xyz);
+    ivec3 maxIdx = max(counts - 1, ivec3(0));
+    vec3 g = clamp((pSample - uBounceOriginCell.xyz) / cell, vec3(0.0), vec3(maxIdx));
+    ivec3 i0 = min(ivec3(floor(g)), maxIdx);
+    ivec3 i1 = min(i0 + 1, maxIdx);
+    vec3 f = g - vec3(i0);
+
+    vec4 f0 = vec4(0.0), f1 = vec4(0.0), f2 = vec4(0.0), f3 = vec4(0.0), f4 = vec4(0.0), f5 = vec4(0.0);
+    float wSum = 0.0;
+    for (int dz = 0; dz < 2; ++dz)
+    {
+        int iz = (dz == 0) ? i0.z : i1.z;
+        float wz = (dz == 0) ? (1.0 - f.z) : f.z;
+        for (int dy = 0; dy < 2; ++dy)
+        {
+            int iy = (dy == 0) ? i0.y : i1.y;
+            float wy = (dy == 0) ? (1.0 - f.y) : f.y;
+            for (int dx = 0; dx < 2; ++dx)
+            {
+                int ix = (dx == 0) ? i0.x : i1.x;
+                float wx = (dx == 0) ? (1.0 - f.x) : f.x;
+                vec3 probePos = uBounceOriginCell.xyz + vec3(ix, iy, iz) * cell;
+                vec3 toProbe = probePos - worldPos;
+                float frontW = (dot(n, toProbe) <= 0.0) ? 0.02 : 1.0;
+                float w = wx * wy * wz * frontW;
+                uint baseIdx = uint((iz * counts.y + iy) * counts.x + ix) * 6u;
+                f0 += uBounceProbes[baseIdx + 0u] * w;
+                f1 += uBounceProbes[baseIdx + 1u] * w;
+                f2 += uBounceProbes[baseIdx + 2u] * w;
+                f3 += uBounceProbes[baseIdx + 3u] * w;
+                f4 += uBounceProbes[baseIdx + 4u] * w;
+                f5 += uBounceProbes[baseIdx + 5u] * w;
+                wSum += w;
+            }
+        }
+    }
+    float invW = (wSum > 1e-6) ? (1.0 / wSum) : 0.0;
+    vec4 cX = (n.x >= 0.0 ? f0 : f1) * invW;
+    vec4 cY = (n.y >= 0.0 ? f2 : f3) * invW;
+    vec4 cZ = (n.z >= 0.0 ? f4 : f5) * invW;
+    vec3 n2 = n * n;
+    return cX * n2.x + cY * n2.y + cZ * n2.z;
+}
+
 void main()
 {
     vec2 p = gl_FragCoord.xy;
@@ -620,6 +673,18 @@ void main()
         vec3 tint = (chVis < scVis) ? vec3(0.25, 0.5, 1.0) : scTint;
         float vis = min(scVis, chVis);
         oColor = vec4(tint * vis, 1.0);
+        return;
+    }
+    if (uBounceCounts.w > 0.5) // FEAT-BOUNCE: "Bounce light" debug view (7)
+    {
+        if (s.sky || uBounceOriginCell.w <= 0.0)
+        {
+            oColor = vec4(0.0, 0.0, 0.0, 1.0);
+            return;
+        }
+        vec3 n = normalAt(s, p);
+        vec4 b = sampleBounceLight(s.world, n);
+        oColor = vec4(b.rgb * 2.0 + vec3(0.25 * b.a), 1.0);
         return;
     }
 
@@ -1035,7 +1100,7 @@ void main()
             vec3 pRay = uCamPos.xyz + t * viewDir;
             float d = length(pRay - pSeg);
             float sNorm = sSeg / bLen;
-            float nearTgt = 1.0 - clamp(distToTarget / 600.0, 0.0, 1.0);
+            float nearTgt = exp(-distToTarget / 900.0); // FIX-BEAMFLARE: smooth flare with no corner
             float w = isSunBeam ? (bWidth * (1.0 + bSpread * nearTgt)) : (bWidth * (1.0 + bSpread * sNorm));
             float across = exp(-(d / w) * (d / w) * 2.0);
             float along = isSunBeam
@@ -1475,9 +1540,9 @@ void main()
         float bLen = max(uBeamDraftParam.x, 1.0);
         float bWidth = max(uBeamDraftParam.y, 1.0);
         float bSpread = max(uBeamDraftParam.z, 0.0);
-        vec3 visSrc = isSunDraft ? (dst - dir * min(bLen, 600.0)) : src;
+        float visLen = isSunDraft ? min(bLen, 1200.0) : bLen; // FIX-BEAMFLARE
+        vec3 visSrc = isSunDraft ? (dst - dir * visLen) : src;
         vec3 beamEnd = isSunDraft ? dst : (src + dir * bLen);
-        float visLen = isSunDraft ? min(bLen, 600.0) : bLen;
 
         vec3 upRef = (abs(dir.y) < 0.99) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
         vec3 bRight = normalize(cross(upRef, dir));
@@ -1520,17 +1585,37 @@ void main()
             } \
         }
 
-        // Centre line Source -> Target (or 600 units above Target for sun draft)
+        // Centre line Source -> Target (or 1200 units above Target for sun draft)
         DRAW_DRAFT_SEG(visSrc, dst, vec3(1.0, 0.95, 0.55), 1.6);
 
-        // 4 edge lines using beam lighting radius formula
-        float r0 = bWidth;
-        float r1 = bWidth * (1.0 + bSpread);
+        // 4 edge lines using beam lighting radius formula (12 curved segments for sun draft) // FIX-BEAMFLARE
         vec3 edgeCol = vec3(0.45, 0.88, 1.0);
-        DRAW_DRAFT_SEG(visSrc + bRight * r0, beamEnd + bRight * r1, edgeCol, 1.3);
-        DRAW_DRAFT_SEG(visSrc - bRight * r0, beamEnd - bRight * r1, edgeCol, 1.3);
-        DRAW_DRAFT_SEG(visSrc + bUp * r0, beamEnd + bUp * r1, edgeCol, 1.3);
-        DRAW_DRAFT_SEG(visSrc - bUp * r0, beamEnd - bUp * r1, edgeCol, 1.3);
+        if (isSunDraft)
+        {
+            const int kSegs = 12;
+            for (int sk = 0; sk < kSegs; ++sk)
+            {
+                float d0 = visLen * (1.0 - float(sk) / float(kSegs));
+                float d1 = visLen * (1.0 - float(sk + 1) / float(kSegs));
+                vec3 pA = dst - dir * d0;
+                vec3 pB = dst - dir * d1;
+                float rA = bWidth * (1.0 + bSpread * exp(-d0 / 900.0));
+                float rB = bWidth * (1.0 + bSpread * exp(-d1 / 900.0));
+                DRAW_DRAFT_SEG(pA + bRight * rA, pB + bRight * rB, edgeCol, 1.3);
+                DRAW_DRAFT_SEG(pA - bRight * rA, pB - bRight * rB, edgeCol, 1.3);
+                DRAW_DRAFT_SEG(pA + bUp * rA, pB + bUp * rB, edgeCol, 1.3);
+                DRAW_DRAFT_SEG(pA - bUp * rA, pB - bUp * rB, edgeCol, 1.3);
+            }
+        }
+        else
+        {
+            float r0 = bWidth;
+            float r1 = bWidth * (1.0 + bSpread);
+            DRAW_DRAFT_SEG(visSrc + bRight * r0, beamEnd + bRight * r1, edgeCol, 1.3);
+            DRAW_DRAFT_SEG(visSrc - bRight * r0, beamEnd - bRight * r1, edgeCol, 1.3);
+            DRAW_DRAFT_SEG(visSrc + bUp * r0, beamEnd + bUp * r1, edgeCol, 1.3);
+            DRAW_DRAFT_SEG(visSrc - bUp * r0, beamEnd - bUp * r1, edgeCol, 1.3);
+        }
 
         // Rings at start (0.0), middle (0.5), end (1.0)
         float ringT[3] = float[3](0.0, 0.5, 1.0);
@@ -1538,7 +1623,9 @@ void main()
         {
             float sn = ringT[ri];
             vec3 rc = visSrc + dir * (visLen * sn);
-            float rr = bWidth * (1.0 + bSpread * sn);
+            float rr = isSunDraft
+                ? (bWidth * (1.0 + bSpread * exp(-visLen * (1.0 - sn) / 900.0)))
+                : (bWidth * (1.0 + bSpread * sn));
             for (int si = 0; si < 16; ++si)
             {
                 float a0 = float(si) * (6.28318530718 / 16.0);

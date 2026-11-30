@@ -4,6 +4,7 @@
 #include "rd_enhance.h" // FEAT-ENH1
 #include "rd_lamps.h" // FEAT-LAMP
 #include "rd_grass.h" // FEAT-GRASS
+#include "rd_bounce.h" // FEAT-BOUNCE
 #include "rd_scenery.h" // FEAT-SCN2
 #include "../dev/free_cam.h" // FEAT-LAMP
 

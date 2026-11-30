@@ -979,7 +979,15 @@ bool ps2xBeamDraftSetFromSun(bool on) // FEAT-BEAMSUN
         return false;
     g_beamDraft.fromSun = on;
     if (on)
+    {
         g_beamDraft.selectedHandle = 1;
+        if (g_beamDraft.intensity == 0.6f) // FIX-BEAMFLARE
+            g_beamDraft.intensity = 0.1f;
+    }
+    else if (g_beamDraft.intensity == 0.1f) // FIX-BEAMFLARE
+    {
+        g_beamDraft.intensity = 0.6f;
+    }
     return true;
 }
 

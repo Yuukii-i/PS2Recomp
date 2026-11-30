@@ -432,6 +432,7 @@ add_library(ps2_runtime STATIC
     src/lib/render/rd_enhance_profile.cpp # FEAT-ENH3
     src/lib/render/rd_lamps.cpp # FEAT-LAMP
     src/lib/render/rd_grass.cpp # FEAT-GRASS
+    src/lib/render/rd_bounce.cpp # FEAT-BOUNCE
     src/lib/render/rd_scenery_decode.cpp # FEAT-SCN1
     src/lib/render/rd_scenery.cpp # FEAT-SCN1
     src/lib/render/rd_gfx_gl.cpp # RDG1
