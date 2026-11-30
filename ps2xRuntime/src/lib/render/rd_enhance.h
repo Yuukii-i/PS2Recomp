@@ -170,6 +170,7 @@ struct RdEnhanceSettings {
         float sunAmount = 0.6f;
         float sunFocus = 0.5f;
         float sky = 1.0f; // FEAT-VOLFOG2
+        float lampAmount = 1.0f; // FEAT-VOLFOG3
         struct Layer {
             bool on = false;
             float top = 0.0f;
@@ -180,6 +181,14 @@ struct RdEnhanceSettings {
             float speed = 40.0f;
         } layer;
     } fogv;
+
+    // FEAT-BEAMRAYS
+    struct Beams {
+        float rays = 0.85f;
+        float count = 11.0f;
+        float softness = 0.5f;
+        float shimmer = 0.4f;
+    } beams;
 
     float sunDir[3] = {0.0f, 1.0f, 0.0f};
     float sunColor[3] = {1.0f, 1.0f, 1.0f};

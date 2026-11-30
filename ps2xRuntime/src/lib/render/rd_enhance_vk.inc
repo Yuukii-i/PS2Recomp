@@ -90,8 +90,9 @@ struct EnhFxUniforms // FEAT-ENH4: std140, matches shaders/fx_effects.frag
     float beamDraftDst[4];      // FEAT-BEAMDRAFT: xyz = Target, w = selectedHandle (0/1)
     float beamDraftParam[4];    // FEAT-BEAMDRAFT: x = length, y = width, z = spread, w = stopAtTarget (0/1)
     float fogvInfo[4];          // FEAT-VOLFOG: x = enabled (0/1), y = range
+    float beamLook[4];          // FEAT-BEAMRAYS: x = rays (0..1), y = count (3..30), z = softness (0..1), w = shimmerPhase
 };
-static_assert(sizeof(EnhFxUniforms) == (6 * 16 + 528 * 4) * sizeof(float), "std140 layout"); // FEAT-ENH4 FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FEAT-LIGHT1 FEAT-ATMO FIX-SHAFT2 FEAT-LAMP FEAT-NIGHT FEAT-PICK FEAT-BEAM FEAT-MIST FEAT-GLOW FEAT-FORM FIX-PREVIEW FEAT-GRASS2 FEAT-OURSUN FEAT-SHAPE FEAT-AREA FEAT-AREA2 FEAT-BEAMDRAFT FEAT-VOLFOG
+static_assert(sizeof(EnhFxUniforms) == (6 * 16 + 529 * 4) * sizeof(float), "std140 layout"); // FEAT-ENH4 FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FEAT-LIGHT1 FEAT-ATMO FIX-SHAFT2 FEAT-LAMP FEAT-NIGHT FEAT-PICK FEAT-BEAM FEAT-MIST FEAT-GLOW FEAT-FORM FIX-PREVIEW FEAT-GRASS2 FEAT-OURSUN FEAT-SHAPE FEAT-AREA FEAT-AREA2 FEAT-BEAMDRAFT FEAT-VOLFOG FEAT-BEAMRAYS
 
 struct EnhVolFogUniforms // FEAT-VOLFOG: std140, matches shaders/fog_light.frag & shaders/fog_integrate.frag
 {
@@ -2241,6 +2242,21 @@ bool enhBuildFxUniforms(const RdEnhanceFrame &frame, const RdEnhanceSettings &s,
     u.fogvInfo[0] = s.fogv.on ? 1.0f : 0.0f;               // FEAT-VOLFOG
     u.fogvInfo[1] = std::max(s.fogv.range, 10.0f);         // FEAT-VOLFOG
     u.fogvInfo[2] = std::clamp(s.fogv.sky, 0.0f, 1.0f);    // FEAT-VOLFOG2
+    { // FEAT-BEAMRAYS: CPU-accumulated shimmer phase
+        static std::chrono::steady_clock::time_point s_beamPrevT;
+        static bool s_hasBeamPrevT = false;
+        static double s_beamShimmerPhase = 0.0;
+        const auto beamNowT = std::chrono::steady_clock::now();
+        double beamDt = s_hasBeamPrevT ? std::chrono::duration<double>(beamNowT - s_beamPrevT).count() : 0.0;
+        s_beamPrevT = beamNowT;
+        s_hasBeamPrevT = true;
+        beamDt = std::clamp(beamDt, 0.0, 0.1);
+        s_beamShimmerPhase = std::fmod(s_beamShimmerPhase + static_cast<double>(std::clamp(s.beams.shimmer, 0.0f, 2.0f)) * beamDt, 100000.0);
+        u.beamLook[0] = std::clamp(s.beams.rays, 0.0f, 1.0f);
+        u.beamLook[1] = std::clamp(s.beams.count, 3.0f, 30.0f);
+        u.beamLook[2] = std::clamp(s.beams.softness, 0.0f, 1.0f);
+        u.beamLook[3] = static_cast<float>(s_beamShimmerPhase);
+    }
     u.formGround[3] = std::clamp(s.form.smooth, 0.0f, 1.0f); // FEAT-FORM
     u.formExtra[0] = std::clamp(s.form.sun, 0.0f, 1.0f);   // FEAT-FORM
     u.skySun[0] = s.skySun.color[0];                       // FEAT-OURSUN
@@ -2985,27 +3001,60 @@ void enhRunVolFog(const EnhFxUniforms &u, const RdEnhanceSettings &s, const RdLa
     vu.layer1[3] = static_cast<float>(fx.fogWindOffZ);
     vu.extra[0] = static_cast<float>(fx.fogFrameIdx & 63u);
     vu.extra[1] = 0.9f;
+    vu.extra[2] = std::clamp(s.fogv.lampAmount, 0.0f, 3.0f); // FEAT-VOLFOG3
+    { // FEAT-VOLFOG3: world width of one froxel cell per unit distance
+        auto unprojDir = [&](float nx, float ny, float outDir[3]) -> bool {
+            double h[4]{};
+            for (int r = 0; r < 4; ++r)
+                h[r] = static_cast<double>(u.worldFromNdc[0 * 4 + r]) * nx +
+                       static_cast<double>(u.worldFromNdc[1 * 4 + r]) * ny +
+                       static_cast<double>(u.worldFromNdc[2 * 4 + r]) * 0.5 +
+                       static_cast<double>(u.worldFromNdc[3 * 4 + r]);
+            if (!(std::fabs(h[3]) > 1e-12))
+                return false;
+            const double dx = h[0] / h[3] - u.camPos[0];
+            const double dy = h[1] / h[3] - u.camPos[1];
+            const double dz = h[2] / h[3] - u.camPos[2];
+            const double len = std::sqrt(dx * dx + dy * dy + dz * dz);
+            if (!(len > 1e-9))
+                return false;
+            outDir[0] = static_cast<float>(dx / len);
+            outDir[1] = static_cast<float>(dy / len);
+            outDir[2] = static_cast<float>(dz / len);
+            return true;
+        };
+        float d0[3]{}, d1[3]{};
+        float cw = 0.0125f;
+        if (unprojDir(0.0f, 0.0f, d0) && unprojDir(2.0f / 160.0f, 0.0f, d1))
+        {
+            const float dx = d1[0] - d0[0], dy = d1[1] - d0[1], dz = d1[2] - d0[2];
+            cw = std::max(std::sqrt(dx * dx + dy * dy + dz * dz), 1e-5f);
+        }
+        vu.extra[3] = cw;
+    }
 
-    // FEAT-VOLFOG2: frustum-culled painted volumes + lamps
+    // FEAT-VOLFOG2 FEAT-VOLFOG3: extract 6 frustum planes for puff & lamp culling
+    float planes[6][4]{};
+    for (int i = 0; i < 4; ++i)
+    {
+        planes[0][i] = u.clipFromWorld[i * 4 + 3] + u.clipFromWorld[i * 4 + 0];
+        planes[1][i] = u.clipFromWorld[i * 4 + 3] - u.clipFromWorld[i * 4 + 0];
+        planes[2][i] = u.clipFromWorld[i * 4 + 3] + u.clipFromWorld[i * 4 + 1];
+        planes[3][i] = u.clipFromWorld[i * 4 + 3] - u.clipFromWorld[i * 4 + 1];
+        planes[4][i] = u.clipFromWorld[i * 4 + 3] + u.clipFromWorld[i * 4 + 2];
+        planes[5][i] = u.clipFromWorld[i * 4 + 3] - u.clipFromWorld[i * 4 + 2];
+    }
+    for (int p = 0; p < 6; ++p)
+    {
+        const float l = std::sqrt(planes[p][0] * planes[p][0] + planes[p][1] * planes[p][1] + planes[p][2] * planes[p][2]);
+        if (l > 1e-8f)
+            for (int i = 0; i < 4; ++i) planes[p][i] /= l;
+    }
+
+    // FEAT-VOLFOG2: frustum-culled painted volumes
     uint32_t culledPuffs = 0u;
     if (s.mist.on && !lampSnap.puffs.empty())
     {
-        float planes[6][4]{};
-        for (int i = 0; i < 4; ++i)
-        {
-            planes[0][i] = u.clipFromWorld[i * 4 + 3] + u.clipFromWorld[i * 4 + 0];
-            planes[1][i] = u.clipFromWorld[i * 4 + 3] - u.clipFromWorld[i * 4 + 0];
-            planes[2][i] = u.clipFromWorld[i * 4 + 3] + u.clipFromWorld[i * 4 + 1];
-            planes[3][i] = u.clipFromWorld[i * 4 + 3] - u.clipFromWorld[i * 4 + 1];
-            planes[4][i] = u.clipFromWorld[i * 4 + 3] + u.clipFromWorld[i * 4 + 2];
-            planes[5][i] = u.clipFromWorld[i * 4 + 3] - u.clipFromWorld[i * 4 + 2];
-        }
-        for (int p = 0; p < 6; ++p)
-        {
-            const float l = std::sqrt(planes[p][0] * planes[p][0] + planes[p][1] * planes[p][1] + planes[p][2] * planes[p][2]);
-            if (l > 1e-8f)
-                for (int i = 0; i < 4; ++i) planes[p][i] /= l;
-        }
         for (const RdPuff &pf : lampSnap.puffs)
         {
             if (culledPuffs >= kRdMaxPuffs)
@@ -3049,12 +3098,46 @@ void enhRunVolFog(const EnhFxUniforms &u, const RdEnhanceSettings &s, const RdLa
     vu.mistDrift2[1] = static_cast<float>(fx.fogMist2OffY);
     vu.mistDrift2[2] = static_cast<float>(fx.fogMist2OffZ);
 
-    const uint32_t nLamps = std::min<uint32_t>(static_cast<uint32_t>(lampSnap.lamps.size()), kRdMaxLamps);
-    vu.lampInfo[0] = static_cast<float>(nLamps);
-    for (uint32_t i = 0; i < nLamps; ++i)
+    // FEAT-VOLFOG3: frustum & range culled lamps, nearest first (max 32)
+    const uint32_t nLampsAvail = std::min<uint32_t>(static_cast<uint32_t>(lampSnap.lamps.size()), kRdMaxLamps);
+    struct FogLampCand { float distSq; uint32_t idx; };
+    FogLampCand lampCands[kRdMaxLamps]{};
+    uint32_t lampCandCount = 0u;
+    for (uint32_t i = 0; i < nLampsAvail; ++i)
     {
-        std::memcpy(vu.lampPosRadius[i], u.lampPosRadius[i], sizeof(vu.lampPosRadius[i]));
-        std::memcpy(vu.lampColor[i], u.lampColor[i], sizeof(vu.lampColor[i]));
+        const float lx = u.lampPosRadius[i][0];
+        const float ly = u.lampPosRadius[i][1];
+        const float lz = u.lampPosRadius[i][2];
+        const float lr = std::max(u.lampPosRadius[i][3], 1.0f);
+        const float dx = lx - u.camPos[0];
+        const float dy = ly - u.camPos[1];
+        const float dz = lz - u.camPos[2];
+        const float distSq = dx * dx + dy * dy + dz * dz;
+        if (std::sqrt(distSq) - lr > zFar)
+            continue;
+        bool vis = true;
+        for (int p = 0; p < 6; ++p)
+        {
+            if (planes[p][0] * lx + planes[p][1] * ly + planes[p][2] * lz + planes[p][3] < -lr)
+            {
+                vis = false;
+                break;
+            }
+        }
+        if (!vis)
+            continue;
+        lampCands[lampCandCount++] = FogLampCand{distSq, i};
+    }
+    std::sort(lampCands, lampCands + lampCandCount, [](const FogLampCand &a, const FogLampCand &b) {
+        return a.distSq < b.distSq;
+    });
+    const uint32_t nFogLamps = std::min<uint32_t>(lampCandCount, kRdMaxLamps);
+    vu.lampInfo[0] = static_cast<float>(nFogLamps);
+    for (uint32_t i = 0; i < nFogLamps; ++i)
+    {
+        const uint32_t srcIdx = lampCands[i].idx;
+        std::memcpy(vu.lampPosRadius[i], u.lampPosRadius[srcIdx], sizeof(vu.lampPosRadius[i]));
+        std::memcpy(vu.lampColor[i], u.lampColor[srcIdx], sizeof(vu.lampColor[i]));
     }
 
     BufferCopy &ubo = fx.fogUbos[s_vk.curFrame];

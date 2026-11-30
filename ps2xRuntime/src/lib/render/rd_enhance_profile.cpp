@@ -173,6 +173,7 @@ static const FieldAccessor kFields[] = {
     SETTING_FIELD("fogv.sunamount", ValueType::Float, fogv.sunAmount),
     SETTING_FIELD("fogv.sunfocus", ValueType::Float, fogv.sunFocus),
     SETTING_FIELD("fogv.sky", ValueType::Float, fogv.sky), // FEAT-VOLFOG2
+    SETTING_FIELD("fogv.lampamount", ValueType::Float, fogv.lampAmount), // FEAT-VOLFOG3
     SETTING_FIELD("fogv.layer.on", ValueType::Bool, fogv.layer.on),
     SETTING_FIELD("fogv.layer.top", ValueType::Float, fogv.layer.top),
     SETTING_FIELD("fogv.layer.soft", ValueType::Float, fogv.layer.soft),
@@ -180,6 +181,12 @@ static const FieldAccessor kFields[] = {
     SETTING_FIELD("fogv.layer.billow", ValueType::Float, fogv.layer.billow),
     SETTING_FIELD("fogv.layer.size", ValueType::Float, fogv.layer.size),
     SETTING_FIELD("fogv.layer.speed", ValueType::Float, fogv.layer.speed),
+
+    // FEAT-BEAMRAYS: beam look
+    SETTING_FIELD("beams.rays", ValueType::Float, beams.rays),
+    SETTING_FIELD("beams.count", ValueType::Float, beams.count),
+    SETTING_FIELD("beams.softness", ValueType::Float, beams.softness),
+    SETTING_FIELD("beams.shimmer", ValueType::Float, beams.shimmer),
 };
 
 #undef SETTING_FIELD

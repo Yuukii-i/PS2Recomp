@@ -22,7 +22,7 @@ layout(std140, set = 0, binding = 3) uniform FogLightUniforms {
     vec4 uFogvSunCol;   // rgb = sunColor, w = sunAmount
     vec4 uLayer0;       // x = layer.on (0/1), y = layer.top, z = layer.soft, w = layer.density
     vec4 uLayer1;       // x = billow, y = size, z = windOffX, w = windOffZ
-    vec4 uExtra;        // x = frameIdx, y = blendAlpha (~0.9), zw = 0
+    vec4 uExtra;        // x = frameIdx, y = blendAlpha (~0.9), z = lampAmount, w = cellWidthPerDist
     vec4 uMistInfo;     // FEAT-VOLFOG2: x = count, y = time s, z = wisp, w = 0
     vec4 uMistDrift;    // FEAT-VOLFOG2: xyz = primary drift offset, w = breath
     vec4 uMistDrift2;   // FEAT-VOLFOG2: xyz = slower 2nd octave drift offset, w = 0
@@ -151,7 +151,6 @@ void main()
     // Painted volumes ("puffs") // FEAT-VOLFOG2
     float puffDens = 0.0;
     vec3 puffTint = vec3(1.0);
-    vec3 puffLamp = vec3(0.0);
     int puffCount = clamp(int(uMistInfo.x + 0.5), 0, 128);
     if (puffCount > 0)
     {
@@ -190,21 +189,35 @@ void main()
             float wispTerm = mix(1.0, smoothstep(0.3, 0.7, n) * 2.0, uMistInfo.z);
             puffDens = puffDensSum * wispTerm / 120.0;
             puffTint = puffColSum / puffDensSum;
+        }
+    }
 
-            int lampCount = clamp(int(uLampInfo.x + 0.5), 0, 32);
-            for (int li = 0; li < lampCount; ++li)
+    // Lamps once per cell (all fog types, no shadow/layerDarken, softened for small radii) // FEAT-VOLFOG3
+    float nonHazeDens = layerDens + puffDens;
+    float totalDens = hazeDens + nonHazeDens;
+    vec3 cellLamp = vec3(0.0);
+    float lampAmt = max(uExtra.z, 0.0);
+    if (totalDens > 0.0 && lampAmt > 0.0)
+    {
+        int lampCount = clamp(int(uLampInfo.x + 0.5), 0, 32);
+        float minR = 2.0 * dSample * max(uExtra.w, 1e-5);
+        for (int li = 0; li < lampCount; ++li)
+        {
+            float lr = uLampPosRadius[li].w;
+            if (lr <= 1e-5)
+                continue;
+            float effR = max(lr, minR);
+            float ld = length(uLampPosRadius[li].xyz - wp);
+            if (ld < effR)
             {
-                float lr = uLampPosRadius[li].w;
-                float ld = length(uLampPosRadius[li].xyz - wp);
-                if (ld < lr && lr > 1e-5)
-                {
-                    float lt = ld / lr;
-                    float lf = 1.0 - lt * lt;
-                    lf *= lf;
-                    puffLamp += uLampColor[li].rgb * uLampColor[li].w * lf;
-                }
+                float lt = ld / effR;
+                float lf = 1.0 - lt * lt;
+                lf *= lf;
+                float scaleI = (lr * lr) / (effR * effR);
+                cellLamp += uLampColor[li].rgb * (uLampColor[li].w * scaleI) * lf;
             }
         }
+        cellLamp *= lampAmt;
     }
 
     // Lighting: sun + shadow + HG phase (normalised so 0 = even) + ambient
@@ -216,11 +229,8 @@ void main()
     vec3 ambTerm = uFogvColor.rgb;
     vec3 baseLight = sunTerm + ambTerm;
 
-    vec3 nonHazeScat = (baseLight * layerDarken) * layerDens + (baseLight * puffTint + puffLamp) * puffDens;
-    float nonHazeDens = layerDens + puffDens;
-
-    vec3 totalScat = baseLight * hazeDens + nonHazeScat;
-    float totalDens = hazeDens + nonHazeDens;
+    vec3 nonHazeScat = (baseLight * layerDarken + cellLamp) * layerDens + (baseLight * puffTint + cellLamp) * puffDens;
+    vec3 totalScat = (baseLight + cellLamp) * hazeDens + nonHazeScat;
 
     vec4 cur = vec4(totalScat, totalDens);
     vec4 curNonHaze = vec4(nonHazeScat, nonHazeDens);

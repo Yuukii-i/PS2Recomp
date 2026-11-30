@@ -2725,6 +2725,7 @@ namespace
             slider("Sun amount##fogvSunAmount", s.fogv.sunAmount, 0.0f, 2.0f);
             slider("Sun focus##fogvSunFocus", s.fogv.sunFocus, 0.0f, 0.9f);
             slider("Sky amount##fogvSky", s.fogv.sky, 0.0f, 1.0f); // FEAT-VOLFOG2
+            slider("Lamp glow##fogvLamp", s.fogv.lampAmount, 0.0f, 3.0f); // FEAT-VOLFOG3
             if (ImGui::TreeNode("Cloud layer##fogvLayer"))
             {
                 changed |= ImGui::Checkbox("On##fogvLayerOn", &s.fogv.layer.on);
@@ -2744,6 +2745,15 @@ namespace
                 slider("Speed##fogvLayerSpeed", s.fogv.layer.speed, 0.0f, 400.0f);
                 ImGui::TreePop();
             }
+        }
+        ImGui::PopID();
+
+        if (group("Beam look")) // FEAT-BEAMRAYS
+        {
+            slider("Ray amount##beamLookRays", s.beams.rays, 0.0f, 1.0f);
+            slider("Ray count##beamLookCount", s.beams.count, 3.0f, 30.0f);
+            slider("Softness##beamLookSoft", s.beams.softness, 0.0f, 1.0f);
+            slider("Shimmer##beamLookShim", s.beams.shimmer, 0.0f, 2.0f);
         }
         ImGui::PopID();
 

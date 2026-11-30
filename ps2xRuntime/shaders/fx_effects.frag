@@ -80,6 +80,7 @@ layout(std140, set = 0, binding = 6) uniform Settings {
     vec4 uBeamDraftDst;     // FEAT-BEAMDRAFT: xyz = Target, w = selectedHandle (0/1)
     vec4 uBeamDraftParam;   // FEAT-BEAMDRAFT: x = length, y = width, z = spread, w = stopAtTarget (0/1)
     vec4 uFogvInfo;         // FEAT-VOLFOG FEAT-VOLFOG2: x = enabled (0/1), y = range, z = sky (0..1)
+    vec4 uBeamLook;         // FEAT-BEAMRAYS: x = rays (0..1), y = count (3..30), z = softness (0..1), w = shimmerPhase
 };
 
 layout(set = 0, binding = 7) uniform sampler2DShadow uSunMap; // FEAT-SCN4
@@ -970,10 +971,15 @@ void main()
         color = mix(color, uSkySun.rgb, disc) + uSkySun.rgb * glow * 0.5;
     }
 
-    int beamCount = clamp(int(uBeamInfo.x + 0.5), 0, 16); // FEAT-BEAM: analytic light beams
+    int beamCount = clamp(int(uBeamInfo.x + 0.5), 0, 16); // FEAT-BEAM FEAT-BEAMRAYS: analytic light beams
     if (beamCount > 0)
     {
         float tMax = s.sky ? 1e6 : raySurfDist;
+        float rayAmt = clamp(uBeamLook.x, 0.0, 1.0);
+        float rayCount = clamp(uBeamLook.y, 3.0, 30.0);
+        float raySoft = clamp(uBeamLook.z, 0.0, 1.0);
+        float shim = uBeamLook.w;
+
         for (int i = 0; i < beamCount; ++i)
         {
             vec3 p0 = uBeamPosLen[i].xyz;
@@ -1007,7 +1013,101 @@ void main()
             float across = exp(-(d / w) * (d / w) * 2.0);
             float along = smoothstep(0.0, 0.1, sNorm) * (1.0 - smoothstep(0.6, 1.0, sNorm));
             float hidden = 1.0 - smoothstep(-w, w, t - tMax);
-            color += uBeamColor[i].rgb * uBeamColor[i].w * across * along * hidden;
+            float beamVal = across * along;
+
+            if (rayAmt > 0.0) // FEAT-BEAMRAYS
+            {
+                float seed = float(i) * 17.31;
+                vec3 cp = cross(bDir, viewDir);
+                float cpLen = length(cp);
+                vec3 side = (cpLen > 1e-4) ? (cp / cpLen) : vec3(1.0, 0.0, 0.0);
+                float uLat = dot(pRay - pSeg, side) / w;
+
+                // Lateral 1D noise (2 octaves + uneven start/end)
+                float lx1 = uLat * rayCount + seed + shim * 0.7;
+                float fl1 = floor(lx1);
+                float fr1 = lx1 - fl1;
+                fr1 = fr1 * fr1 * (3.0 - 2.0 * fr1);
+                float ln1 = mix(fract(sin(fl1 * 127.1 + seed) * 43758.5453),
+                                fract(sin((fl1 + 1.0) * 127.1 + seed) * 43758.5453), fr1);
+
+                float lx2 = uLat * rayCount * 2.13 + seed * 1.7 - shim * 0.45;
+                float fl2 = floor(lx2);
+                float fr2 = lx2 - fl2;
+                fr2 = fr2 * fr2 * (3.0 - 2.0 * fr2);
+                float ln2 = mix(fract(sin(fl2 * 269.5 + seed) * 43758.5453),
+                                fract(sin((fl2 + 1.0) * 269.5 + seed) * 43758.5453), fr2);
+
+                float lxe = uLat * rayCount * 0.65 + seed + 41.7;
+                float fle = floor(lxe);
+                float fre = lxe - fle;
+                fre = fre * fre * (3.0 - 2.0 * fre);
+                float endLat = mix(fract(sin(fle * 113.5 + seed) * 43758.5453),
+                                   fract(sin((fle + 1.0) * 113.5 + seed) * 43758.5453), fre);
+
+                float lxs = uLat * rayCount * 0.85 + seed + 93.1;
+                float fls = floor(lxs);
+                float frs = lxs - fls;
+                frs = frs * frs * (3.0 - 2.0 * frs);
+                float startLat = mix(fract(sin(fls * 191.3 + seed) * 43758.5453),
+                                     fract(sin((fls + 1.0) * 191.3 + seed) * 43758.5453), frs);
+
+                // Periodic angular noise for looking down the beam axis (denom small)
+                vec3 upRef = (abs(bDir.y) < 0.99) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+                vec3 bRight = normalize(cross(upRef, bDir));
+                vec3 bUp = cross(bDir, bRight);
+                vec3 delta = pRay - pSeg;
+                float ang01 = atan(dot(delta, bUp), dot(delta, bRight)) / 6.28318530718 + 0.5;
+                float pCnt = max(3.0, floor(rayCount + 0.5));
+
+                float ax1 = ang01 * pCnt + shim * 0.7;
+                float af1 = floor(ax1);
+                float afr1 = ax1 - af1;
+                afr1 = afr1 * afr1 * (3.0 - 2.0 * afr1);
+                float ai10 = mod(af1, pCnt);
+                float ai11 = mod(af1 + 1.0, pCnt);
+                float an1 = mix(fract(sin(ai10 * 127.1 + seed) * 43758.5453),
+                                fract(sin(ai11 * 127.1 + seed) * 43758.5453), afr1);
+
+                float pCnt2 = pCnt * 2.0;
+                float ax2 = ang01 * pCnt2 - shim * 0.45;
+                float af2 = floor(ax2);
+                float afr2 = ax2 - af2;
+                afr2 = afr2 * afr2 * (3.0 - 2.0 * afr2);
+                float ai20 = mod(af2, pCnt2);
+                float ai21 = mod(af2 + 1.0, pCnt2);
+                float an2 = mix(fract(sin(ai20 * 269.5 + seed) * 43758.5453),
+                                fract(sin(ai21 * 269.5 + seed) * 43758.5453), afr2);
+
+                float axe = ang01 * pCnt;
+                float afe = floor(axe);
+                float afre = axe - afe;
+                afre = afre * afre * (3.0 - 2.0 * afre);
+                float endAng = mix(fract(sin(mod(afe, pCnt) * 113.5 + seed) * 43758.5453),
+                                   fract(sin(mod(afe + 1.0, pCnt) * 113.5 + seed) * 43758.5453), afre);
+                float startAng = mix(fract(sin(mod(afe, pCnt) * 191.3 + seed) * 43758.5453),
+                                     fract(sin(mod(afe + 1.0, pCnt) * 191.3 + seed) * 43758.5453), afre);
+
+                float axisBlend = smoothstep(0.04, 0.25, denom);
+                float rawStreak = mix(an1 * 0.68 + an2 * 0.32, ln1 * 0.68 + ln2 * 0.32, axisBlend);
+                float rayEndN = mix(endAng, endLat, axisBlend);
+                float rayStartN = mix(startAng, startLat, axisBlend);
+
+                float sharp = mix(2.8, 1.15, raySoft);
+                float meanEst = mix(0.18, 0.42, raySoft);
+                float streak = pow(clamp((rawStreak - 0.12) / 0.88, 0.0, 1.0), sharp) / meanEst;
+
+                float rStart = 0.02 + 0.14 * rayStartN;
+                float rEnd = mix(0.55, 1.0, rayEndN);
+                float alongRay = smoothstep(0.0, rStart + 0.06, sNorm) * (1.0 - smoothstep(rEnd * 0.55, rEnd, sNorm));
+                alongRay *= 0.85 + 0.15 * sin(sNorm * 8.0 - shim * 2.2 + seed);
+
+                float envPow = mix(1.3, 0.9, raySoft);
+                float env = exp(-(d / w) * (d / w) * envPow) * (1.0 - smoothstep(1.25, 2.1, d / w));
+                beamVal = mix(beamVal, env * streak * alongRay, rayAmt);
+            }
+
+            color += uBeamColor[i].rgb * uBeamColor[i].w * beamVal * hidden;
         }
     }
 
