@@ -160,6 +160,25 @@ static const FieldAccessor kFields[] = {
     SETTING_FIELD("skysun.size", ValueType::Float, skySun.size),
     SETTING_FIELD("skysun.color", ValueType::Float3, skySun.color),
     SETTING_FIELD("skysun.glow", ValueType::Float, skySun.glow),
+
+    // FEAT-VOLFOG: volumetric fog & cloud layer
+    SETTING_FIELD("fogv.on", ValueType::Bool, fogv.on),
+    SETTING_FIELD("fogv.density", ValueType::Float, fogv.density),
+    SETTING_FIELD("fogv.start", ValueType::Float, fogv.start),
+    SETTING_FIELD("fogv.base", ValueType::Float, fogv.base),
+    SETTING_FIELD("fogv.falloff", ValueType::Float, fogv.falloff),
+    SETTING_FIELD("fogv.range", ValueType::Float, fogv.range),
+    SETTING_FIELD("fogv.color", ValueType::Float3, fogv.color),
+    SETTING_FIELD("fogv.suncolor", ValueType::Float3, fogv.sunColor),
+    SETTING_FIELD("fogv.sunamount", ValueType::Float, fogv.sunAmount),
+    SETTING_FIELD("fogv.sunfocus", ValueType::Float, fogv.sunFocus),
+    SETTING_FIELD("fogv.layer.on", ValueType::Bool, fogv.layer.on),
+    SETTING_FIELD("fogv.layer.top", ValueType::Float, fogv.layer.top),
+    SETTING_FIELD("fogv.layer.soft", ValueType::Float, fogv.layer.soft),
+    SETTING_FIELD("fogv.layer.density", ValueType::Float, fogv.layer.density),
+    SETTING_FIELD("fogv.layer.billow", ValueType::Float, fogv.layer.billow),
+    SETTING_FIELD("fogv.layer.size", ValueType::Float, fogv.layer.size),
+    SETTING_FIELD("fogv.layer.speed", ValueType::Float, fogv.layer.speed),
 };
 
 #undef SETTING_FIELD

@@ -157,6 +157,29 @@ struct RdEnhanceSettings {
         float glow = 0.5f;
     } skySun;
 
+    // FEAT-VOLFOG
+    struct VolFog {
+        bool on = false;
+        float density = 0.0004f;
+        float start = 100.0f;
+        float base = 0.0f;
+        float falloff = 500.0f;
+        float range = 2500.0f;
+        float color[3] = {0.72f, 0.80f, 0.92f};
+        float sunColor[3] = {1.0f, 0.90f, 0.72f};
+        float sunAmount = 0.6f;
+        float sunFocus = 0.5f;
+        struct Layer {
+            bool on = false;
+            float top = 0.0f;
+            float soft = 40.0f;
+            float density = 0.05f;
+            float billow = 30.0f;
+            float size = 400.0f;
+            float speed = 40.0f;
+        } layer;
+    } fogv;
+
     float sunDir[3] = {0.0f, 1.0f, 0.0f};
     float sunColor[3] = {1.0f, 1.0f, 1.0f};
     float ambient[3] = {0.2f, 0.2f, 0.2f};

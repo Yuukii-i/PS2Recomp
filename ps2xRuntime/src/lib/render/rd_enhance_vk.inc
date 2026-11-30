@@ -89,8 +89,30 @@ struct EnhFxUniforms // FEAT-ENH4: std140, matches shaders/fx_effects.frag
     float beamDraftSrc[4];      // FEAT-BEAMDRAFT: xyz = Source, w = active (0/1)
     float beamDraftDst[4];      // FEAT-BEAMDRAFT: xyz = Target, w = selectedHandle (0/1)
     float beamDraftParam[4];    // FEAT-BEAMDRAFT: x = length, y = width, z = spread, w = stopAtTarget (0/1)
+    float fogvInfo[4];          // FEAT-VOLFOG: x = enabled (0/1), y = range
 };
-static_assert(sizeof(EnhFxUniforms) == (6 * 16 + 527 * 4) * sizeof(float), "std140 layout"); // FEAT-ENH4 FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FEAT-LIGHT1 FEAT-ATMO FIX-SHAFT2 FEAT-LAMP FEAT-NIGHT FEAT-PICK FEAT-BEAM FEAT-MIST FEAT-GLOW FEAT-FORM FIX-PREVIEW FEAT-GRASS2 FEAT-OURSUN FEAT-SHAPE FEAT-AREA FEAT-AREA2 FEAT-BEAMDRAFT
+static_assert(sizeof(EnhFxUniforms) == (6 * 16 + 528 * 4) * sizeof(float), "std140 layout"); // FEAT-ENH4 FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FEAT-LIGHT1 FEAT-ATMO FIX-SHAFT2 FEAT-LAMP FEAT-NIGHT FEAT-PICK FEAT-BEAM FEAT-MIST FEAT-GLOW FEAT-FORM FIX-PREVIEW FEAT-GRASS2 FEAT-OURSUN FEAT-SHAPE FEAT-AREA FEAT-AREA2 FEAT-BEAMDRAFT FEAT-VOLFOG
+
+struct EnhVolFogUniforms // FEAT-VOLFOG: std140, matches shaders/fog_light.frag & shaders/fog_integrate.frag
+{
+    float worldFromNdc[16];
+    float prevClipFromWorld[16];
+    float sunFromWorld[16];
+    float farFromWorld[16];
+    float camPos[4];
+    float prevCamPos[4];
+    float viewport[4];
+    float sunDir[4];
+    float scenery[4];
+    float farScenery[4];
+    float fogvParam0[4];
+    float fogvColor[4];
+    float fogvSunCol[4];
+    float layer0[4];
+    float layer1[4];
+    float extra[4];
+};
+static_assert(sizeof(EnhVolFogUniforms) == (4 * 16 + 12 * 4) * sizeof(float), "EnhVolFogUniforms std140 layout"); // FEAT-VOLFOG
 
 struct EnhShistUniforms // FIX-SCN22: std140, matches shaders/fx_shist.frag
 {
@@ -170,6 +192,38 @@ struct EnhFx // FEAT-ENH4: created on first use, destroyed with the other post t
     VkPipeline bloomUpPipe = VK_NULL_HANDLE;
     VkDescriptorPool bloomDescPool = VK_NULL_HANDLE;
     std::vector<VkDescriptorSet> bloomSets; // 9 sets per frame in flight
+    // FEAT-VOLFOG: 160x90x64 froxel atlases (8x8 tiles in 1280x720 RGBA16F)
+    static constexpr uint32_t kFogAtlasW = 1280u;
+    static constexpr uint32_t kFogAtlasH = 720u;
+    VkImage fogLightImg[2] = {};
+    VkDeviceMemory fogLightMem[2] = {};
+    VkImageView fogLightView[2] = {};
+    bool fogLightInit[2] = {};
+    VkImage fogVolImg = VK_NULL_HANDLE;
+    VkDeviceMemory fogVolMem = VK_NULL_HANDLE;
+    VkImageView fogVolView = VK_NULL_HANDLE;
+    bool fogVolInit = false;
+    std::vector<BufferCopy> fogUbos;
+    VkDescriptorSetLayout fogLightSetLayout = VK_NULL_HANDLE;
+    VkPipelineLayout fogLightPipeLayout = VK_NULL_HANDLE;
+    VkPipeline fogLightPipeline = VK_NULL_HANDLE;
+    VkDescriptorPool fogLightDescPool = VK_NULL_HANDLE;
+    std::vector<VkDescriptorSet> fogLightSets;
+    VkDescriptorSetLayout fogIntSetLayout = VK_NULL_HANDLE;
+    VkPipelineLayout fogIntPipeLayout = VK_NULL_HANDLE;
+    VkPipeline fogIntPipeline = VK_NULL_HANDLE;
+    VkDescriptorPool fogIntDescPool = VK_NULL_HANDLE;
+    std::vector<VkDescriptorSet> fogIntSets;
+    uint32_t fogWriteIdx = 0;
+    bool fogValid = false;
+    float fogPrevClipFromWorld[16] = {};
+    float fogPrevCamPos[3] = {};
+    std::string fogStage;
+    uint32_t fogFrameIdx = 0;
+    double fogWindOffX = 0.0;
+    double fogWindOffZ = 0.0;
+    std::chrono::steady_clock::time_point fogPrevTime{};
+    bool fogHasPrevTime = false;
 };
 
 struct EnhState
@@ -384,6 +438,39 @@ void enhDestroyEffects()
         if (fx.bloomMem[i] != VK_NULL_HANDLE)
             vkFreeMemory(s_vk.device, fx.bloomMem[i], nullptr);
     }
+    if (fx.fogLightPipeline != VK_NULL_HANDLE) // FEAT-VOLFOG
+        vkDestroyPipeline(s_vk.device, fx.fogLightPipeline, nullptr);
+    if (fx.fogLightPipeLayout != VK_NULL_HANDLE)
+        vkDestroyPipelineLayout(s_vk.device, fx.fogLightPipeLayout, nullptr);
+    if (fx.fogLightDescPool != VK_NULL_HANDLE)
+        vkDestroyDescriptorPool(s_vk.device, fx.fogLightDescPool, nullptr);
+    if (fx.fogLightSetLayout != VK_NULL_HANDLE)
+        vkDestroyDescriptorSetLayout(s_vk.device, fx.fogLightSetLayout, nullptr);
+    if (fx.fogIntPipeline != VK_NULL_HANDLE)
+        vkDestroyPipeline(s_vk.device, fx.fogIntPipeline, nullptr);
+    if (fx.fogIntPipeLayout != VK_NULL_HANDLE)
+        vkDestroyPipelineLayout(s_vk.device, fx.fogIntPipeLayout, nullptr);
+    if (fx.fogIntDescPool != VK_NULL_HANDLE)
+        vkDestroyDescriptorPool(s_vk.device, fx.fogIntDescPool, nullptr);
+    if (fx.fogIntSetLayout != VK_NULL_HANDLE)
+        vkDestroyDescriptorSetLayout(s_vk.device, fx.fogIntSetLayout, nullptr);
+    for (BufferCopy &b : fx.fogUbos)
+        enhDestroyBuffer(b);
+    for (int i = 0; i < 2; ++i)
+    {
+        if (fx.fogLightView[i] != VK_NULL_HANDLE)
+            vkDestroyImageView(s_vk.device, fx.fogLightView[i], nullptr);
+        if (fx.fogLightImg[i] != VK_NULL_HANDLE)
+            vkDestroyImage(s_vk.device, fx.fogLightImg[i], nullptr);
+        if (fx.fogLightMem[i] != VK_NULL_HANDLE)
+            vkFreeMemory(s_vk.device, fx.fogLightMem[i], nullptr);
+    }
+    if (fx.fogVolView != VK_NULL_HANDLE)
+        vkDestroyImageView(s_vk.device, fx.fogVolView, nullptr);
+    if (fx.fogVolImg != VK_NULL_HANDLE)
+        vkDestroyImage(s_vk.device, fx.fogVolImg, nullptr);
+    if (fx.fogVolMem != VK_NULL_HANDLE)
+        vkFreeMemory(s_vk.device, fx.fogVolMem, nullptr);
     fx = EnhFx{};
 }
 
@@ -1986,7 +2073,8 @@ bool enhAnyEffect(const RdEnhanceSettings &s)
            (s.world.brightness != 1.0f || s.world.sky != 1.0f ||
             s.world.tint[0] != 1.0f || s.world.tint[1] != 1.0f || s.world.tint[2] != 1.0f) || // FEAT-NIGHT
            (s.form.strength > 0.0f) || // FEAT-FORM
-           (s.skySun.on); // FEAT-OURSUN
+           (s.skySun.on) || // FEAT-OURSUN
+           (s.fogv.on); // FEAT-VOLFOG
 }
 
 // False: no usable camera this frame.
@@ -2118,6 +2206,8 @@ bool enhBuildFxUniforms(const RdEnhanceFrame &frame, const RdEnhanceSettings &s,
     u.formGround[0] = s.form.groundColor[0];               // FEAT-FORM
     u.formGround[1] = s.form.groundColor[1];               // FEAT-FORM
     u.formGround[2] = s.form.groundColor[2];               // FEAT-FORM
+    u.fogvInfo[0] = s.fogv.on ? 1.0f : 0.0f;               // FEAT-VOLFOG
+    u.fogvInfo[1] = std::max(s.fogv.range, 10.0f);         // FEAT-VOLFOG
     u.formGround[3] = std::clamp(s.form.smooth, 0.0f, 1.0f); // FEAT-FORM
     u.formExtra[0] = std::clamp(s.form.sun, 0.0f, 1.0f);   // FEAT-FORM
     u.skySun[0] = s.skySun.color[0];                       // FEAT-OURSUN
@@ -2161,7 +2251,21 @@ bool enhCreateEffects()
             return false;
     }
 
-    // 0: colour copy, 1: depth, 2..5: downsampled colour, 6: settings, 7: near sun map, 8: char map, 9: far sun map, 10: far char map, 11: shadow history, 12: bloom, 13: grass mask
+    for (int i = 0; i < 2; ++i) // FEAT-VOLFOG: ping-pong 1280x720 RGBA16F light/density atlas
+    {
+        if (!createImageAndView(EnhFx::kFogAtlasW, EnhFx::kFogAtlasH, VK_FORMAT_R16G16B16A16_SFLOAT, VK_SAMPLE_COUNT_1_BIT,
+                                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                                VK_IMAGE_ASPECT_COLOR_BIT, fx.fogLightImg[i], fx.fogLightMem[i], fx.fogLightView[i]))
+            return false;
+        fx.fogLightInit[i] = false;
+    }
+    if (!createImageAndView(EnhFx::kFogAtlasW, EnhFx::kFogAtlasH, VK_FORMAT_R16G16B16A16_SFLOAT, VK_SAMPLE_COUNT_1_BIT,
+                            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                            VK_IMAGE_ASPECT_COLOR_BIT, fx.fogVolImg, fx.fogVolMem, fx.fogVolView))
+        return false;
+    fx.fogVolInit = false;
+
+    // 0: colour copy, 1: depth, 2..5: downsampled colour, 6: settings, 7: near sun map, 8: char map, 9: far sun map, 10: far char map, 11: shadow history, 12: bloom, 13: grass mask, 14: volfog integrated, 15: volfog light end
     constexpr uint32_t kImages = 2 + kEnhLevels;
     constexpr uint32_t kUboBinding = kImages; // 6
     constexpr uint32_t kSunBinding = kImages + 1; // 7 FEAT-SCN4
@@ -2171,7 +2275,9 @@ bool enhCreateEffects()
     constexpr uint32_t kShadowHistBinding = kImages + 5; // 11 FIX-SCN22
     constexpr uint32_t kBloomBinding = kImages + 6; // 12 FIX-ATMO2
     constexpr uint32_t kGrassMaskBinding = kImages + 7; // 13 FEAT-GRASSMASK
-    VkDescriptorSetLayoutBinding bindings[kImages + 8]{}; // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22 FIX-ATMO2 FEAT-GRASSMASK
+    constexpr uint32_t kFogVolBinding = kImages + 8; // 14 FEAT-VOLFOG
+    constexpr uint32_t kFogLightEndBinding = kImages + 9; // 15 FEAT-VOLFOG
+    VkDescriptorSetLayoutBinding bindings[kImages + 10]{}; // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22 FIX-ATMO2 FEAT-GRASSMASK FEAT-VOLFOG
     for (uint32_t i = 0; i < kImages; ++i)
         bindings[i] = {i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
     bindings[kUboBinding] = {kUboBinding, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
@@ -2182,9 +2288,11 @@ bool enhCreateEffects()
     bindings[kShadowHistBinding] = {kShadowHistBinding, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}; // FIX-SCN22
     bindings[kBloomBinding] = {kBloomBinding, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}; // FIX-ATMO2
     bindings[kGrassMaskBinding] = {kGrassMaskBinding, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}; // FEAT-GRASSMASK
+    bindings[kFogVolBinding] = {kFogVolBinding, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}; // FEAT-VOLFOG
+    bindings[kFogLightEndBinding] = {kFogLightEndBinding, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}; // FEAT-VOLFOG
     VkDescriptorSetLayoutCreateInfo dslci{};
     dslci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-    dslci.bindingCount = kImages + 8; // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22 FIX-ATMO2 FEAT-GRASSMASK
+    dslci.bindingCount = kImages + 10; // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22 FIX-ATMO2 FEAT-GRASSMASK FEAT-VOLFOG
     dslci.pBindings = bindings;
     if (vkCreateDescriptorSetLayout(s_vk.device, &dslci, nullptr, &fx.setLayout) != VK_SUCCESS)
         return false;
@@ -2197,7 +2305,7 @@ bool enhCreateEffects()
         return false;
 
     const VkDescriptorPoolSize poolSizes[2] = {
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, (kImages + 7u) * s_vk.framesInFlight}, // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22 FIX-ATMO2 FEAT-GRASSMASK
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, (kImages + 9u) * s_vk.framesInFlight}, // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22 FIX-ATMO2 FEAT-GRASSMASK FEAT-VOLFOG
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, s_vk.framesInFlight}};
     VkDescriptorPoolCreateInfo dpci{};
     dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
@@ -2242,10 +2350,12 @@ bool enhCreateEffects()
         const VkDescriptorImageInfo shistInitImg{nearest, fx.shistView[0], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}; // FIX-SCN22
         const VkDescriptorImageInfo bloomInitImg{linear, fx.bloomView[0], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}; // FIX-ATMO2
         const VkDescriptorImageInfo grassMaskImg{nearest, s_enh.grassMaskView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}; // FEAT-GRASSMASK
+        const VkDescriptorImageInfo fogVolInitImg{nearest, fx.fogVolView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}; // FEAT-VOLFOG
+        const VkDescriptorImageInfo fogLightInitImg{nearest, fx.fogLightView[0], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}; // FEAT-VOLFOG
         const VkDescriptorBufferInfo ubo{fx.ubos[f].buffer, 0, sizeof(EnhFxUniforms)};
 
-        VkWriteDescriptorSet writes[kImages + 8]{}; // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22 FIX-ATMO2 FEAT-GRASSMASK
-        for (uint32_t i = 0; i <= kImages + 7; ++i) // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22 FIX-ATMO2 FEAT-GRASSMASK
+        VkWriteDescriptorSet writes[kImages + 10]{}; // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22 FIX-ATMO2 FEAT-GRASSMASK FEAT-VOLFOG
+        for (uint32_t i = 0; i <= kImages + 9; ++i) // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22 FIX-ATMO2 FEAT-GRASSMASK FEAT-VOLFOG
         {
             writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             writes[i].dstSet = fx.sets[f];
@@ -2291,13 +2401,23 @@ bool enhCreateEffects()
                 writes[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
                 writes[i].pImageInfo = &bloomInitImg;
             }
-            else // FEAT-GRASSMASK
+            else if (i == kGrassMaskBinding) // FEAT-GRASSMASK
             {
                 writes[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
                 writes[i].pImageInfo = &grassMaskImg;
             }
+            else if (i == kFogVolBinding) // FEAT-VOLFOG
+            {
+                writes[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                writes[i].pImageInfo = &fogVolInitImg;
+            }
+            else // FEAT-VOLFOG: kFogLightEndBinding
+            {
+                writes[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                writes[i].pImageInfo = &fogLightInitImg;
+            }
         }
-        vkUpdateDescriptorSets(s_vk.device, kImages + 8, writes, 0, nullptr); // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22 FIX-ATMO2 FEAT-GRASSMASK
+        vkUpdateDescriptorSets(s_vk.device, kImages + 10, writes, 0, nullptr); // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22 FIX-ATMO2 FEAT-GRASSMASK FEAT-VOLFOG
     }
 
     // FIX-SCN22: shadow history pass descriptor layout, pool, sets, and RG16F pipeline
@@ -2412,6 +2532,87 @@ bool enhCreateEffects()
     if (!enhLoadPipeline(ms ? "fx_shist_ms.frag.spv" : "fx_shist.frag.spv", fx.shistPipeLayout,
                          VK_FORMAT_UNDEFINED, fx.shistPipeline, &shistFmt, 1u))
         return false;
+
+    // FEAT-VOLFOG: fog_light & fog_integrate descriptor layouts, pools, sets, and RGBA16F pipelines
+    {
+        const VkDescriptorSetLayoutBinding flb[4] = {
+            {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            {3, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
+        VkDescriptorSetLayoutCreateInfo dsl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 4, flb};
+        if (vkCreateDescriptorSetLayout(s_vk.device, &dsl, nullptr, &fx.fogLightSetLayout) != VK_SUCCESS)
+            return false;
+        VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &fx.fogLightSetLayout, 0, nullptr};
+        if (vkCreatePipelineLayout(s_vk.device, &pl, nullptr, &fx.fogLightPipeLayout) != VK_SUCCESS)
+            return false;
+        const VkDescriptorPoolSize fps[2] = {
+            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3u * s_vk.framesInFlight},
+            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, s_vk.framesInFlight}};
+        VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, s_vk.framesInFlight, 2, fps};
+        if (vkCreateDescriptorPool(s_vk.device, &dp, nullptr, &fx.fogLightDescPool) != VK_SUCCESS)
+            return false;
+
+        const VkDescriptorSetLayoutBinding fib[2] = {
+            {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
+        VkDescriptorSetLayoutCreateInfo idsl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 2, fib};
+        if (vkCreateDescriptorSetLayout(s_vk.device, &idsl, nullptr, &fx.fogIntSetLayout) != VK_SUCCESS)
+            return false;
+        VkPipelineLayoutCreateInfo ipl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &fx.fogIntSetLayout, 0, nullptr};
+        if (vkCreatePipelineLayout(s_vk.device, &ipl, nullptr, &fx.fogIntPipeLayout) != VK_SUCCESS)
+            return false;
+        const VkDescriptorPoolSize ips[2] = {
+            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, s_vk.framesInFlight},
+            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, s_vk.framesInFlight}};
+        VkDescriptorPoolCreateInfo idp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, s_vk.framesInFlight, 2, ips};
+        if (vkCreateDescriptorPool(s_vk.device, &idp, nullptr, &fx.fogIntDescPool) != VK_SUCCESS)
+            return false;
+
+        fx.fogUbos.assign(s_vk.framesInFlight, BufferCopy{});
+        fx.fogLightSets.assign(s_vk.framesInFlight, VK_NULL_HANDLE);
+        fx.fogIntSets.assign(s_vk.framesInFlight, VK_NULL_HANDLE);
+        for (uint32_t f = 0; f < s_vk.framesInFlight; ++f)
+        {
+            if (!createHostBuffer(sizeof(EnhVolFogUniforms),
+                                  VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, fx.fogUbos[f]))
+                return false;
+            VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, fx.fogLightDescPool, 1, &fx.fogLightSetLayout};
+            if (vkAllocateDescriptorSets(s_vk.device, &dsai, &fx.fogLightSets[f]) != VK_SUCCESS)
+                return false;
+            VkDescriptorSetAllocateInfo idsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, fx.fogIntDescPool, 1, &fx.fogIntSetLayout};
+            if (vkAllocateDescriptorSets(s_vk.device, &idsai, &fx.fogIntSets[f]) != VK_SUCCESS)
+                return false;
+            const VkDescriptorBufferInfo fUbo{fx.fogUbos[f].buffer, 0, sizeof(EnhVolFogUniforms)};
+            const VkDescriptorImageInfo initPrev{nearest, fx.fogLightView[0], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            const VkDescriptorImageInfo sImg{scenerySunSampler(), scenerySunView(), VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
+            const VkDescriptorImageInfo fImg{scenerySunSampler(), sceneryFarView(), VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
+            VkWriteDescriptorSet fw[4]{};
+            for (uint32_t i = 0; i < 4u; ++i)
+            {
+                fw[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                fw[i].dstSet = fx.fogLightSets[f];
+                fw[i].dstBinding = i;
+                fw[i].descriptorCount = 1;
+                fw[i].descriptorType = (i == 3u) ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            }
+            fw[0].pImageInfo = &initPrev;
+            fw[1].pImageInfo = &sImg;
+            fw[2].pImageInfo = &fImg;
+            fw[3].pBufferInfo = &fUbo;
+            vkUpdateDescriptorSets(s_vk.device, 4, fw, 0, nullptr);
+
+            VkWriteDescriptorSet iw[2]{};
+            iw[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, fx.fogIntSets[f], 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &initPrev, nullptr, nullptr};
+            iw[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, fx.fogIntSets[f], 1, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &fUbo, nullptr};
+            vkUpdateDescriptorSets(s_vk.device, 2, iw, 0, nullptr);
+        }
+        const VkFormat fogFmt = VK_FORMAT_R16G16B16A16_SFLOAT;
+        if (!enhLoadPipeline("fog_light.frag.spv", fx.fogLightPipeLayout, VK_FORMAT_UNDEFINED, fx.fogLightPipeline, &fogFmt, 1u) ||
+            !enhLoadPipeline("fog_integrate.frag.spv", fx.fogIntPipeLayout, VK_FORMAT_UNDEFINED, fx.fogIntPipeline, &fogFmt, 1u))
+            return false;
+    }
+
     return enhLoadPipeline(ms ? "fx_effects_ms.frag.spv" : "fx_effects.frag.spv", fx.pipeLayout,
                            VK_FORMAT_UNDEFINED, fx.pipeline);
 }
@@ -2626,6 +2827,173 @@ VkImageView enhRunShadowHist(const EnhFxUniforms &u, const std::string &stage,
     fx.shistWriteIdx = readIdx;
     fx.shistFrameIdx++;
     return fx.shistView[writeIdx];
+}
+
+// FEAT-VOLFOG: froxel light/density + slice integration passes (1280x720 RGBA16F)
+void enhRunVolFog(const EnhFxUniforms &u, const RdEnhanceSettings &s, const std::string &stage,
+                  const VkDescriptorImageInfo &sunImg, const VkDescriptorImageInfo &farImg,
+                  VkImageView &outVolView, VkImageView &outLightEndView)
+{
+    EnhFx &fx = s_enh.fx;
+    const uint32_t writeIdx = fx.fogWriteIdx;
+    const uint32_t readIdx = 1u - writeIdx;
+
+    const auto nowT = std::chrono::steady_clock::now();
+    double dt = fx.fogHasPrevTime ? std::chrono::duration<double>(nowT - fx.fogPrevTime).count() : 0.0;
+    fx.fogPrevTime = nowT;
+    fx.fogHasPrevTime = true;
+    dt = std::clamp(dt, 0.0, 0.1);
+    const double wAng = static_cast<double>(s.wind.angle) * (3.14159265358979323846 / 180.0);
+    const double lSpd = static_cast<double>(std::max(s.fogv.layer.speed, 0.0f));
+    fx.fogWindOffX = std::fmod(fx.fogWindOffX + std::cos(wAng) * lSpd * dt, 100000.0);
+    fx.fogWindOffZ = std::fmod(fx.fogWindOffZ + std::sin(wAng) * lSpd * dt, 100000.0);
+
+    bool reset = !fx.fogValid || !fx.fogLightInit[readIdx] || fx.fogStage != stage;
+    if (!reset)
+    {
+        const float dx = u.camPos[0] - fx.fogPrevCamPos[0];
+        const float dy = u.camPos[1] - fx.fogPrevCamPos[1];
+        const float dz = u.camPos[2] - fx.fogPrevCamPos[2];
+        if ((dx * dx + dy * dy + dz * dz) > 150.0f * 150.0f)
+            reset = true;
+    }
+
+    if (!fx.fogLightInit[readIdx])
+    {
+        imageBarrier(s_vk.cmd, fx.fogLightImg[readIdx], VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                     VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+                     VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+                     VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        fx.fogLightInit[readIdx] = true;
+    }
+
+    const VkImageLayout writeOld = fx.fogLightInit[writeIdx] ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                                                               : VK_IMAGE_LAYOUT_UNDEFINED;
+    imageBarrier(s_vk.cmd, fx.fogLightImg[writeIdx], VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                 VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0,
+                 VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                 writeOld, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    fx.fogLightInit[writeIdx] = true;
+
+    EnhVolFogUniforms vu{};
+    std::memcpy(vu.worldFromNdc, u.worldFromNdc, sizeof(vu.worldFromNdc));
+    std::memcpy(vu.prevClipFromWorld, reset ? u.clipFromWorld : fx.fogPrevClipFromWorld, sizeof(vu.prevClipFromWorld));
+    std::memcpy(vu.sunFromWorld, u.sunFromWorld, sizeof(vu.sunFromWorld));
+    std::memcpy(vu.farFromWorld, u.farFromWorld, sizeof(vu.farFromWorld));
+    vu.camPos[0] = u.camPos[0]; vu.camPos[1] = u.camPos[1]; vu.camPos[2] = u.camPos[2];
+    vu.camPos[3] = std::max(s.fogv.range, 10.0f);
+    vu.prevCamPos[0] = fx.fogPrevCamPos[0]; vu.prevCamPos[1] = fx.fogPrevCamPos[1]; vu.prevCamPos[2] = fx.fogPrevCamPos[2];
+    vu.prevCamPos[3] = reset ? 0.0f : 1.0f;
+    std::memcpy(vu.viewport, u.viewport, sizeof(vu.viewport));
+    std::memcpy(vu.sunDir, u.sunDir, sizeof(vu.sunDir));
+    std::memcpy(vu.scenery, u.scenery, sizeof(vu.scenery));
+    std::memcpy(vu.farScenery, u.farScenery, sizeof(vu.farScenery));
+    vu.fogvParam0[0] = std::max(s.fogv.density, 0.0f);
+    vu.fogvParam0[1] = std::max(s.fogv.start, 0.0f);
+    vu.fogvParam0[2] = s.fogv.base;
+    vu.fogvParam0[3] = std::max(s.fogv.falloff, 1.0f);
+    vu.fogvColor[0] = s.fogv.color[0]; vu.fogvColor[1] = s.fogv.color[1]; vu.fogvColor[2] = s.fogv.color[2];
+    vu.fogvColor[3] = std::clamp(s.fogv.sunFocus, 0.0f, 0.9f);
+    vu.fogvSunCol[0] = s.fogv.sunColor[0]; vu.fogvSunCol[1] = s.fogv.sunColor[1]; vu.fogvSunCol[2] = s.fogv.sunColor[2];
+    vu.fogvSunCol[3] = std::max(s.fogv.sunAmount, 0.0f);
+    vu.layer0[0] = s.fogv.layer.on ? 1.0f : 0.0f;
+    vu.layer0[1] = s.fogv.layer.top;
+    vu.layer0[2] = std::max(s.fogv.layer.soft, 1.0f);
+    vu.layer0[3] = std::max(s.fogv.layer.density, 0.0f);
+    vu.layer1[0] = std::max(s.fogv.layer.billow, 0.0f);
+    vu.layer1[1] = std::max(s.fogv.layer.size, 1.0f);
+    vu.layer1[2] = static_cast<float>(fx.fogWindOffX);
+    vu.layer1[3] = static_cast<float>(fx.fogWindOffZ);
+    vu.extra[0] = static_cast<float>(fx.fogFrameIdx & 63u);
+    vu.extra[1] = 0.9f;
+    BufferCopy &ubo = fx.fogUbos[s_vk.curFrame];
+    if (ubo.mapped)
+        std::memcpy(ubo.mapped, &vu, sizeof(vu));
+
+    const VkSampler nearest = getOrCreateSampler(SamplerKey{rdgfx::TextureFilter::Nearest, rdgfx::TextureFilter::Nearest,
+                                                            rdgfx::TextureWrap::Clamp, rdgfx::TextureWrap::Clamp});
+    const VkDescriptorImageInfo prevImg{nearest, fx.fogLightView[readIdx], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkWriteDescriptorSet fw[3]{};
+    for (int i = 0; i < 3; ++i)
+    {
+        fw[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        fw[i].dstSet = fx.fogLightSets[s_vk.curFrame];
+        fw[i].dstBinding = static_cast<uint32_t>(i);
+        fw[i].descriptorCount = 1;
+        fw[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    }
+    fw[0].pImageInfo = &prevImg;
+    fw[1].pImageInfo = &sunImg;
+    fw[2].pImageInfo = &farImg;
+    vkUpdateDescriptorSets(s_vk.device, 3, fw, 0, nullptr);
+
+    const VkViewport fogVp{0.0f, 0.0f, static_cast<float>(EnhFx::kFogAtlasW), static_cast<float>(EnhFx::kFogAtlasH), 0.0f, 1.0f};
+    const VkRect2D fogSc{{0, 0}, {EnhFx::kFogAtlasW, EnhFx::kFogAtlasH}};
+
+    VkRenderingAttachmentInfo att{};
+    att.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+    att.imageView = fx.fogLightView[writeIdx];
+    att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    att.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    VkRenderingInfo ri{};
+    ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+    ri.renderArea = fogSc;
+    ri.layerCount = 1;
+    ri.colorAttachmentCount = 1;
+    ri.pColorAttachments = &att;
+
+    vkCmdBeginRendering(s_vk.cmd, &ri);
+    vkCmdBindPipeline(s_vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, fx.fogLightPipeline);
+    vkCmdSetViewport(s_vk.cmd, 0, 1, &fogVp);
+    vkCmdSetScissor(s_vk.cmd, 0, 1, &fogSc);
+    vkCmdBindDescriptorSets(s_vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, fx.fogLightPipeLayout, 0, 1,
+                            &fx.fogLightSets[s_vk.curFrame], 0, nullptr);
+    vkCmdDraw(s_vk.cmd, 3, 1, 0, 0);
+    vkCmdEndRendering(s_vk.cmd);
+
+    imageBarrier(s_vk.cmd, fx.fogLightImg[writeIdx], VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                 VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                 VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+                 VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+
+    // Pass 2: integrate slices 0..k
+    const VkImageLayout volOld = fx.fogVolInit ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
+    imageBarrier(s_vk.cmd, fx.fogVolImg, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                 VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0,
+                 VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                 volOld, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    fx.fogVolInit = true;
+
+    const VkDescriptorImageInfo curLightImg{nearest, fx.fogLightView[writeIdx], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkWriteDescriptorSet iw{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, fx.fogIntSets[s_vk.curFrame], 0, 0, 1,
+                            VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &curLightImg, nullptr, nullptr};
+    vkUpdateDescriptorSets(s_vk.device, 1, &iw, 0, nullptr);
+
+    att.imageView = fx.fogVolView;
+    vkCmdBeginRendering(s_vk.cmd, &ri);
+    vkCmdBindPipeline(s_vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, fx.fogIntPipeline);
+    vkCmdSetViewport(s_vk.cmd, 0, 1, &fogVp);
+    vkCmdSetScissor(s_vk.cmd, 0, 1, &fogSc);
+    vkCmdBindDescriptorSets(s_vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, fx.fogIntPipeLayout, 0, 1,
+                            &fx.fogIntSets[s_vk.curFrame], 0, nullptr);
+    vkCmdDraw(s_vk.cmd, 3, 1, 0, 0);
+    vkCmdEndRendering(s_vk.cmd);
+
+    imageBarrier(s_vk.cmd, fx.fogVolImg, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                 VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                 VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+                 VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+
+    std::memcpy(fx.fogPrevClipFromWorld, u.clipFromWorld, sizeof(fx.fogPrevClipFromWorld));
+    for (int i = 0; i < 3; ++i)
+        fx.fogPrevCamPos[i] = u.camPos[i];
+    fx.fogStage = stage;
+    fx.fogValid = true;
+    fx.fogWriteIdx = readIdx;
+    fx.fogFrameIdx++;
+    outVolView = fx.fogVolView;
+    outLightEndView = fx.fogLightView[writeIdx];
 }
 
 void enhRunBloom(const EnhFxUniforms &u) // FIX-ATMO2: 5-level bright+downsample+upsample bloom chain
@@ -3654,7 +4022,7 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
     }
 
     perfHudWriteTimestamp(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, kPerfTsShadow0); // FEAT-PERFHUD
-    if ((u.shadow[0] > 0.0f || debugView == 6) && u.sunDir[3] > 0.5f) // FEAT-SCN4 FIX-SCN14 FIX-SCN16
+    if ((u.shadow[0] > 0.0f || settings.fogv.on || debugView == 6) && u.sunDir[3] > 0.5f) // FEAT-SCN4 FIX-SCN14 FIX-SCN16 FEAT-VOLFOG
     {
         const float camFwd[3] = {frame.camera[0 * 4 + 3], frame.camera[1 * 4 + 3], frame.camera[2 * 4 + 3]}; // FEAT-SCN10
         sceneryUpdateSunMap(u.camPos, camFwd, u.sunDir); // FEAT-SCN4 FIX-SCN14
@@ -3691,7 +4059,36 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
                                                             rdgfx::TextureWrap::Clamp, rdgfx::TextureWrap::Clamp});
     const VkDescriptorImageInfo shistImg{nearest, shistOutView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
 
-    VkWriteDescriptorSet mapWrites[5]{}; // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22
+    VkImageView fogVolView = s_enh.fx.fogVolView; // FEAT-VOLFOG
+    VkImageView fogLightEndView = s_enh.fx.fogLightView[0];
+    if (settings.fogv.on)
+    {
+        enhRunVolFog(u, settings, stage, sunImg, farImg, fogVolView, fogLightEndView);
+    }
+    else
+    {
+        s_enh.fx.fogValid = false;
+        if (!s_enh.fx.fogVolInit)
+        {
+            imageBarrier(s_vk.cmd, s_enh.fx.fogVolImg, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                         VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+                         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+                         VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            s_enh.fx.fogVolInit = true;
+        }
+        if (!s_enh.fx.fogLightInit[0])
+        {
+            imageBarrier(s_vk.cmd, s_enh.fx.fogLightImg[0], VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                         VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+                         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+                         VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            s_enh.fx.fogLightInit[0] = true;
+        }
+    }
+    const VkDescriptorImageInfo fogVolImg{nearest, fogVolView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    const VkDescriptorImageInfo fogLightEndImg{nearest, fogLightEndView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+
+    VkWriteDescriptorSet mapWrites[7]{}; // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22 FEAT-VOLFOG
     mapWrites[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
     mapWrites[0].dstSet = s_enh.fx.sets[s_vk.curFrame];
     mapWrites[0].dstBinding = 7;
@@ -3722,7 +4119,19 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
     mapWrites[4].descriptorCount = 1;
     mapWrites[4].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     mapWrites[4].pImageInfo = &shistImg;
-    vkUpdateDescriptorSets(s_vk.device, 5, mapWrites, 0, nullptr); // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22
+    mapWrites[5].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    mapWrites[5].dstSet = s_enh.fx.sets[s_vk.curFrame];
+    mapWrites[5].dstBinding = 14;
+    mapWrites[5].descriptorCount = 1;
+    mapWrites[5].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    mapWrites[5].pImageInfo = &fogVolImg;
+    mapWrites[6].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    mapWrites[6].dstSet = s_enh.fx.sets[s_vk.curFrame];
+    mapWrites[6].dstBinding = 15;
+    mapWrites[6].descriptorCount = 1;
+    mapWrites[6].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    mapWrites[6].pImageInfo = &fogLightEndImg;
+    vkUpdateDescriptorSets(s_vk.device, 7, mapWrites, 0, nullptr); // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22 FEAT-VOLFOG
 
     enhBuildChain();
     if (settings.shafts.on && u.shafts[1] > 0.0f) // FIX-ATMO2: diagnostic log for lightShafts()
@@ -4461,6 +4870,7 @@ bool enhStage(const RdEnhanceFrame &frame) // FEAT-FSR2: was the body of enhance
     if (!ps2xEnhanceOn() && !(view == 3 && motionValid))
     {
         s_enh.fx.shistValid = false; // FIX-SCN22: reset history when effects are off
+        s_enh.fx.fogValid = false;   // FEAT-VOLFOG
         return motionValid; // the picture stays as it is
     }
 

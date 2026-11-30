@@ -2703,6 +2703,49 @@ namespace
         }
         ImGui::PopID();
 
+        if (group("Volumetric fog")) // FEAT-VOLFOG
+        {
+            const Ps2FreeCamInfo fc = ps2xFreeCamGetInfo();
+            changed |= ImGui::Checkbox("On##fogvOn", &s.fogv.on);
+            changed |= ImGui::SliderFloat("Density##fogvDensity", &s.fogv.density, 0.0f, 0.05f, "%.5f", ImGuiSliderFlags_Logarithmic);
+            slider("Start##fogvStart", s.fogv.start, 0.0f, 1000.0f);
+            slider("Base##fogvBase", s.fogv.base, -2000.0f, 2000.0f);
+            if (fc.active)
+            {
+                if (ImGui::Button("Haze base = camera height##fogvBaseCam"))
+                {
+                    s.fogv.base = fc.pos[1];
+                    changed = true;
+                }
+            }
+            slider("Falloff##fogvFalloff", s.fogv.falloff, 20.0f, 4000.0f);
+            slider("Range##fogvRange", s.fogv.range, 300.0f, 10000.0f);
+            changed |= ImGui::ColorEdit3("Color##fogvColor", s.fogv.color);
+            changed |= ImGui::ColorEdit3("Sun color##fogvSunColor", s.fogv.sunColor);
+            slider("Sun amount##fogvSunAmount", s.fogv.sunAmount, 0.0f, 2.0f);
+            slider("Sun focus##fogvSunFocus", s.fogv.sunFocus, 0.0f, 0.9f);
+            if (ImGui::TreeNode("Cloud layer##fogvLayer"))
+            {
+                changed |= ImGui::Checkbox("On##fogvLayerOn", &s.fogv.layer.on);
+                slider("Layer top##fogvLayerTop", s.fogv.layer.top, -2000.0f, 2000.0f);
+                if (fc.active)
+                {
+                    if (ImGui::Button("Layer top = camera height##fogvTopCam"))
+                    {
+                        s.fogv.layer.top = fc.pos[1];
+                        changed = true;
+                    }
+                }
+                slider("Layer soft##fogvLayerSoft", s.fogv.layer.soft, 1.0f, 400.0f);
+                changed |= ImGui::SliderFloat("Layer density##fogvLayerDensity", &s.fogv.layer.density, 0.0f, 1.0f, "%.4f", ImGuiSliderFlags_Logarithmic);
+                slider("Billow##fogvLayerBillow", s.fogv.layer.billow, 0.0f, 300.0f);
+                slider("Size##fogvLayerSize", s.fogv.layer.size, 30.0f, 2000.0f);
+                slider("Speed##fogvLayerSpeed", s.fogv.layer.speed, 0.0f, 400.0f);
+                ImGui::TreePop();
+            }
+        }
+        ImGui::PopID();
+
         if (changed)
         {
             ps2xEnhanceSetSettings(s);

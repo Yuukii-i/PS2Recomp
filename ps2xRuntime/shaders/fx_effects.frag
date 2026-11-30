@@ -79,6 +79,7 @@ layout(std140, set = 0, binding = 6) uniform Settings {
     vec4 uBeamDraftSrc;     // FEAT-BEAMDRAFT: xyz = Source, w = active (0/1)
     vec4 uBeamDraftDst;     // FEAT-BEAMDRAFT: xyz = Target, w = selectedHandle (0/1)
     vec4 uBeamDraftParam;   // FEAT-BEAMDRAFT: x = length, y = width, z = spread, w = stopAtTarget (0/1)
+    vec4 uFogvInfo;         // FEAT-VOLFOG: x = enabled (0/1), y = range
 };
 
 layout(set = 0, binding = 7) uniform sampler2DShadow uSunMap; // FEAT-SCN4
@@ -88,6 +89,8 @@ layout(set = 0, binding = 10) uniform sampler2DShadow uCharFarMap; // FIX-SCN16
 layout(set = 0, binding = 11) uniform sampler2D uShadowHist; // FIX-SCN22
 layout(set = 0, binding = 12) uniform sampler2D uBloomTex; // FIX-ATMO2
 layout(set = 0, binding = 13) uniform sampler2D uGrassMask; // FEAT-GRASSMASK
+layout(set = 0, binding = 14) uniform sampler2D uFogVol; // FEAT-VOLFOG
+layout(set = 0, binding = 15) uniform sampler2D uFogLightEnd; // FEAT-VOLFOG
 
 layout(location = 0) out vec4 oColor;
 
@@ -720,15 +723,56 @@ void main()
         }
     }
 
-    vec3 fogCol = uFogColor.rgb; // FEAT-ATMO: haze toward the sun
-    if (uSunDir.w > 0.5 && uFogSun.w > 0.0)
+    float fog = 0.0; // FEAT-VOLFOG
+    if (uFogvInfo.x > 0.5) // FEAT-VOLFOG: trilinear froxel lookup; skips old distance fog
     {
-        float sunAlign = pow(max(dot(viewDir, uSunDir.xyz), 0.0), max(uFogSunParam.x, 1.0));
-        fogCol = mix(uFogColor.rgb, uFogSun.rgb, clamp(uFogSun.w * sunAlign, 0.0, 1.0));
-    }
+        float zFar = max(uFogvInfo.y, 10.0);
+        float sampleDist = s.sky ? zFar : min(raySurfDist, zFar);
+        vec2 vpUv = clamp((p - uViewport.xy) / uViewport.zw, vec2(0.0), vec2(1.0));
+        vec2 fxy = vpUv * vec2(160.0, 90.0) - 0.5;
+        ivec2 c0 = ivec2(clamp(floor(fxy), vec2(0.0), vec2(159.0, 89.0)));
+        ivec2 c1 = ivec2(clamp(vec2(c0) + 1.0, vec2(0.0), vec2(159.0, 89.0)));
+        vec2 f2 = clamp(fxy - vec2(c0), vec2(0.0), vec2(1.0));
 
-    float fog = uFogColor.a > 0.0 ? fogAmount(s) : 0.0;
-    color = mix(color, fogCol, fog);
+        float kf = clamp(64.0 * log(max(sampleDist, 2.0) / 2.0) / log(zFar / 2.0) - 0.5, 0.0, 63.0);
+        int k0 = int(floor(kf));
+        int k1 = min(k0 + 1, 63);
+        float fk = kf - float(k0);
+
+        ivec2 t0 = ivec2(k0 & 7, k0 >> 3) * ivec2(160, 90);
+        vec4 s0 = mix(mix(texelFetch(uFogVol, t0 + c0, 0), texelFetch(uFogVol, t0 + ivec2(c1.x, c0.y), 0), f2.x),
+                      mix(texelFetch(uFogVol, t0 + ivec2(c0.x, c1.y), 0), texelFetch(uFogVol, t0 + c1, 0), f2.x), f2.y);
+        ivec2 t1 = ivec2(k1 & 7, k1 >> 3) * ivec2(160, 90);
+        vec4 s1 = mix(mix(texelFetch(uFogVol, t1 + c0, 0), texelFetch(uFogVol, t1 + ivec2(c1.x, c0.y), 0), f2.x),
+                      mix(texelFetch(uFogVol, t1 + ivec2(c0.x, c1.y), 0), texelFetch(uFogVol, t1 + c1, 0), f2.x), f2.y);
+        vec4 fogVal = mix(s0, s1, fk);
+
+        if (!s.sky && raySurfDist > zFar)
+        {
+            ivec2 tEnd = ivec2(7 * 160, 7 * 90);
+            vec4 endCell = mix(mix(texelFetch(uFogLightEnd, tEnd + c0, 0), texelFetch(uFogLightEnd, tEnd + ivec2(c1.x, c0.y), 0), f2.x),
+                               mix(texelFetch(uFogLightEnd, tEnd + ivec2(c0.x, c1.y), 0), texelFetch(uFogLightEnd, tEnd + c1, 0), f2.x), f2.y);
+            float extraDist = raySurfDist - zFar;
+            float extraTrans = exp(-endCell.a * extraDist);
+            vec3 extraScat = (endCell.a > 1e-6) ? (endCell.rgb / endCell.a) * (1.0 - extraTrans) : endCell.rgb * extraDist;
+            fogVal.rgb = fogVal.rgb + fogVal.a * extraScat;
+            fogVal.a = fogVal.a * extraTrans;
+        }
+        fog = clamp(1.0 - fogVal.a, 0.0, 1.0);
+        color = color * fogVal.a + fogVal.rgb;
+    }
+    else
+    {
+        vec3 fogCol = uFogColor.rgb; // FEAT-ATMO: haze toward the sun
+        if (uSunDir.w > 0.5 && uFogSun.w > 0.0)
+        {
+            float sunAlign = pow(max(dot(viewDir, uSunDir.xyz), 0.0), max(uFogSunParam.x, 1.0));
+            fogCol = mix(uFogColor.rgb, uFogSun.rgb, clamp(uFogSun.w * sunAlign, 0.0, 1.0));
+        }
+
+        fog = uFogColor.a > 0.0 ? fogAmount(s) : 0.0;
+        color = mix(color, fogCol, fog);
+    }
 
     int puffCount = clamp(int(uMistInfo.x + 0.5), 0, 128); // FEAT-MIST FIX-MISTPERF: painted fog volumes
     if (puffCount > 0)
