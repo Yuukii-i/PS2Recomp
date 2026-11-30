@@ -2545,6 +2545,23 @@ namespace
             changed |= ImGui::Checkbox("On", &s.grass.on);
             slider("Distance", s.grass.distance, 200.0f, 8000.0f);
             slider("Amount (all grass)##grassGlobal", s.grass.density, 0.0f, 3.0f); // FEAT-GRASS3
+            if (ImGui::TreeNode("Look")) // FEAT-GRASSLOOK
+            {
+                slider("Shine", s.grass.shine, 0.0f, 2.0f);
+                slider("Gloss", s.grass.gloss, 4.0f, 128.0f);
+                slider("Translucency", s.grass.translucency, 0.0f, 2.0f);
+                slider("Root blend", s.grass.rootBlend, 0.0f, 1.0f);
+                slider("Tip bright", s.grass.tipBright, 0.8f, 1.6f);
+                ImGui::TreePop();
+            }
+            if (ImGui::TreeNode("Wind")) // FEAT-GRASSLOOK
+            {
+                slider("Strength", s.wind.strength, 0.0f, 1.5f);
+                changed |= ImGui::SliderFloat("Speed", &s.wind.speed, 0.0f, 800.0f, "%.0f", ImGuiSliderFlags_Logarithmic); // FIX-WINDPHASE
+                slider("Angle", s.wind.angle, 0.0f, 360.0f);
+                slider("Gust", s.wind.gust, 0.0f, 1.0f);
+                ImGui::TreePop();
+            }
 
             ImGui::Separator();
             const RdLampSnapshot gSnap = ps2xLampsSnapshot();
@@ -2557,6 +2574,14 @@ namespace
                 ImGui::SameLine();
                 if (ImGui::Checkbox("Area mode (P)##grassArea", &areaOn))
                     ps2xAreaSetMode(areaOn);
+            }
+            static const char *const kGrassPresets[] = {"Tuft", "Meadow", "Tall field"}; // FEAT-GRASSPRESET
+            int presetIdx = std::clamp(gb.preset, 0, 2);
+            if (ImGui::Combo("Preset (J)", &presetIdx, kGrassPresets, 3))
+            {
+                ps2xGrassSetPreset(presetIdx);
+                gb = ps2xLampsSnapshot().grassBrush;
+                gbChanged = false;
             }
             static const char *const kGrassTools[] = {
                 "1 Plant", "2 Taller", "3 Shorter", "4 Thicker", "5 Thinner", "6 Recolour", "7 Trim"
@@ -3267,22 +3292,24 @@ void PS2DebugPanel::draw(PS2Runtime &runtime)
                 static const char *const kNames[] = {
                     "1 Plant", "2 Taller", "3 Shorter", "4 Thicker", "5 Thinner", "6 Recolour", "7 Trim"
                 };
+                static const char *const kPresetNames[] = {"Tuft", "Meadow", "Tall"}; // FEAT-GRASSPRESET
                 const int ti = std::clamp(hudBrushSnap.grassBrush.tool - 1, 0, 6);
                 const int si = std::clamp(hudBrushSnap.grassBrush.shape, 0, 2);
-                ImGui::Text("Grass: %s  Shape=%s(%.0f deg)  R=%.0f  D=%.0f  H=%.0f  Soft=%.2f%s%s%s%s",
-                            kNames[ti], kShapeNames[si], hudBrushSnap.grassBrush.angle,
+                const int pi = std::clamp(hudBrushSnap.grassBrush.preset, 0, 2);
+                ImGui::Text("Grass: %s  [%s]  Shape=%s(%.0f deg)  R=%.0f  D=%.0f  H=%.0f  Soft=%.2f%s%s%s%s",
+                            kNames[ti], kPresetNames[pi], kShapeNames[si], hudBrushSnap.grassBrush.angle,
                             hudBrushSnap.grassBrush.radius, hudBrushSnap.grassBrush.density,
                             hudBrushSnap.grassBrush.height, hudBrushSnap.grassBrush.softEdge,
                             hudBrushSnap.grassBrush.placeOnce ? "  [Once]" : "",
                             hudBrushSnap.grassBrush.stayLevel ? "  [Level]" : "",
                             hudBrushSnap.grassBrush.noStack ? "  [NoStack]" : "",
                             hudBrushSnap.areaMode ? "  [AREA]" : "");
-                if (hudBrushSnap.areaMode) // FEAT-AREA FEAT-AREA2 FEAT-COLOR
-                    ImGui::Text("Area (%zu/%u pts%s): LMB add  Backspace undo pt  Enter fill  Esc clear  V level  C match  Alt+LMB pick  Ctrl+LMB del area  P exit",
+                if (hudBrushSnap.areaMode) // FEAT-AREA FEAT-AREA2 FEAT-COLOR FEAT-GRASSPRESET
+                    ImGui::Text("Area (%zu/%u pts%s): LMB add  Backspace undo pt  Enter fill  Esc clear  V level  C match  J preset  Alt+LMB pick  Ctrl+LMB del area  P exit",
                                 hudBrushSnap.areaPts.size() / 3u, kRdMaxAreaPoints,
                                 hudBrushSnap.grassBrush.stayLevel ? "  Level" : "");
                 else
-                    ImGui::Text("LMB paint  Ctrl+LMB erase  Alt+LMB pick  1-7 tool  R shape  Shift+Whl rot  F size  Shift+F dens  [/] size  Shift+[/] soft  Ctrl+Whl size  Alt+Whl H  T once  V level  C match  N no-stack  M highlight  P area");
+                    ImGui::Text("LMB paint  Ctrl+LMB erase  Alt+LMB pick  1-7 tool  J preset  R shape  Shift+Whl rot  F size  Shift+F dens  [/] size  Shift+[/] soft  Ctrl+Whl size  Alt+Whl H  T once  V level  C match  N no-stack  M highlight  P area");
             }
             else if (hudBrushSnap.brush.active)
             {

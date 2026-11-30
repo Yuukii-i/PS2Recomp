@@ -11,10 +11,13 @@ constexpr uint32_t kRdMaxGrassBlades = 300000u; // FEAT-GRASS2
 
 struct RdGrassBlade
 {
-    float posH[4];     // xyz = world pos, w = height
-    float normYaw[4];  // xyz = surface normal, w = yaw (radians)
-    float colorBend[4];// rgb = color, w = bend
-    float phasePad[4]; // x = phase, yzw = 0
+    float posH[4];       // xyz = world pos, w = height
+    float normYaw[4];    // xyz = surface normal, w = yaw (radians)
+    float colorBend[4];  // rgb = color, w = bend
+    float phase;         // FEAT-GRASSLOOK: phase
+    uint32_t groundRgba; // FEAT-GRASSLOOK: packed RGBA8 ground colour
+    uint32_t presetRgba; // FEAT-GRASSPRESET: R=width/0.1, G=groundLight, B=comb, A=preset/2
+    float pad;
 };
 
 struct RdGrassBatch

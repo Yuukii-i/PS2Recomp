@@ -122,12 +122,25 @@ struct RdEnhanceSettings {
         float sun = 0.35f;
     } form;
 
-    // FEAT-GRASS
+    // FEAT-GRASS FEAT-GRASSLOOK
     struct Grass {
         bool on = true;
         float distance = 2500.0f;
         float density = 1.0f;
+        float shine = 0.5f;
+        float gloss = 24.0f;
+        float translucency = 0.5f;
+        float rootBlend = 0.8f;
+        float tipBright = 1.15f;
     } grass;
+
+    // FEAT-GRASSLOOK
+    struct Wind {
+        float strength = 0.35f;
+        float speed = 250.0f;
+        float angle = 30.0f;
+        float gust = 0.6f;
+    } wind;
 
     // FEAT-OURSUN
     struct SkySun {

@@ -517,29 +517,43 @@ void enhDestroyPostTargets()
     s_enh.h = 0;
 }
 
-struct GrassPush // FEAT-GRASS
+struct GrassUniforms // FEAT-GRASSLOOK: std140, matches grass.vert / grass.frag
 {
     float clipFromWorld[16];
-    float sunDir[4];
+    float camPos[4];   // xyz = camera pos, w = time (s, wrapped)
+    float sunDir[4];   // xyz = toward sun, w = valid (>0.5)
+    float sunColor[4]; // rgb = s.light.sun
+    float look[4];     // x = shine, y = gloss, z = translucency, w = rootBlend
+    float wind[4];     // x = strength, y = speed, z = angle (rad), w = gust
+    float extra[4];    // x = tipBright
+};
+static_assert(sizeof(GrassUniforms) == (16 + 6 * 4) * sizeof(float), "std140 layout"); // FEAT-GRASSLOOK
+
+struct GrassPush // FEAT-GRASS FEAT-GRASSLOOK
+{
     float widthScale;
 };
 
-struct GrassFrameBuf // FEAT-GRASS
+struct GrassFrameBuf // FEAT-GRASS FEAT-GRASSLOOK
 {
     BufferCopy buf{};
     uint32_t capacity = 0;
     uint64_t builtVersion = 0;
+    BufferCopy ubo{};
+    VkDescriptorSet descSet = VK_NULL_HANDLE;
 };
 
-struct GrassState // FEAT-GRASS
+struct GrassState // FEAT-GRASS FEAT-GRASSLOOK
 {
+    VkDescriptorSetLayout descSetLayout = VK_NULL_HANDLE;
+    VkDescriptorPool descPool = VK_NULL_HANDLE;
     VkPipelineLayout pipeLayout = VK_NULL_HANDLE;
     VkPipeline pipeline = VK_NULL_HANDLE;
     VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
     std::vector<GrassFrameBuf> frameBufs;
 } s_grass;
 
-void enhDestroyGrass() // FEAT-GRASS
+void enhDestroyGrass() // FEAT-GRASS FEAT-GRASSLOOK
 {
     if (s_vk.device == VK_NULL_HANDLE)
         return;
@@ -553,17 +567,20 @@ void enhDestroyGrass() // FEAT-GRASS
         vkDestroyPipelineLayout(s_vk.device, s_grass.pipeLayout, nullptr);
         s_grass.pipeLayout = VK_NULL_HANDLE;
     }
+    if (s_grass.descPool != VK_NULL_HANDLE)
+    {
+        vkDestroyDescriptorPool(s_vk.device, s_grass.descPool, nullptr);
+        s_grass.descPool = VK_NULL_HANDLE;
+    }
+    if (s_grass.descSetLayout != VK_NULL_HANDLE)
+    {
+        vkDestroyDescriptorSetLayout(s_vk.device, s_grass.descSetLayout, nullptr);
+        s_grass.descSetLayout = VK_NULL_HANDLE;
+    }
     for (GrassFrameBuf &fb : s_grass.frameBufs)
     {
-        if (fb.buf.mapped)
-        {
-            vkUnmapMemory(s_vk.device, fb.buf.memory);
-            fb.buf.mapped = nullptr;
-        }
-        if (fb.buf.buffer != VK_NULL_HANDLE)
-            vkDestroyBuffer(s_vk.device, fb.buf.buffer, nullptr);
-        if (fb.buf.memory != VK_NULL_HANDLE)
-            vkFreeMemory(s_vk.device, fb.buf.memory, nullptr);
+        enhDestroyBuffer(fb.buf);
+        enhDestroyBuffer(fb.ubo);
         fb = GrassFrameBuf{};
     }
     s_grass.frameBufs.clear();
@@ -3364,9 +3381,24 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
         u.mistInfo[2] = std::clamp(settings.mist.wisp, 0.0f, 1.0f);
         u.mistInfo[3] = std::clamp(settings.mist.steps, 4.0f, 16.0f);
         const float ang = settings.mist.angle * (3.14159265358979323846f / 180.0f);
-        u.mistDrift[0] = settings.mist.speed * std::cos(ang);
+        static std::chrono::steady_clock::time_point s_mistPrevT; // FIX-WINDPHASE
+        static bool s_hasMistPrevT = false;
+        static double s_mistOffX = 0.0, s_mistOffZ = 0.0;
+        const auto mistNowT = std::chrono::steady_clock::now();
+        double mistDt = s_hasMistPrevT ? std::chrono::duration<double>(mistNowT - s_mistPrevT).count() : 0.0;
+        s_mistPrevT = mistNowT;
+        s_hasMistPrevT = true;
+        mistDt = std::clamp(mistDt, 0.0, 0.1);
+        s_mistOffX += static_cast<double>(std::cos(ang)) * static_cast<double>(settings.mist.speed) * mistDt;
+        s_mistOffZ += static_cast<double>(std::sin(ang)) * static_cast<double>(settings.mist.speed) * mistDt;
+        constexpr double kMistWrap = 614400.0;
+        s_mistOffX = std::fmod(s_mistOffX, kMistWrap);
+        if (s_mistOffX < 0.0) s_mistOffX += kMistWrap;
+        s_mistOffZ = std::fmod(s_mistOffZ, kMistWrap);
+        if (s_mistOffZ < 0.0) s_mistOffZ += kMistWrap;
+        u.mistDrift[0] = static_cast<float>(s_mistOffX);
         u.mistDrift[1] = 0.0f;
-        u.mistDrift[2] = settings.mist.speed * std::sin(ang);
+        u.mistDrift[2] = static_cast<float>(s_mistOffZ);
         u.mistDrift[3] = std::clamp(settings.mist.breath, 0.0f, 1.0f);
         for (uint32_t i = 0; i < nPuffs; ++i)
         {
@@ -3514,10 +3546,35 @@ bool enhEnsureGrassPipeline() // FEAT-GRASS
         vkDestroyPipeline(s_vk.device, s_grass.pipeline, nullptr);
         s_grass.pipeline = VK_NULL_HANDLE;
     }
+    if (s_grass.descSetLayout == VK_NULL_HANDLE) // FEAT-GRASSLOOK
+    {
+        VkDescriptorSetLayoutBinding b{};
+        b.binding = 0;
+        b.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        b.descriptorCount = 1;
+        b.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+        VkDescriptorSetLayoutCreateInfo dslci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        dslci.bindingCount = 1;
+        dslci.pBindings = &b;
+        if (vkCreateDescriptorSetLayout(s_vk.device, &dslci, nullptr, &s_grass.descSetLayout) != VK_SUCCESS)
+            return false;
+    }
+    if (s_grass.descPool == VK_NULL_HANDLE) // FEAT-GRASSLOOK
+    {
+        VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, std::max(s_vk.framesInFlight, 4u)};
+        VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        dpci.maxSets = ps.descriptorCount;
+        dpci.poolSizeCount = 1;
+        dpci.pPoolSizes = &ps;
+        if (vkCreateDescriptorPool(s_vk.device, &dpci, nullptr, &s_grass.descPool) != VK_SUCCESS)
+            return false;
+    }
     if (s_grass.pipeLayout == VK_NULL_HANDLE)
     {
         const VkPushConstantRange pcr{VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(GrassPush)};
         VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        plci.setLayoutCount = 1;
+        plci.pSetLayouts = &s_grass.descSetLayout;
         plci.pushConstantRangeCount = 1;
         plci.pPushConstantRanges = &pcr;
         if (vkCreatePipelineLayout(s_vk.device, &plci, nullptr, &s_grass.pipeLayout) != VK_SUCCESS)
@@ -3541,16 +3598,18 @@ bool enhEnsureGrassPipeline() // FEAT-GRASS
         stages[1].pName = "main";
 
         const VkVertexInputBindingDescription bind{0, sizeof(RdGrassBlade), VK_VERTEX_INPUT_RATE_INSTANCE};
-        const VkVertexInputAttributeDescription attrs[4]{
-            {0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0},
-            {1, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 16},
-            {2, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 32},
-            {3, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 48},
+        const VkVertexInputAttributeDescription attrs[6]{
+            {0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(RdGrassBlade, posH)},
+            {1, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(RdGrassBlade, normYaw)},
+            {2, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(RdGrassBlade, colorBend)},
+            {3, 0, VK_FORMAT_R32_SFLOAT, offsetof(RdGrassBlade, phase)},
+            {4, 0, VK_FORMAT_R8G8B8A8_UNORM, offsetof(RdGrassBlade, groundRgba)},
+            {5, 0, VK_FORMAT_R8G8B8A8_UNORM, offsetof(RdGrassBlade, presetRgba)}, // FEAT-GRASSPRESET
         };
         VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
         vi.vertexBindingDescriptionCount = 1;
         vi.pVertexBindingDescriptions = &bind;
-        vi.vertexAttributeDescriptionCount = 4;
+        vi.vertexAttributeDescriptionCount = 6;
         vi.pVertexAttributeDescriptions = attrs;
 
         VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
@@ -3672,21 +3731,90 @@ void enhDrawGrass(const RdEnhanceFrame &frame) // FEAT-GRASS
         fb.builtVersion = field->version;
     }
 
+    if (fb.ubo.buffer == VK_NULL_HANDLE) // FEAT-GRASSLOOK
+    {
+        if (!createHostBuffer(sizeof(GrassUniforms), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, fb.ubo))
+        {
+            ps2xPerfHudSetGrassBlades(0);
+            return;
+        }
+    }
+    if (fb.descSet == VK_NULL_HANDLE) // FEAT-GRASSLOOK
+    {
+        VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        dsai.descriptorPool = s_grass.descPool;
+        dsai.descriptorSetCount = 1;
+        dsai.pSetLayouts = &s_grass.descSetLayout;
+        if (vkAllocateDescriptorSets(s_vk.device, &dsai, &fb.descSet) != VK_SUCCESS)
+        {
+            ps2xPerfHudSetGrassBlades(0);
+            return;
+        }
+        VkDescriptorBufferInfo dbi{fb.ubo.buffer, 0, sizeof(GrassUniforms)};
+        VkWriteDescriptorSet wds{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        wds.dstSet = fb.descSet;
+        wds.dstBinding = 0;
+        wds.descriptorCount = 1;
+        wds.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        wds.pBufferInfo = &dbi;
+        vkUpdateDescriptorSets(s_vk.device, 1, &wds, 0, nullptr);
+    }
+
     const float camPos[3] = {
         static_cast<float>(inv[0][2] / inv[3][2]),
         static_cast<float>(inv[1][2] / inv[3][2]),
         static_cast<float>(inv[2][2] / inv[3][2])};
 
-    GrassPush push{};
+    static const auto s_grassT0 = std::chrono::steady_clock::now(); // FEAT-GRASSLOOK
+    const auto grassNowT = std::chrono::steady_clock::now();
+    const double grassSec = std::chrono::duration<double>(grassNowT - s_grassT0).count();
+    static std::chrono::steady_clock::time_point s_grassPrevT; // FIX-WINDPHASE
+    static bool s_hasGrassPrevT = false;
+    static double s_windOffX = 0.0, s_windOffZ = 0.0;
+    double grassDt = s_hasGrassPrevT ? std::chrono::duration<double>(grassNowT - s_grassPrevT).count() : 0.0;
+    s_grassPrevT = grassNowT;
+    s_hasGrassPrevT = true;
+    grassDt = std::clamp(grassDt, 0.0, 0.1);
+    const float wAng = settings.wind.angle * (3.14159265358979323846f / 180.0f);
+    s_windOffX += static_cast<double>(std::cos(wAng)) * static_cast<double>(settings.wind.speed) * grassDt;
+    s_windOffZ += static_cast<double>(std::sin(wAng)) * static_cast<double>(settings.wind.speed) * grassDt;
+    constexpr double kGrassWrap = 614400.0;
+    s_windOffX = std::fmod(s_windOffX, kGrassWrap);
+    if (s_windOffX < 0.0) s_windOffX += kGrassWrap;
+    s_windOffZ = std::fmod(s_windOffZ, kGrassWrap);
+    if (s_windOffZ < 0.0) s_windOffZ += kGrassWrap;
+
+    GrassUniforms gu{};
     for (int c = 0; c < 4; ++c)
         for (int r = 0; r < 4; ++r)
-            push.clipFromWorld[c * 4 + r] = static_cast<float>(m[r][c]);
+            gu.clipFromWorld[c * 4 + r] = static_cast<float>(m[r][c]);
+    gu.camPos[0] = camPos[0];
+    gu.camPos[1] = camPos[1];
+    gu.camPos[2] = camPos[2];
+    gu.camPos[3] = static_cast<float>(std::fmod(grassSec, 10000.0));
 
     float sunDir[3]{}, sunCam[3]{};
     if (ps2xRdSunLastDir(sunDir, sunCam))
     {
-        push.sunDir[0] = sunDir[0]; push.sunDir[1] = sunDir[1]; push.sunDir[2] = sunDir[2]; push.sunDir[3] = 1.0f;
+        gu.sunDir[0] = sunDir[0]; gu.sunDir[1] = sunDir[1]; gu.sunDir[2] = sunDir[2]; gu.sunDir[3] = 1.0f;
     }
+    gu.sunColor[0] = settings.light.sun[0];
+    gu.sunColor[1] = settings.light.sun[1];
+    gu.sunColor[2] = settings.light.sun[2];
+    gu.look[0] = settings.grass.shine;
+    gu.look[1] = settings.grass.gloss;
+    gu.look[2] = settings.grass.translucency;
+    gu.look[3] = settings.grass.rootBlend;
+    gu.wind[0] = settings.wind.strength;
+    gu.wind[1] = settings.wind.speed;
+    gu.wind[2] = wAng;
+    gu.wind[3] = settings.wind.gust;
+    gu.extra[0] = settings.grass.tipBright;
+    gu.extra[1] = static_cast<float>(s_windOffX); // FIX-WINDPHASE
+    gu.extra[2] = static_cast<float>(s_windOffZ); // FIX-WINDPHASE
+    std::memcpy(fb.ubo.mapped, &gu, sizeof(GrassUniforms));
+
+    GrassPush push{};
 
     // Extract 6 frustum planes from clipFromWorld (row-major m[row][col])
     float planes[6][4]{};
@@ -3713,6 +3841,7 @@ void enhDrawGrass(const RdEnhanceFrame &frame) // FEAT-GRASS
     const VkRect2D sc{{std::max(0, static_cast<int32_t>(vp.x)), std::max(0, static_cast<int32_t>(vp.y))},
                       {static_cast<uint32_t>(std::max(1.0f, vp.width)), static_cast<uint32_t>(std::max(1.0f, vp.height))}};
     vkCmdBindPipeline(s_vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_grass.pipeline);
+    vkCmdBindDescriptorSets(s_vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_grass.pipeLayout, 0, 1, &fb.descSet, 0, nullptr);
     vkCmdSetViewport(s_vk.cmd, 0, 1, &vp);
     vkCmdSetScissor(s_vk.cmd, 0, 1, &sc);
     const VkDeviceSize vbOff = 0;
@@ -3749,7 +3878,7 @@ void enhDrawGrass(const RdEnhanceFrame &frame) // FEAT-GRASS
         const uint32_t drawCount = std::max(1u, static_cast<uint32_t>(static_cast<float>(b.bladeCount) * frac));
         push.widthScale = 1.0f / std::sqrt(std::max(frac, 0.1f));
         vkCmdPushConstants(s_vk.cmd, s_grass.pipeLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(push), &push);
-        vkCmdDraw(s_vk.cmd, 12u, drawCount, 0u, b.firstBlade);
+        vkCmdDraw(s_vk.cmd, 16u, drawCount, 0u, b.firstBlade);
         totalDrawn += static_cast<int>(drawCount);
     }
 

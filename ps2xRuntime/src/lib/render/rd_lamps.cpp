@@ -174,7 +174,7 @@ std::string trimStr(const std::string &s)
     return s.substr(a, b - a);
 }
 
-void parseColorGridSuffix(const char *s, RdGrassStroke &g) // FEAT-COLOR
+void parseColorGridSuffix(const char *s, RdGrassStroke &g) // FEAT-COLOR FEAT-GRASSPRESET
 {
     if (!s || *s != ',')
         return;
@@ -183,7 +183,10 @@ void parseColorGridSuffix(const char *s, RdGrassStroke &g) // FEAT-COLOR
     float ms = 1.0f, rr = 0.0f, rg = 0.0f, rb = 0.0f, tol = 0.25f;
     int consumed = 0;
     if (std::sscanf(s, "%d,%f,%d,%f,%f,%f,%f,%n", &cg, &ms, &skip, &rr, &rg, &rb, &tol, &consumed) < 7 || consumed <= 0)
+    {
+        g.preset = std::clamp(std::atoi(s), 0, 2); // FEAT-GRASSPRESET: trailing ,preset without color grid
         return;
+    }
     const char *hex = s + consumed;
     auto hexNib = [](char c) -> int {
         if (c >= '0' && c <= '9') return c - '0';
@@ -212,30 +215,35 @@ void parseColorGridSuffix(const char *s, RdGrassStroke &g) // FEAT-COLOR
     g.refColor[2] = rb;
     g.skipTolerance = tol;
     std::memcpy(g.colorGrid, tmpGrid, sizeof(tmpGrid));
+    const char *afterHex = hex + 64 * 6;
+    if (*afterHex == ',') // FEAT-GRASSPRESET
+        g.preset = std::clamp(std::atoi(afterHex + 1), 0, 2);
 }
 
-void writeColorGridSuffix(std::ostream &f, const RdGrassStroke &g) // FEAT-COLOR
+void writeColorGridSuffix(std::ostream &f, const RdGrassStroke &g) // FEAT-COLOR FEAT-GRASSPRESET
 {
-    if (!g.hasColorGrid)
-        return;
-    char hdr[128];
-    std::snprintf(hdr, sizeof(hdr), ",%d,%.3f,%d,%.4f,%.4f,%.4f,%.3f,",
-                  g.matchGround ? 1 : 0, g.matchStrength, g.skipOtherGround ? 1 : 0,
-                  g.refColor[0], g.refColor[1], g.refColor[2], g.skipTolerance);
-    f << hdr;
-    static const char kHex[] = "0123456789ABCDEF";
-    char hex[64 * 6 + 1];
-    for (int i = 0; i < 64; ++i)
+    if (g.hasColorGrid)
     {
-        for (int c = 0; c < 3; ++c)
+        char hdr[128];
+        std::snprintf(hdr, sizeof(hdr), ",%d,%.3f,%d,%.4f,%.4f,%.4f,%.3f,",
+                      g.matchGround ? 1 : 0, g.matchStrength, g.skipOtherGround ? 1 : 0,
+                      g.refColor[0], g.refColor[1], g.refColor[2], g.skipTolerance);
+        f << hdr;
+        static const char kHex[] = "0123456789ABCDEF";
+        char hex[64 * 6 + 1];
+        for (int i = 0; i < 64; ++i)
         {
-            const int v = std::clamp(static_cast<int>(std::round(g.colorGrid[i][c] * 255.0f)), 0, 255);
-            hex[i * 6 + c * 2] = kHex[(v >> 4) & 0xF];
-            hex[i * 6 + c * 2 + 1] = kHex[v & 0xF];
+            for (int c = 0; c < 3; ++c)
+            {
+                const int v = std::clamp(static_cast<int>(std::round(g.colorGrid[i][c] * 255.0f)), 0, 255);
+                hex[i * 6 + c * 2] = kHex[(v >> 4) & 0xF];
+                hex[i * 6 + c * 2 + 1] = kHex[v & 0xF];
+            }
         }
+        hex[64 * 6] = '\0';
+        f << hex;
     }
-    hex[64 * 6] = '\0';
-    f << hex;
+    f << ',' << std::clamp(g.preset, 0, 2); // FEAT-GRASSPRESET
 }
 
 void loadLampsLocked(const std::filesystem::path &path)
@@ -1025,6 +1033,7 @@ int ps2xGrassAddStroke(const float pos[3], const float normal[3], float refY) //
     g.shape = g_grassBrush.shape;     // FEAT-SHAPE
     g.angle = g_grassBrush.angle;     // FEAT-SHAPE
     g.aspect = g_grassBrush.aspect;   // FEAT-SHAPE
+    g.preset = g_grassBrush.preset;   // FEAT-GRASSPRESET
     g_grassStrokes.push_back(g);
     ++g_grassGen;
     g_unsaved = true;
@@ -1269,6 +1278,7 @@ int ps2xGrassAddArea(const std::vector<float> &pts) // FEAT-AREA FEAT-AREA2
 
     RdGrassStroke st{};
     st.isArea = true;
+    st.preset = g_grassBrush.preset; // FEAT-GRASSPRESET
     st.areaLegacyRange = false; // FEAT-AREA2
     st.stayLevel = g_grassBrush.stayLevel; // FEAT-AREA2
     st.areaPts = pts;
@@ -1402,6 +1412,7 @@ RdGrassStroke ps2xGrassPrepareStroke(const float pos[3], const float normal[3], 
     st.shape = g_grassBrush.shape;
     st.angle = g_grassBrush.angle;
     st.aspect = g_grassBrush.aspect;
+    st.preset = g_grassBrush.preset; // FEAT-GRASSPRESET
     st.matchGround = g_grassBrush.matchGround;
     st.matchStrength = g_grassBrush.matchStrength;
     st.skipOtherGround = g_grassBrush.skipOtherGround;
@@ -1435,6 +1446,7 @@ RdGrassStroke ps2xGrassPrepareArea(const std::vector<float> &pts) // FEAT-COLOR
     st.isArea = true;
     st.areaLegacyRange = false;
     st.stayLevel = g_grassBrush.stayLevel;
+    st.preset = g_grassBrush.preset; // FEAT-GRASSPRESET
     st.areaPts = pts;
     st.pos[0] = cx; st.pos[1] = cy; st.pos[2] = cz;
     st.normal[0] = 0.0f; st.normal[1] = 1.0f; st.normal[2] = 0.0f;
@@ -1476,4 +1488,42 @@ int ps2xGrassCommitSampledStroke(const RdGrassStroke &st) // FEAT-COLOR
     ++g_grassGen;
     g_unsaved = true;
     return static_cast<int>(g_grassStrokes.size()) - 1;
+}
+
+void ps2xGrassSetPreset(int preset) // FEAT-GRASSPRESET
+{
+    std::lock_guard<std::mutex> lock(g_lampsMutex);
+    const int p = std::clamp(preset, 0, 2);
+    g_grassBrush.preset = p;
+    if (p == kGrassPresetMeadow)
+    {
+        g_grassBrush.height = 18.0f;
+        g_grassBrush.edgeHeight = 14.0f;
+        g_grassBrush.density = 900.0f;
+        g_grassBrush.matchGround = true;
+    }
+    else if (p == kGrassPresetTallField)
+    {
+        g_grassBrush.height = 75.0f;
+        g_grassBrush.edgeHeight = 55.0f;
+        g_grassBrush.density = 350.0f;
+        g_grassBrush.matchGround = true;
+    }
+    else
+    {
+        g_grassBrush.height = 35.0f;
+        g_grassBrush.edgeHeight = 21.0f;
+        g_grassBrush.density = 300.0f;
+        g_grassBrush.matchGround = false;
+    }
+}
+
+void ps2xGrassCyclePreset() // FEAT-GRASSPRESET
+{
+    int nextPreset = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_lampsMutex);
+        nextPreset = (g_grassBrush.preset + 1) % 3;
+    }
+    ps2xGrassSetPreset(nextPreset);
 }

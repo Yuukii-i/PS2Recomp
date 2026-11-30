@@ -764,7 +764,7 @@ void main()
         {
             float dtStep = (tmax - tmin) / float(totalSteps);
             float refRad = max(uMistPosR[keptIdx[0]].w, 1.0);
-            vec3 driftOff = uMistDrift.xyz * uMistInfo.y;
+            vec3 driftOff = uMistDrift.xyz; // FIX-WINDPHASE: accumulated CPU drift offset
             vec3 slowOff = vec3(uMistInfo.y * 0.04, uMistInfo.y * 0.025, -uMistInfo.y * 0.03);
             float totalOd = 0.0;
             vec3 mistColSum = vec3(0.0);

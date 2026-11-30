@@ -55,12 +55,20 @@ inline bool rdBrushInside(int shape, float angleDeg, float aspect, float radius,
     return ef <= 1.0f;
 }
 
-struct RdGrassStroke // FEAT-GRASS FEAT-GRASS2 FEAT-GRASS3 FEAT-SHAPE FEAT-AREA FEAT-AREA2
+enum RdGrassPreset // FEAT-GRASSPRESET
+{
+    kGrassPresetTuft = 0,
+    kGrassPresetMeadow = 1,
+    kGrassPresetTallField = 2
+};
+
+struct RdGrassStroke // FEAT-GRASS FEAT-GRASS2 FEAT-GRASS3 FEAT-SHAPE FEAT-AREA FEAT-AREA2 FEAT-GRASSPRESET
 {
     bool isMod = false;
     bool isArea = false;          // FEAT-AREA
     bool areaLegacyRange = false; // FEAT-AREA2: old garea= lines without stayLevel,refY
     bool stayLevel = true;        // FEAT-AREA2: per-area stayLevel flag
+    int preset = kGrassPresetTuft; // FEAT-GRASSPRESET
     std::vector<float> areaPts;   // FEAT-AREA: flattened x,y,z triples
     float pos[3] = {0.0f, 0.0f, 0.0f};
     float normal[3] = {0.0f, 1.0f, 0.0f};
@@ -116,6 +124,7 @@ struct RdGrassBrush // FEAT-GRASS FEAT-GRASS2 FEAT-GRASS3 FEAT-SHAPE FEAT-COLOR
     float skipTolerance = 0.25f;     // FEAT-COLOR
     bool hasPickedColor = false;     // FEAT-COLOR
     float pickedColor[3] = {0.36f, 0.55f, 0.18f}; // FEAT-COLOR
+    int preset = kGrassPresetTuft;   // FEAT-GRASSPRESET
 };
 
 struct RdPuff // FEAT-MIST
@@ -354,3 +363,5 @@ void ps2xGrassPickColor(float r, float g, float b); // FEAT-COLOR
 RdGrassStroke ps2xGrassPrepareStroke(const float pos[3], const float normal[3], float refY); // FEAT-COLOR
 RdGrassStroke ps2xGrassPrepareArea(const std::vector<float> &pts); // FEAT-COLOR
 int ps2xGrassCommitSampledStroke(const RdGrassStroke &st); // FEAT-COLOR
+void ps2xGrassSetPreset(int preset); // FEAT-GRASSPRESET
+void ps2xGrassCyclePreset();         // FEAT-GRASSPRESET

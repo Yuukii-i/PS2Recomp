@@ -1577,6 +1577,8 @@ namespace // FIX-RDG4Q
                         ps2xGrassToggleStayLevel();
                     else if (ps2xGrassBrushActive() && ev.key.scancode == SDL_SCANCODE_C) // FEAT-COLOR
                         ps2xGrassToggleMatchGround();
+                    else if (ps2xGrassBrushActive() && ev.key.scancode == SDL_SCANCODE_J) // FEAT-GRASSPRESET
+                        ps2xGrassCyclePreset();
                 }
                 if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat &&
                     !ps2xSdlImGuiWantsKeyboard() && ps2xFreeCamActive()) // FEAT-AIDS: N no-stack, M highlight fog
