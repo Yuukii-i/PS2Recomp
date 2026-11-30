@@ -23,6 +23,8 @@ struct RdGrassBatch
     float radius = 0.0f;
     uint32_t firstBlade = 0;
     uint32_t bladeCount = 0;
+    float refY = 0.0f;        // FEAT-GRASS3
+    float heightRange = 1e9f; // FEAT-GRASS3
 };
 
 struct RdGrassField

@@ -161,9 +161,9 @@ void ps2xGrassBuildIfNeeded(const std::vector<RdGrassStroke> &strokes,
                         b.colorBend[1] += (st.color[1] - b.colorBend[1]) * sw;
                         b.colorBend[2] += (st.color[2] - b.colorBend[2]) * sw;
                     }
-                    else if (st.tool == kGrassThinner)
+                    else if (st.tool == kGrassThinner || st.tool == kGrassTrim) // FEAT-GRASS2 FEAT-GRASS3
                     {
-                        if (rand01(modRng) < sw)
+                        if (st.tool == kGrassTrim || rand01(modRng) < sw)
                         {
                             b.posH[3] = 0.0f; // mark dead; compacted at end
                             anyRemoved = true;
@@ -176,6 +176,8 @@ void ps2xGrassBuildIfNeeded(const std::vector<RdGrassStroke> &strokes,
                             RdGrassBlade copy = b;
                             copy.posH[0] += (rand01(modRng) - 0.5f) * 12.0f;
                             copy.posH[2] += (rand01(modRng) - 0.5f) * 12.0f;
+                            if (batch.heightRange < 1e8f && std::fabs(copy.posH[1] - batch.refY) > batch.heightRange)
+                                continue;
                             copy.normYaw[3] = rand01(modRng) * kTwoPi;
                             copy.phasePad[0] = rand01(modRng) * kTwoPi;
                             addedCopies.push_back(copy);
@@ -215,6 +217,11 @@ void ps2xGrassBuildIfNeeded(const std::vector<RdGrassStroke> &strokes,
         }
 
         const float soft = std::clamp(st.softEdge, 0.0f, 1.0f);
+        const bool checkSlope = (st.maxSlopeDeg < 89.9f); // FEAT-GRASS3
+        const float cosMaxSlope = checkSlope
+                                      ? std::cos(std::clamp(st.maxSlopeDeg, 0.0f, 90.0f) * (3.14159265358979323846f / 180.0f))
+                                      : -1.0f;
+        const bool checkHeight = (st.heightRange < 1e8f); // FEAT-GRASS3
 
         for (size_t pi = 0; pi < scn->pieces.size(); ++pi)
         {
@@ -266,6 +273,8 @@ void ps2xGrassBuildIfNeeded(const std::vector<RdGrassStroke> &strokes,
                 }
                 if (ndot <= 0.5f)
                     continue;
+                if (checkSlope && ny < cosMaxSlope) // FEAT-GRASS3
+                    continue;
 
                 const float area = 0.5f * crossLen;
                 const float expected = area * bladesPerUnit2;
@@ -293,6 +302,8 @@ void ps2xGrassBuildIfNeeded(const std::vector<RdGrassStroke> &strokes,
                     const float dz = pz - st.pos[2];
                     const float dist2 = dx * dx + dy * dy + dz * dz;
                     if (dist2 > r2)
+                        continue;
+                    if (checkHeight && std::fabs(py - st.refY) > st.heightRange) // FEAT-GRASS3
                         continue;
 
                     const float rn = std::clamp(std::sqrt(dist2) / r, 0.0f, 1.0f);
@@ -352,6 +363,8 @@ void ps2xGrassBuildIfNeeded(const std::vector<RdGrassStroke> &strokes,
             RdGrassBatch batch{};
             batch.firstBlade = firstBlade;
             batch.bladeCount = strokeCount;
+            batch.refY = st.refY;               // FEAT-GRASS3
+            batch.heightRange = st.heightRange; // FEAT-GRASS3
             computeBatchSphere(s_field.blades, batch, std::max(st.height, st.edgeHeight) * 1.3f);
             s_field.batches.push_back(batch);
         }

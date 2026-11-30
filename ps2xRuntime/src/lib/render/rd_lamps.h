@@ -9,17 +9,18 @@ constexpr uint32_t kRdMaxBeams = 16u; // FEAT-BEAM
 constexpr uint32_t kRdMaxPuffs = 128u; // FEAT-MIST
 constexpr uint32_t kRdMaxGrassStrokes = 2048u; // FEAT-GRASS FEAT-GRASS2
 
-enum RdGrassTool // FEAT-GRASS2
+enum RdGrassTool // FEAT-GRASS2 FEAT-GRASS3
 {
     kGrassPlant = 1,
     kGrassTaller = 2,
     kGrassShorter = 3,
     kGrassThicker = 4,
     kGrassThinner = 5,
-    kGrassRecolour = 6
+    kGrassRecolour = 6,
+    kGrassTrim = 7
 };
 
-struct RdGrassStroke // FEAT-GRASS FEAT-GRASS2
+struct RdGrassStroke // FEAT-GRASS FEAT-GRASS2 FEAT-GRASS3
 {
     bool isMod = false;
     float pos[3] = {0.0f, 0.0f, 0.0f};
@@ -33,9 +34,12 @@ struct RdGrassStroke // FEAT-GRASS FEAT-GRASS2
     uint32_t seed = 1u;
     int tool = kGrassPlant;
     float strength = 0.25f;
+    float refY = 0.0f;
+    float maxSlopeDeg = 90.0f;
+    float heightRange = 1e9f;
 };
 
-struct RdGrassBrush // FEAT-GRASS FEAT-GRASS2
+struct RdGrassBrush // FEAT-GRASS FEAT-GRASS2 FEAT-GRASS3
 {
     bool active = false;
     float radius = 150.0f;
@@ -47,6 +51,9 @@ struct RdGrassBrush // FEAT-GRASS FEAT-GRASS2
     bool placeOnce = false;
     int tool = kGrassPlant;
     float strength = 0.25f;
+    bool stayLevel = true;
+    float maxSlopeDeg = 45.0f;
+    float heightRange = 40.0f;
 };
 
 struct RdPuff // FEAT-MIST
@@ -147,8 +154,11 @@ void ps2xGrassBrushToggle(); // FEAT-GRASS
 bool ps2xGrassBrushActive(); // FEAT-GRASS
 void ps2xGrassBrushSet(const RdGrassBrush &b); // FEAT-GRASS
 void ps2xGrassBrushScaleRadius(float mul); // FEAT-GRASS
-int ps2xGrassAddStroke(const float pos[3], const float normal[3]); // FEAT-GRASS
+int ps2xGrassAddStroke(const float pos[3], const float normal[3], float refY); // FEAT-GRASS FEAT-GRASS3
 int ps2xGrassAddMod(const float pos[3], int tool, float strength); // FEAT-GRASS2
 void ps2xGrassSetTool(int tool); // FEAT-GRASS2
+void ps2xGrassTogglePlaceOnce(); // FEAT-GRASS3
+void ps2xGrassToggleStayLevel(); // FEAT-GRASS3
+void ps2xGrassAdjustSoftEdge(float delta); // FEAT-GRASS3
 int ps2xGrassEraseNear(const float pos[3], float radius); // FEAT-GRASS
 void ps2xGrassClearAll(); // FEAT-GRASS

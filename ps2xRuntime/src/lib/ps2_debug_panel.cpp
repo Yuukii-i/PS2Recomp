@@ -2455,7 +2455,7 @@ namespace
         {
             changed |= ImGui::Checkbox("On", &s.grass.on);
             slider("Distance", s.grass.distance, 200.0f, 8000.0f);
-            slider("Density", s.grass.density, 0.0f, 3.0f);
+            slider("Amount (all grass)##grassGlobal", s.grass.density, 0.0f, 3.0f); // FEAT-GRASS3
 
             ImGui::Separator();
             const RdLampSnapshot gSnap = ps2xLampsSnapshot();
@@ -2463,23 +2463,29 @@ namespace
             bool gbChanged = false;
             gbChanged |= ImGui::Checkbox("Brush mode (H)", &gb.active);
             static const char *const kGrassTools[] = {
-                "1 Plant", "2 Taller", "3 Shorter", "4 Thicker", "5 Thinner", "6 Recolour"
-            }; // FEAT-GRASS2
-            int toolIdx = std::clamp(gb.tool - 1, 0, 5);
-            if (ImGui::Combo("Tool (1-6)", &toolIdx, kGrassTools, 6))
+                "1 Plant", "2 Taller", "3 Shorter", "4 Thicker", "5 Thinner", "6 Recolour", "7 Trim"
+            }; // FEAT-GRASS2 FEAT-GRASS3
+            int toolIdx = std::clamp(gb.tool - 1, 0, 6);
+            if (ImGui::Combo("Tool (1-7)", &toolIdx, kGrassTools, 7))
             {
                 gb.tool = toolIdx + 1;
                 gbChanged = true;
             }
-            if (gb.tool != kGrassPlant)
+            if (gb.tool != kGrassPlant && gb.tool != kGrassTrim)
                 gbChanged |= ImGui::SliderFloat("Strength", &gb.strength, 0.05f, 1.0f, "%.2f");
-            gbChanged |= ImGui::SliderFloat("Brush radius", &gb.radius, 30.0f, 1500.0f, "%.0f");
+            gbChanged |= ImGui::SliderFloat("Brush radius", &gb.radius, 3.0f, 1500.0f, "%.1f", ImGuiSliderFlags_Logarithmic); // FEAT-GRASS3
             gbChanged |= ImGui::SliderFloat("Centre height", &gb.height, 5.0f, 200.0f, "%.0f");
             gbChanged |= ImGui::SliderFloat("Edge height", &gb.edgeHeight, 0.0f, 200.0f, "%.0f");
             gbChanged |= ImGui::SliderFloat("Soft edge", &gb.softEdge, 0.0f, 1.0f, "%.2f");
-            gbChanged |= ImGui::SliderFloat("Density", &gb.density, 10.0f, 1500.0f, "%.0f", ImGuiSliderFlags_Logarithmic);
+            gbChanged |= ImGui::SliderFloat("Brush density##grassBrush", &gb.density, 10.0f, 1500.0f, "%.0f", ImGuiSliderFlags_Logarithmic); // FEAT-GRASS3
             gbChanged |= ImGui::ColorEdit3("Brush colour", gb.color, ImGuiColorEditFlags_Float);
             gbChanged |= ImGui::Checkbox("Place once", &gb.placeOnce);
+            gbChanged |= ImGui::Checkbox("Stay level", &gb.stayLevel); // FEAT-GRASS3
+            if (gb.stayLevel)
+            {
+                gbChanged |= ImGui::SliderFloat("Max slope", &gb.maxSlopeDeg, 0.0f, 90.0f, "%.0f deg"); // FEAT-GRASS3
+                gbChanged |= ImGui::SliderFloat("Height range", &gb.heightRange, 5.0f, 300.0f, "%.0f"); // FEAT-GRASS3
+            }
             if (gbChanged)
                 ps2xGrassBrushSet(gb);
             ImGui::Text("Entries: %zu / %u", gSnap.grassStrokes.size(), kRdMaxGrassStrokes);
@@ -2944,7 +2950,10 @@ void PS2DebugPanel::draw(PS2Runtime &runtime)
     }
 
     const bool perfOn = ps2xSdlActive() && ps2xPerfHudEnabled(); // FEAT-PERFHUD
-    if (!m_visible && !perfOn)
+    const RdLampSnapshot hudBrushSnap = ps2xSdlActive() ? ps2xLampsSnapshot() : RdLampSnapshot{}; // FEAT-GRASS3
+    const bool brushHintOn = ps2xSdlActive() && ps2xFreeCamActive() &&
+                             (hudBrushSnap.brush.active || hudBrushSnap.grassBrush.active); // FEAT-GRASS3
+    if (!m_visible && !perfOn && !brushHintOn)
     {
         return;
     }
@@ -3096,6 +3105,39 @@ void PS2DebugPanel::draw(PS2Runtime &runtime)
             }
             ImGui::Text("Lamps %d  Beams %d  Fog puffs %d  Grass blades %d",
                         ph.lampCount, ph.beamCount, ph.puffCount, ph.grassBladesDrawn); // FEAT-GRASS
+        }
+        ImGui::End();
+    }
+
+    if (brushHintOn) // FEAT-GRASS3: bottom-left non-interactive brush hotkey hint box
+    {
+        const ImGuiIO &io = ImGui::GetIO();
+        ImGui::SetNextWindowPos(ImVec2(10.0f, io.DisplaySize.y - 10.0f), ImGuiCond_Always, ImVec2(0.0f, 1.0f));
+        ImGui::SetNextWindowBgAlpha(0.65f);
+        constexpr ImGuiWindowFlags kHintFlags = ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav |
+                                                ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoDecoration |
+                                                ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings;
+        if (ImGui::Begin("##BrushHint", nullptr, kHintFlags))
+        {
+            if (hudBrushSnap.grassBrush.active)
+            {
+                static const char *const kNames[] = {
+                    "1 Plant", "2 Taller", "3 Shorter", "4 Thicker", "5 Thinner", "6 Recolour", "7 Trim"
+                };
+                const int ti = std::clamp(hudBrushSnap.grassBrush.tool - 1, 0, 6);
+                ImGui::Text("Grass: %s  R=%.0f  D=%.0f  H=%.0f  Soft=%.2f%s%s",
+                            kNames[ti], hudBrushSnap.grassBrush.radius, hudBrushSnap.grassBrush.density,
+                            hudBrushSnap.grassBrush.height, hudBrushSnap.grassBrush.softEdge,
+                            hudBrushSnap.grassBrush.placeOnce ? "  [Once]" : "",
+                            hudBrushSnap.grassBrush.stayLevel ? "  [Level]" : "");
+                ImGui::Text("LMB paint  Ctrl+LMB erase  1-7 tool  F size  Shift+F dens  [/] size  Shift+[/] soft  Ctrl+Whl size  Alt+Whl H  T once  V level");
+            }
+            else
+            {
+                ImGui::Text("Fog brush  R=%.0f  H=%.0f  D=%.2f",
+                            hudBrushSnap.brush.radius, hudBrushSnap.brush.height, hudBrushSnap.brush.density);
+                ImGui::Text("LMB paint  Ctrl+LMB erase  F size  Shift+F dens  [/] size  Ctrl+Whl size  Alt+Whl H");
+            }
         }
         ImGui::End();
     }

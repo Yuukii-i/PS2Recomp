@@ -2325,6 +2325,11 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
             const bool brushOn = lampSnap.brush.active; // FEAT-MIST
             const bool grassBrushOn = !brushOn && lampSnap.grassBrush.active; // FEAT-GRASS
             const bool erasing = (brushOn || grassBrushOn) && ps2xMistCtrlDown(); // FEAT-MIST FEAT-GRASS
+            static float s_refY = 0.0f;   // FEAT-GRASS3
+            static bool s_hasRefY = false; // FEAT-GRASS3
+            bool levelOk = false;          // FEAT-GRASS3: false when no valid hit
+            if (!held || !grassBrushOn)
+                s_hasRefY = false;
             if (unproj(0.2, pNear) && unproj(0.8, pFar))
             {
                 const double dx = pFar[0] - pNear[0], dy = pFar[1] - pNear[1], dz = pFar[2] - pNear[2];
@@ -2389,17 +2394,31 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
                             placePt[1] = hitPt[1] + bestN[1] * hOff;
                             placePt[2] = hitPt[2] + bestN[2] * hOff;
                             hitValid = true;
+                            levelOk = true; // FEAT-GRASS3
+                            if (grassBrushOn && !erasing && lampSnap.grassBrush.tool == kGrassPlant && lampSnap.grassBrush.stayLevel)
+                            {
+                                const float cosMax = std::cos(std::clamp(lampSnap.grassBrush.maxSlopeDeg, 0.0f, 90.0f) *
+                                                              (3.14159265358979323846f / 180.0f));
+                                const bool slopeOk = (hitN[1] >= cosMax - 1e-4f);
+                                if (held && !s_hasRefY && slopeOk)
+                                {
+                                    s_refY = hitPt[1];
+                                    s_hasRefY = true;
+                                }
+                                const bool heightOk = !s_hasRefY || (std::fabs(hitPt[1] - s_refY) <= lampSnap.grassBrush.heightRange);
+                                levelOk = slopeOk && heightOk;
+                            }
                             if (brushOn || grassBrushOn)
                             {
                                 u.lampPreview[0] = hitPt[0];
                                 u.lampPreview[1] = hitPt[1];
                                 u.lampPreview[2] = hitPt[2];
-                                u.lampPreview[3] = erasing ? 3.0f : (grassBrushOn ? 4.0f : 2.0f); // FIX-PREVIEW
+                                u.lampPreview[3] = erasing ? 3.0f : (grassBrushOn ? (levelOk ? 4.0f : 5.0f) : 2.0f); // FIX-PREVIEW FEAT-GRASS3
                                 u.brushPreview[0] = hitPt[0]; // FIX-PREVIEW
                                 u.brushPreview[1] = hitPt[1];
                                 u.brushPreview[2] = hitPt[2];
                                 u.brushPreview[3] = grassBrushOn ? lampSnap.grassBrush.radius : lampSnap.brush.radius;
-                                if (grassBrushOn && !erasing && lampSnap.grassBrush.tool == kGrassPlant) // FEAT-GRASS2
+                                if (grassBrushOn && !erasing && lampSnap.grassBrush.tool == kGrassPlant && levelOk) // FEAT-GRASS2 FEAT-GRASS3
                                 {
                                     u.brushShape[0] = lampSnap.grassBrush.height;
                                     u.brushShape[1] = lampSnap.grassBrush.edgeHeight;
@@ -2475,14 +2494,14 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
                                 shouldAdd = (dx * dx + dy * dy + dz * dz) >= (minStep * minStep);
                             }
                         }
-                        if (shouldAdd)
+                        if (shouldAdd && (isGrassSculpt || !grassBrushOn || levelOk))
                         {
                             int added = -1;
                             if (grassBrushOn)
                             {
                                 added = isGrassSculpt
                                             ? ps2xGrassAddMod(paintPos, lampSnap.grassBrush.tool, lampSnap.grassBrush.strength)
-                                            : ps2xGrassAddStroke(paintPos, hitN);
+                                            : ps2xGrassAddStroke(paintPos, hitN, s_hasRefY ? s_refY : paintPos[1]);
                             }
                             else
                             {

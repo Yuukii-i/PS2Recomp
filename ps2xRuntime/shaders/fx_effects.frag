@@ -949,7 +949,8 @@ void main()
         float r = length(s.world - uBrushPreview.xyz);
         float radius = uBrushPreview.w;
         float lw = max(1.5, s.dist * 0.002);
-        vec3 bCol = (uLampPreview.w > 3.5) ? vec3(0.25, 0.95, 0.35) :
+        vec3 bCol = (uLampPreview.w > 4.5) ? vec3(0.55, 0.55, 0.55) : // FEAT-GRASS3: blocked steep/height
+                    (uLampPreview.w > 3.5) ? vec3(0.25, 0.95, 0.35) :
                     (uLampPreview.w > 2.5) ? vec3(1.0, 0.2, 0.2) :
                                              vec3(0.4, 0.9, 1.0);
         if (r < radius)
@@ -1019,7 +1020,9 @@ void main()
             float dRing = abs(length(p - pp) - 7.0);
             if (dRing <= 1.5)
             {
-                if (uLampPreview.w > 3.5)
+                if (uLampPreview.w > 4.5)
+                    color = vec3(0.55, 0.55, 0.55); // FEAT-GRASS3: blocked steep/height
+                else if (uLampPreview.w > 3.5)
                     color = vec3(0.25, 0.95, 0.35); // FIX-PREVIEW: grass brush
                 else if (uLampPreview.w > 2.5)
                     color = vec3(1.0, 0.2, 0.2); // FEAT-MIST: erasing

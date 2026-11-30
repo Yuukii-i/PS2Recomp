@@ -1475,6 +1475,11 @@ namespace // FIX-RDG4Q
                 ps2xAn1Poll(f9, f10);
             }
         } an1Guard{an1F9, an1F10}; // PROBE-AN1b
+        enum { kBrushModalNone = 0, kBrushModalSize = 1, kBrushModalDensity = 2 }; // FEAT-GRASS3
+        static int s_brushModal = kBrushModalNone;
+        static bool s_modalIsGrass = false;
+        static float s_modalStartX = 0.0f;
+        static float s_modalSavedVal = 0.0f;
         while (SDL_PollEvent(&ev))
         {
 #if defined(PS2X_HAS_IMGUI) // DBG1
@@ -1544,24 +1549,75 @@ namespace // FIX-RDG4Q
                     ps2xGrassBrushToggle();
                 }
                 if (ev.type == SDL_EVENT_KEY_DOWN && !ps2xSdlImGuiWantsKeyboard() &&
-                    ps2xFreeCamActive() && (ps2xMistBrushActive() || ps2xGrassBrushActive())) // FEAT-MIST FEAT-GRASS
+                    ps2xFreeCamActive() && (ps2xMistBrushActive() || ps2xGrassBrushActive())) // FEAT-MIST FEAT-GRASS FEAT-GRASS3
                 {
+                    const bool shift = (ev.key.mod & SDL_KMOD_SHIFT) != 0;
                     if (ev.key.scancode == SDL_SCANCODE_LEFTBRACKET)
                     {
-                        if (ps2xGrassBrushActive()) ps2xGrassBrushScaleRadius(1.0f / 1.25f);
+                        if (ps2xGrassBrushActive() && shift) ps2xGrassAdjustSoftEdge(-0.05f);
+                        else if (ps2xGrassBrushActive()) ps2xGrassBrushScaleRadius(1.0f / 1.25f);
                         else ps2xMistBrushScaleRadius(1.0f / 1.25f);
                     }
                     else if (ev.key.scancode == SDL_SCANCODE_RIGHTBRACKET)
                     {
-                        if (ps2xGrassBrushActive()) ps2xGrassBrushScaleRadius(1.25f);
+                        if (ps2xGrassBrushActive() && shift) ps2xGrassAdjustSoftEdge(0.05f);
+                        else if (ps2xGrassBrushActive()) ps2xGrassBrushScaleRadius(1.25f);
                         else ps2xMistBrushScaleRadius(1.25f);
                     }
                 }
                 if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat &&
-                    !ps2xSdlImGuiWantsKeyboard() && ps2xFreeCamActive() && ps2xGrassBrushActive()) // FEAT-GRASS2
+                    !ps2xSdlImGuiWantsKeyboard() && ps2xFreeCamActive() && ps2xGrassBrushActive()) // FEAT-GRASS2 FEAT-GRASS3
                 {
-                    if (ev.key.scancode >= SDL_SCANCODE_1 && ev.key.scancode <= SDL_SCANCODE_6)
+                    if (ev.key.scancode >= SDL_SCANCODE_1 && ev.key.scancode <= SDL_SCANCODE_7)
                         ps2xGrassSetTool(1 + static_cast<int>(ev.key.scancode - SDL_SCANCODE_1));
+                    else if (ev.key.scancode == SDL_SCANCODE_T)
+                        ps2xGrassTogglePlaceOnce();
+                    else if (ev.key.scancode == SDL_SCANCODE_V)
+                        ps2xGrassToggleStayLevel();
+                }
+                if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat && !ps2xSdlImGuiWantsKeyboard()) // FEAT-GRASS3: F/Shift+F modal
+                {
+                    const bool brushAny = ps2xFreeCamActive() && (ps2xMistBrushActive() || ps2xGrassBrushActive());
+                    if (!brushAny)
+                        s_brushModal = kBrushModalNone;
+                    if (brushAny && ev.key.scancode == SDL_SCANCODE_F)
+                    {
+                        if (s_brushModal != kBrushModalNone)
+                        {
+                            s_brushModal = kBrushModalNone;
+                        }
+                        else
+                        {
+                            const bool shift = (ev.key.mod & SDL_KMOD_SHIFT) != 0;
+                            float mx = 0.0f, my = 0.0f;
+                            SDL_GetMouseState(&mx, &my);
+                            s_modalStartX = mx;
+                            s_modalIsGrass = ps2xGrassBrushActive();
+                            const RdLampSnapshot snap = ps2xLampsSnapshot();
+                            s_brushModal = shift ? kBrushModalDensity : kBrushModalSize;
+                            if (s_modalIsGrass)
+                                s_modalSavedVal = shift ? snap.grassBrush.density : snap.grassBrush.radius;
+                            else
+                                s_modalSavedVal = shift ? snap.brush.density : snap.brush.radius;
+                        }
+                    }
+                    else if (ev.key.scancode == SDL_SCANCODE_ESCAPE && s_brushModal != kBrushModalNone)
+                    {
+                        RdLampSnapshot snap = ps2xLampsSnapshot();
+                        if (s_modalIsGrass)
+                        {
+                            if (s_brushModal == kBrushModalSize) snap.grassBrush.radius = s_modalSavedVal;
+                            else snap.grassBrush.density = s_modalSavedVal;
+                            ps2xGrassBrushSet(snap.grassBrush);
+                        }
+                        else
+                        {
+                            if (s_brushModal == kBrushModalSize) snap.brush.radius = s_modalSavedVal;
+                            else snap.brush.density = s_modalSavedVal;
+                            ps2xMistBrushSet(snap.brush);
+                        }
+                        s_brushModal = kBrushModalNone;
+                    }
                 }
                 if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat &&
                     !ps2xSdlImGuiWantsKeyboard() && ps2xFreeCamActive() &&
@@ -1589,19 +1645,81 @@ namespace // FIX-RDG4Q
                 else if (ev.button.button == SDL_BUTTON_LEFT) // FEAT-PICK
                 {
                     const bool down = (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN);
-                    if (!down)
+                    if (down && s_brushModal != kBrushModalNone) // FEAT-GRASS3: confirm modal without painting
+                    {
+                        s_brushModal = kBrushModalNone;
+                    }
+                    else if (!down)
                         ps2xLampsPushMouseButton(false);
                     else if (ps2xFreeCamActive() && !ps2xFreeCamWantsRelativeMouse() && !ps2xSdlImGuiWantsMouse())
                         ps2xLampsPushMouseButton(true);
                 }
                 break;
-            case SDL_EVENT_MOUSE_MOTION: // FEAT-FREECAM
+            case SDL_EVENT_MOUSE_MOTION: // FEAT-FREECAM FEAT-GRASS3
+                if (s_brushModal != kBrushModalNone)
+                {
+                    const bool brushAny = ps2xFreeCamActive() && (ps2xMistBrushActive() || ps2xGrassBrushActive());
+                    if (!brushAny)
+                    {
+                        s_brushModal = kBrushModalNone;
+                    }
+                    else
+                    {
+                        float mx = 0.0f, my = 0.0f;
+                        SDL_GetMouseState(&mx, &my);
+                        const float dx = mx - s_modalStartX;
+                        RdLampSnapshot snap = ps2xLampsSnapshot();
+                        if (s_modalIsGrass)
+                        {
+                            if (s_brushModal == kBrushModalSize)
+                                snap.grassBrush.radius = std::clamp(s_modalSavedVal * std::exp(dx * 0.006f), 3.0f, 1500.0f);
+                            else
+                                snap.grassBrush.density = std::clamp(s_modalSavedVal * std::exp(dx * 0.006f), 10.0f, 1500.0f);
+                            ps2xGrassBrushSet(snap.grassBrush);
+                        }
+                        else
+                        {
+                            if (s_brushModal == kBrushModalSize)
+                                snap.brush.radius = std::clamp(s_modalSavedVal * std::exp(dx * 0.006f), 30.0f, 1500.0f);
+                            else
+                                snap.brush.density = std::clamp(s_modalSavedVal + dx * 0.003f, 0.0f, 1.0f);
+                            ps2xMistBrushSet(snap.brush);
+                        }
+                    }
+                }
                 if (ps2xFreeCamActive() && !ps2xSdlImGuiWantsMouse())
                     ps2xFreeCamAddMouseDelta(ev.motion.xrel, ev.motion.yrel);
                 break;
-            case SDL_EVENT_MOUSE_WHEEL: // FEAT-FREECAM
+            case SDL_EVENT_MOUSE_WHEEL: // FEAT-FREECAM FEAT-GRASS3
                 if (ps2xFreeCamActive() && !ps2xSdlImGuiWantsMouse())
-                    ps2xFreeCamAddWheel(ev.wheel.y);
+                {
+                    const SDL_Keymod mods = SDL_GetModState();
+                    const bool brushAny = ps2xMistBrushActive() || ps2xGrassBrushActive();
+                    if (brushAny && (mods & SDL_KMOD_CTRL) != 0)
+                    {
+                        const float mul = (ev.wheel.y > 0.0f) ? 1.15f : (1.0f / 1.15f);
+                        if (ps2xGrassBrushActive()) ps2xGrassBrushScaleRadius(mul);
+                        else ps2xMistBrushScaleRadius(mul);
+                    }
+                    else if (brushAny && (mods & SDL_KMOD_ALT) != 0)
+                    {
+                        RdLampSnapshot snap = ps2xLampsSnapshot();
+                        if (ps2xGrassBrushActive())
+                        {
+                            snap.grassBrush.height = std::clamp(snap.grassBrush.height + ev.wheel.y * 5.0f, 5.0f, 200.0f);
+                            ps2xGrassBrushSet(snap.grassBrush);
+                        }
+                        else
+                        {
+                            snap.brush.height = std::clamp(snap.brush.height + ev.wheel.y * 10.0f, 10.0f, 800.0f);
+                            ps2xMistBrushSet(snap.brush);
+                        }
+                    }
+                    else
+                    {
+                        ps2xFreeCamAddWheel(ev.wheel.y);
+                    }
+                }
                 break;
             case SDL_EVENT_GAMEPAD_ADDED:
                 if (!g_sdl.gamepad)
