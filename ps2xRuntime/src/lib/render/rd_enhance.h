@@ -169,6 +169,7 @@ struct RdEnhanceSettings {
         float sunColor[3] = {1.0f, 0.90f, 0.72f};
         float sunAmount = 0.6f;
         float sunFocus = 0.5f;
+        float sky = 1.0f; // FEAT-VOLFOG2
         struct Layer {
             bool on = false;
             float top = 0.0f;

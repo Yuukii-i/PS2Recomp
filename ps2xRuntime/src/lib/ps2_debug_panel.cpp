@@ -2724,6 +2724,7 @@ namespace
             changed |= ImGui::ColorEdit3("Sun color##fogvSunColor", s.fogv.sunColor);
             slider("Sun amount##fogvSunAmount", s.fogv.sunAmount, 0.0f, 2.0f);
             slider("Sun focus##fogvSunFocus", s.fogv.sunFocus, 0.0f, 0.9f);
+            slider("Sky amount##fogvSky", s.fogv.sky, 0.0f, 1.0f); // FEAT-VOLFOG2
             if (ImGui::TreeNode("Cloud layer##fogvLayer"))
             {
                 changed |= ImGui::Checkbox("On##fogvLayerOn", &s.fogv.layer.on);

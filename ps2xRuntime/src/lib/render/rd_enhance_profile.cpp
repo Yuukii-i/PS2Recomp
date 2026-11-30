@@ -172,6 +172,7 @@ static const FieldAccessor kFields[] = {
     SETTING_FIELD("fogv.suncolor", ValueType::Float3, fogv.sunColor),
     SETTING_FIELD("fogv.sunamount", ValueType::Float, fogv.sunAmount),
     SETTING_FIELD("fogv.sunfocus", ValueType::Float, fogv.sunFocus),
+    SETTING_FIELD("fogv.sky", ValueType::Float, fogv.sky), // FEAT-VOLFOG2
     SETTING_FIELD("fogv.layer.on", ValueType::Bool, fogv.layer.on),
     SETTING_FIELD("fogv.layer.top", ValueType::Float, fogv.layer.top),
     SETTING_FIELD("fogv.layer.soft", ValueType::Float, fogv.layer.soft),

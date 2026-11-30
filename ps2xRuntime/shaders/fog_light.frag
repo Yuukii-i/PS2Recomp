@@ -1,9 +1,10 @@
 #version 450
 
-// FEAT-VOLFOG: froxel light & density pass (160x90x64 packed as 8x8 tiles in 1280x720 RGBA16F).
+// FEAT-VOLFOG FEAT-VOLFOG2: froxel light & density pass (160x90x64 packed as 8x8 tiles in 1280x720 RGBA16F).
 layout(set = 0, binding = 0) uniform sampler2D uPrevFogLight;
 layout(set = 0, binding = 1) uniform sampler2DShadow uSunMap;
 layout(set = 0, binding = 2) uniform sampler2DShadow uFarMap;
+layout(set = 0, binding = 4) uniform sampler2D uPrevFogLightNonHaze; // FEAT-VOLFOG2
 
 layout(std140, set = 0, binding = 3) uniform FogLightUniforms {
     mat4 uWorldFromNdc;
@@ -22,9 +23,19 @@ layout(std140, set = 0, binding = 3) uniform FogLightUniforms {
     vec4 uLayer0;       // x = layer.on (0/1), y = layer.top, z = layer.soft, w = layer.density
     vec4 uLayer1;       // x = billow, y = size, z = windOffX, w = windOffZ
     vec4 uExtra;        // x = frameIdx, y = blendAlpha (~0.9), zw = 0
+    vec4 uMistInfo;     // FEAT-VOLFOG2: x = count, y = time s, z = wisp, w = 0
+    vec4 uMistDrift;    // FEAT-VOLFOG2: xyz = primary drift offset, w = breath
+    vec4 uMistDrift2;   // FEAT-VOLFOG2: xyz = slower 2nd octave drift offset, w = 0
+    vec4 uMistPosR[128]; // FEAT-VOLFOG2: xyz = pos, w = radius
+    vec4 uMistColH[128]; // FEAT-VOLFOG2: rgb = color, w = height
+    vec4 uMistDens[32];  // FEAT-VOLFOG2: 4 densities per vec4
+    vec4 uLampInfo;      // FEAT-VOLFOG2: x = count
+    vec4 uLampPosRadius[32]; // FEAT-VOLFOG2: xyz = pos, w = radius
+    vec4 uLampColor[32];     // FEAT-VOLFOG2: rgb = color, w = intensity
 };
 
 layout(location = 0) out vec4 oLight;
+layout(location = 1) out vec4 oLightNonHaze; // FEAT-VOLFOG2
 
 const float kNear = 2.0;
 
@@ -78,13 +89,13 @@ float shadowAt(vec3 wp)
     return 1.0;
 }
 
-vec4 fetchPrevSlice(int k, ivec2 c0, ivec2 c1, vec2 f2)
+vec4 fetchPrevSlice(sampler2D tex, int k, ivec2 c0, ivec2 c1, vec2 f2)
 {
     ivec2 tile = ivec2(k & 7, k >> 3) * ivec2(160, 90);
-    vec4 v00 = texelFetch(uPrevFogLight, tile + c0, 0);
-    vec4 v10 = texelFetch(uPrevFogLight, tile + ivec2(c1.x, c0.y), 0);
-    vec4 v01 = texelFetch(uPrevFogLight, tile + ivec2(c0.x, c1.y), 0);
-    vec4 v11 = texelFetch(uPrevFogLight, tile + c1, 0);
+    vec4 v00 = texelFetch(tex, tile + c0, 0);
+    vec4 v10 = texelFetch(tex, tile + ivec2(c1.x, c0.y), 0);
+    vec4 v01 = texelFetch(tex, tile + ivec2(c0.x, c1.y), 0);
+    vec4 v11 = texelFetch(tex, tile + c1, 0);
     return mix(mix(v00, v10, f2.x), mix(v01, v11, f2.x), f2.y);
 }
 
@@ -137,7 +148,64 @@ void main()
         layerDarken = mix(1.0, 0.30, clamp(depthBelow / max(uLayer0.z * 3.0, 60.0), 0.0, 1.0));
     }
 
-    float totalDens = hazeDens + layerDens;
+    // Painted volumes ("puffs") // FEAT-VOLFOG2
+    float puffDens = 0.0;
+    vec3 puffTint = vec3(1.0);
+    vec3 puffLamp = vec3(0.0);
+    int puffCount = clamp(int(uMistInfo.x + 0.5), 0, 128);
+    if (puffCount > 0)
+    {
+        float puffDensSum = 0.0;
+        vec3 puffColSum = vec3(0.0);
+        float refRad = 0.0;
+        for (int i = 0; i < puffCount; ++i)
+        {
+            vec3 dp = wp - uMistPosR[i].xyz;
+            float rad = max(uMistPosR[i].w, 1.0);
+            float hgt = max(uMistColH[i].w, 1.0);
+            float maxR = max(rad, hgt);
+            if (dot(dp, dp) >= maxR * maxR)
+                continue;
+            vec3 dS = vec3(dp.x, dp.y * (rad / hgt), dp.z);
+            float r2 = dot(dS, dS) / (rad * rad);
+            if (r2 >= 1.0)
+                continue;
+            float dens = uMistDens[i >> 2][i & 3];
+            if (dens <= 0.0)
+                continue;
+            float falloff = (1.0 - r2) * (1.0 - r2);
+            float breathMul = 1.0 + uMistDrift.w * sin(uMistInfo.y * 0.35 + float(i) * 1.7);
+            float d = dens * falloff * breathMul;
+            puffDensSum += d;
+            puffColSum += uMistColH[i].rgb * d;
+            if (refRad <= 0.0)
+                refRad = rad;
+        }
+        if (puffDensSum > 0.0)
+        {
+            float scaleR = max(refRad, 1.0) * 0.6;
+            float n1 = noise3D((wp - uMistDrift.xyz) / scaleR);
+            float n2 = noise3D((wp - uMistDrift2.xyz) / (scaleR * 1.9));
+            float n = n1 * 0.68 + n2 * 0.32;
+            float wispTerm = mix(1.0, smoothstep(0.3, 0.7, n) * 2.0, uMistInfo.z);
+            puffDens = puffDensSum * wispTerm / 120.0;
+            puffTint = puffColSum / puffDensSum;
+
+            int lampCount = clamp(int(uLampInfo.x + 0.5), 0, 32);
+            for (int li = 0; li < lampCount; ++li)
+            {
+                float lr = uLampPosRadius[li].w;
+                float ld = length(uLampPosRadius[li].xyz - wp);
+                if (ld < lr && lr > 1e-5)
+                {
+                    float lt = ld / lr;
+                    float lf = 1.0 - lt * lt;
+                    lf *= lf;
+                    puffLamp += uLampColor[li].rgb * uLampColor[li].w * lf;
+                }
+            }
+        }
+    }
 
     // Lighting: sun + shadow + HG phase (normalised so 0 = even) + ambient
     float vis = shadowAt(wp);
@@ -146,10 +214,16 @@ void main()
     float hg = (1.0 - g * g) / pow(max(1.0 + g * g - 2.0 * g * cosTheta, 0.05), 1.5);
     vec3 sunTerm = (uSunDir.w > 0.5) ? (uFogvSunCol.rgb * vis * hg * max(uFogvSunCol.w, 0.0)) : vec3(0.0);
     vec3 ambTerm = uFogvColor.rgb;
-    float layerWeight = (totalDens > 1e-7) ? (layerDens / totalDens) : 0.0;
-    vec3 lightCol = (sunTerm + ambTerm) * mix(1.0, layerDarken, layerWeight);
+    vec3 baseLight = sunTerm + ambTerm;
 
-    vec4 cur = vec4(lightCol * totalDens, totalDens);
+    vec3 nonHazeScat = (baseLight * layerDarken) * layerDens + (baseLight * puffTint + puffLamp) * puffDens;
+    float nonHazeDens = layerDens + puffDens;
+
+    vec3 totalScat = baseLight * hazeDens + nonHazeScat;
+    float totalDens = hazeDens + nonHazeDens;
+
+    vec4 cur = vec4(totalScat, totalDens);
+    vec4 curNonHaze = vec4(nonHazeScat, nonHazeDens);
 
     // Temporal reprojection with previous frame atlas
     if (uPrevCamPos.w > 0.5)
@@ -172,12 +246,18 @@ void main()
                     ivec2 pc0 = ivec2(clamp(floor(pfxy), vec2(0.0), vec2(159.0, 89.0)));
                     ivec2 pc1 = ivec2(clamp(vec2(pc0) + 1.0, vec2(0.0), vec2(159.0, 89.0)));
                     vec2 pf2 = clamp(pfxy - vec2(pc0), vec2(0.0), vec2(1.0));
-                    vec4 prevVal = mix(fetchPrevSlice(k0, pc0, pc1, pf2), fetchPrevSlice(k1, pc0, pc1, pf2), fk);
-                    cur = mix(cur, prevVal, clamp(uExtra.y, 0.0, 0.95));
+                    float blendA = clamp(uExtra.y, 0.0, 0.95);
+                    vec4 prevVal = mix(fetchPrevSlice(uPrevFogLight, k0, pc0, pc1, pf2),
+                                       fetchPrevSlice(uPrevFogLight, k1, pc0, pc1, pf2), fk);
+                    cur = mix(cur, prevVal, blendA);
+                    vec4 prevNH = mix(fetchPrevSlice(uPrevFogLightNonHaze, k0, pc0, pc1, pf2),
+                                      fetchPrevSlice(uPrevFogLightNonHaze, k1, pc0, pc1, pf2), fk);
+                    curNonHaze = mix(curNonHaze, prevNH, blendA);
                 }
             }
         }
     }
 
     oLight = cur;
+    oLightNonHaze = curNonHaze;
 }

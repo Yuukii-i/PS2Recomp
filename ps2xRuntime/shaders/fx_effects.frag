@@ -79,7 +79,7 @@ layout(std140, set = 0, binding = 6) uniform Settings {
     vec4 uBeamDraftSrc;     // FEAT-BEAMDRAFT: xyz = Source, w = active (0/1)
     vec4 uBeamDraftDst;     // FEAT-BEAMDRAFT: xyz = Target, w = selectedHandle (0/1)
     vec4 uBeamDraftParam;   // FEAT-BEAMDRAFT: x = length, y = width, z = spread, w = stopAtTarget (0/1)
-    vec4 uFogvInfo;         // FEAT-VOLFOG: x = enabled (0/1), y = range
+    vec4 uFogvInfo;         // FEAT-VOLFOG FEAT-VOLFOG2: x = enabled (0/1), y = range, z = sky (0..1)
 };
 
 layout(set = 0, binding = 7) uniform sampler2DShadow uSunMap; // FEAT-SCN4
@@ -91,6 +91,7 @@ layout(set = 0, binding = 12) uniform sampler2D uBloomTex; // FIX-ATMO2
 layout(set = 0, binding = 13) uniform sampler2D uGrassMask; // FEAT-GRASSMASK
 layout(set = 0, binding = 14) uniform sampler2D uFogVol; // FEAT-VOLFOG
 layout(set = 0, binding = 15) uniform sampler2D uFogLightEnd; // FEAT-VOLFOG
+layout(set = 0, binding = 16) uniform sampler2D uFogVolNonHaze; // FEAT-VOLFOG2
 
 layout(location = 0) out vec4 oColor;
 
@@ -758,8 +759,24 @@ void main()
             fogVal.rgb = fogVal.rgb + fogVal.a * extraScat;
             fogVal.a = fogVal.a * extraTrans;
         }
-        fog = clamp(1.0 - fogVal.a, 0.0, 1.0);
-        color = color * fogVal.a + fogVal.rgb;
+        if (s.sky) // FEAT-VOLFOG2: fogv.sky scales haze-only coverage on sky pixels
+        {
+            vec4 nh0 = mix(mix(texelFetch(uFogVolNonHaze, t0 + c0, 0), texelFetch(uFogVolNonHaze, t0 + ivec2(c1.x, c0.y), 0), f2.x),
+                           mix(texelFetch(uFogVolNonHaze, t0 + ivec2(c0.x, c1.y), 0), texelFetch(uFogVolNonHaze, t0 + c1, 0), f2.x), f2.y);
+            vec4 nh1 = mix(mix(texelFetch(uFogVolNonHaze, t1 + c0, 0), texelFetch(uFogVolNonHaze, t1 + ivec2(c1.x, c0.y), 0), f2.x),
+                           mix(texelFetch(uFogVolNonHaze, t1 + ivec2(c0.x, c1.y), 0), texelFetch(uFogVolNonHaze, t1 + c1, 0), f2.x), f2.y);
+            vec4 fogNh = mix(nh0, nh1, fk);
+            vec3 colFull = color * fogVal.a + fogVal.rgb;
+            vec3 colNoHaze = color * fogNh.a + fogNh.rgb;
+            float skyAmt = clamp(uFogvInfo.z, 0.0, 1.0);
+            color = mix(colNoHaze, colFull, skyAmt);
+            fog = clamp(1.0 - mix(fogNh.a, fogVal.a, skyAmt), 0.0, 1.0);
+        }
+        else
+        {
+            fog = clamp(1.0 - fogVal.a, 0.0, 1.0);
+            color = color * fogVal.a + fogVal.rgb;
+        }
     }
     else
     {
@@ -775,7 +792,7 @@ void main()
     }
 
     int puffCount = clamp(int(uMistInfo.x + 0.5), 0, 128); // FEAT-MIST FIX-MISTPERF: painted fog volumes
-    if (puffCount > 0)
+    if (puffCount > 0 && (uFogvInfo.x <= 0.5 || uBrushShape.w > 0.5)) // FEAT-VOLFOG2: skip old puff march when fogv.on unless Highlight fog is on
     {
         float surfT = s.sky ? 1e6 : raySurfDist;
         int mistSteps = clamp(int(uMistInfo.w + 0.5), 4, 16);
