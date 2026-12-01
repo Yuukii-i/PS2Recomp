@@ -2793,6 +2793,11 @@ namespace
             slider("Waves##waterWaves", s.water.waves, 0.0f, 2.0f);
             slider("Sparkle##waterSparkle", s.water.sparkle, 0.0f, 2.0f);
             color("Sky reflection##waterSky", s.water.sky);
+            slider("Shore foam##waterFoamAmt", s.water.foamamount, 0.0f, 2.0f); // FEAT-WATER3
+            slider("Foam width##waterFoamWidth", s.water.foamwidth, 0.5f, 8.0f); // FEAT-WATER3c
+            slider("Wave runup##waterRunup", s.water.runup, 0.0f, 4.0f); // FEAT-WATER3
+            slider("Wave rhythm##waterRhythm", s.water.rhythm, 2.0f, 12.0f); // FEAT-WATER3
+            slider("Wet sand##waterWet", s.water.wet, 0.0f, 1.0f); // FEAT-WATER3
             changed |= ImGui::Checkbox("Keep original foam##waterFoam", &s.water.foam);
             bool hideWater = ps2xHideGameWater();
             if (ImGui::Checkbox("Hide game water##hideGameWater", &hideWater))
@@ -3199,7 +3204,7 @@ namespace
             ps2xEnhanceSetOn(enhanced);
         }
         int debugView = ps2xEnhanceDebugView(); // FEAT-ENH2
-        if (ImGui::Combo("Enhanced debug view", &debugView, "None\0Depth\0Grid\0Motion\0Scenery\0Characters\0Shadows\0Bounce light\0Relief\0Focus\0Water\0")) // FEAT-ENH2 FEAT-FSR1 FEAT-SCN2 FEAT-SCN7 FIX-SCN16 FEAT-BOUNCE FEAT-RELIEF FEAT-DOF1 FEAT-WATER1
+        if (ImGui::Combo("Enhanced debug view", &debugView, "None\0Depth\0Grid\0Motion\0Scenery\0Characters\0Shadows\0Bounce light\0Relief\0Focus\0Water\0Shore\0")) // FEAT-ENH2 FEAT-FSR1 FEAT-SCN2 FEAT-SCN7 FIX-SCN16 FEAT-BOUNCE FEAT-RELIEF FEAT-DOF1 FEAT-WATER1 FEAT-WATER3b
         {
             ps2xEnhanceSetDebugView(debugView);
         }

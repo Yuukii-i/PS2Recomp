@@ -221,7 +221,12 @@ struct RdEnhanceSettings {
         float waves = 1.0f;
         float sparkle = 1.0f;
         float sky[3] = {0.62f, 0.82f, 1.0f};
-        bool foam = true;
+        bool foam = false; // FEAT-WATER3
+        float foamamount = 1.0f; // FEAT-WATER3
+        float foamwidth = 2.8f; // FEAT-WATER3c FEAT-WATER3d
+        float runup = 2.0f; // FEAT-WATER3 FEAT-WATER3d
+        float rhythm = 6.0f; // FEAT-WATER3
+        float wet = 0.5f; // FEAT-WATER3
     } water;
 
     float sunDir[3] = {0.0f, 1.0f, 0.0f};

@@ -216,6 +216,11 @@ static const FieldAccessor kFields[] = {
     SETTING_FIELD("water.sparkle", ValueType::Float, water.sparkle),
     SETTING_FIELD("water.sky", ValueType::Float3, water.sky),
     SETTING_FIELD("water.foam", ValueType::Bool, water.foam),
+    SETTING_FIELD("water.foamamount", ValueType::Float, water.foamamount), // FEAT-WATER3
+    SETTING_FIELD("water.foamwidth", ValueType::Float, water.foamwidth), // FEAT-WATER3c
+    SETTING_FIELD("water.runup", ValueType::Float, water.runup), // FEAT-WATER3
+    SETTING_FIELD("water.rhythm", ValueType::Float, water.rhythm), // FEAT-WATER3
+    SETTING_FIELD("water.wet", ValueType::Float, water.wet), // FEAT-WATER3
 };
 
 #undef SETTING_FIELD

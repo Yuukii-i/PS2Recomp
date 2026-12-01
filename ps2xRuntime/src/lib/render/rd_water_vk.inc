@@ -28,8 +28,9 @@ struct WaterSurfUniforms // FEAT-WATER2
     float skyCol[4];
     float waterParam[4]; // x = waterY, y = clarity, z = waves, w = sparkle
     float waterExtra[4]; // x = time (s), y = keepFoam (0/1)
+    float waterParam2[4]; // x = foamamount, y = runup, z = rhythm, w = wet // FEAT-WATER3
 };
-static_assert(sizeof(WaterSurfUniforms) == (2 * 16 + 11 * 4) * sizeof(float), "WaterSurfUniforms std140 layout");
+static_assert(sizeof(WaterSurfUniforms) == (2 * 16 + 12 * 4) * sizeof(float), "WaterSurfUniforms std140 layout");
 
 struct WaterRetiredRes
 {
@@ -49,13 +50,19 @@ struct RdWaterVkState
     uint64_t uploadedLayoutHash = 0;
     std::vector<WaterRetiredRes> retired;
 
-    // FEAT-WATER2: 1024x1024 seabed height map
-    static constexpr uint32_t kSeabedSize = 1024u;
+    // FEAT-WATER2 FEAT-WATER3e: 2048x2048 seabed height map + shore distance map (built off hot path)
+    static constexpr uint32_t kSeabedSize = 2048u;
     VkImage seabedImg = VK_NULL_HANDLE;
     VkDeviceMemory seabedMem = VK_NULL_HANDLE;
     VkImageView seabedView = VK_NULL_HANDLE;
     BufferCopy pendingSeabedStaging{};
     bool pendingSeabedUpload = false;
+    // FEAT-WATER3: 2048x2048 shore distance map
+    VkImage shoreImg = VK_NULL_HANDLE;
+    VkDeviceMemory shoreMem = VK_NULL_HANDLE;
+    VkImageView shoreView = VK_NULL_HANDLE;
+    BufferCopy pendingShoreStaging{};
+    bool pendingShoreUpload = false;
     float baseWaterY = -166.0f;
     float seabedMinX = -5000.0f;
     float seabedMinZ = -5000.0f;
@@ -128,6 +135,19 @@ struct RdWaterVkState
 
 RdWaterVkState s_water;
 
+struct WaterPendingMapBuild // FEAT-WATER3f: file-scope statics so RdWaterVkState remains assignable
+{
+    uint64_t gen = 0;
+    float minX = 0.0f, minZ = 0.0f, spanX = 1.0f, spanZ = 1.0f;
+    std::vector<float> sb;
+    std::vector<float> dist;
+    bool ready = false;
+};
+std::mutex s_waterBuildMtx;
+std::thread s_waterBuildThread;
+std::atomic<uint64_t> s_waterBuildGen{0};
+WaterPendingMapBuild s_waterCompletedBuild{};
+
 void waterTickRetired()
 {
     for (size_t i = 0; i < s_water.retired.size();)
@@ -174,11 +194,25 @@ void waterRetireGeometry()
         s_water.pendingSeabedStaging = BufferCopy{};
     }
     s_water.pendingSeabedUpload = false;
+    if (s_water.shoreImg != VK_NULL_HANDLE || s_water.shoreView != VK_NULL_HANDLE) // FEAT-WATER3
+    {
+        s_water.retired.push_back(WaterRetiredRes{BufferCopy{}, s_water.shoreImg, s_water.shoreMem, s_water.shoreView, delay});
+        s_water.shoreImg = VK_NULL_HANDLE;
+        s_water.shoreMem = VK_NULL_HANDLE;
+        s_water.shoreView = VK_NULL_HANDLE;
+    }
+    if (s_water.pendingShoreStaging.buffer != VK_NULL_HANDLE)
+    {
+        s_water.retired.push_back(WaterRetiredRes{s_water.pendingShoreStaging, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, delay});
+        s_water.pendingShoreStaging = BufferCopy{};
+    }
+    s_water.pendingShoreUpload = false;
     s_water.vertexCount = 0;
     s_water.foamVertexCount = 0;
 }
 
-void waterBuildSeabedMap(const RdScenery &scn, float baseY, float minX, float minZ, float maxX, float maxZ) // FEAT-WATER2
+void waterBuildSeabedCpu(const RdScenery &scn, float baseY, float minX, float minZ, float maxX, float maxZ,
+                         std::vector<float> &sb) // FEAT-WATER2 FEAT-WATER3e
 {
     constexpr uint32_t N = RdWaterVkState::kSeabedSize;
     const float spanX = std::max(maxX - minX, 1.0f);
@@ -187,7 +221,7 @@ void waterBuildSeabedMap(const RdScenery &scn, float baseY, float minX, float mi
     const float invSpanZ = static_cast<float>(N) / spanZ;
     const float yLimit = baseY + 1.0f;
 
-    std::vector<float> sb(static_cast<size_t>(N) * N, -1e30f);
+    sb.assign(static_cast<size_t>(N) * N, -1e30f);
     for (const RdSceneryPiece &pc : scn.pieces)
     {
         const size_t nv = pc.positions.size() / 3u;
@@ -310,20 +344,149 @@ void waterBuildSeabedMap(const RdScenery &scn, float baseY, float minX, float mi
             sb.swap(tmp);
         }
     }
+}
 
-    const VkDeviceSize bytes = static_cast<VkDeviceSize>(sb.size()) * sizeof(float);
-    if (!createHostBuffer(bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, s_water.pendingSeabedStaging) ||
-        !createImageAndView(N, N, VK_FORMAT_R32_SFLOAT, VK_SAMPLE_COUNT_1_BIT,
-                            VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
-                            VK_IMAGE_ASPECT_COLOR_BIT, s_water.seabedImg, s_water.seabedMem, s_water.seabedView))
+struct WaterCoastSeg // FEAT-WATER3e
+{
+    float ax, az, bx, bz;
+};
+
+void waterBuildShoreDistCpu(const std::vector<WaterCoastSeg> &segs, float minX, float minZ, float maxX, float maxZ,
+                            std::vector<float> &dist) // FEAT-WATER3 FEAT-WATER3e
+{
+    constexpr uint32_t N = RdWaterVkState::kSeabedSize;
+    const float spanX = std::max(maxX - minX, 1.0f);
+    const float spanZ = std::max(maxZ - minZ, 1.0f);
+    const float invSpanX = static_cast<float>(N) / spanX;
+    const float invSpanZ = static_cast<float>(N) / spanZ;
+    const float cellW = spanX / static_cast<float>(N);
+    const float cellH = spanZ / static_cast<float>(N);
+    constexpr float kInf = 1e20f;
+
+    dist.assign(static_cast<size_t>(N) * N, kInf);
+    if (segs.empty())
     {
-        enhDestroyBuffer(s_water.pendingSeabedStaging);
-        s_water.pendingSeabedStaging = BufferCopy{};
+        std::fill(dist.begin(), dist.end(), 1e4f);
         return;
     }
-    if (s_water.pendingSeabedStaging.mapped)
-        std::memcpy(s_water.pendingSeabedStaging.mapped, sb.data(), static_cast<size_t>(bytes));
-    s_water.pendingSeabedUpload = true;
+
+    auto markPoint = [&](int ix, int iz) {
+        if (ix >= 0 && ix < static_cast<int>(N) && iz >= 0 && iz < static_cast<int>(N))
+            dist[static_cast<size_t>(iz) * N + static_cast<size_t>(ix)] = 0.0f;
+    };
+    auto rasterSeg = [&](float x0, float z0, float x1, float z1) {
+        const float dx = x1 - x0;
+        const float dz = z1 - z0;
+        const int steps = std::max(1, static_cast<int>(std::ceil(std::max(std::fabs(dx), std::fabs(dz)) * 1.5f)));
+        const int clamped = std::min(steps, static_cast<int>(N) * 2);
+        for (int s = 0; s <= clamped; ++s)
+        {
+            const float t = static_cast<float>(s) / static_cast<float>(clamped);
+            markPoint(static_cast<int>(std::floor(x0 + dx * t)), static_cast<int>(std::floor(z0 + dz * t)));
+        }
+    };
+
+    for (const WaterCoastSeg &sg : segs)
+        rasterSeg((sg.ax - minX) * invSpanX, (sg.az - minZ) * invSpanZ,
+                  (sg.bx - minX) * invSpanX, (sg.bz - minZ) * invSpanZ);
+
+    // Separable 2D Euclidean distance transform (Felzenszwalb & Huttenlocher)
+    std::vector<int> v(N);
+    std::vector<float> z(N + 1u);
+    std::vector<float> f(N);
+    auto edt1d = [&](float *line, uint32_t len, float scale2) {
+        for (uint32_t i = 0; i < len; ++i) f[i] = line[i];
+        int k = 0;
+        v[0] = 0;
+        z[0] = -kInf;
+        z[1] = kInf;
+        for (int q = 1; q < static_cast<int>(len); ++q)
+        {
+            float s = 0.0f;
+            while (true)
+            {
+                const int r = v[k];
+                const float dq = static_cast<float>(q) * static_cast<float>(q) - static_cast<float>(r) * static_cast<float>(r);
+                const float denom = 2.0f * scale2 * static_cast<float>(q - r);
+                s = ((f[q] - f[r]) + scale2 * dq) / denom;
+                if (s > z[k] || k == 0)
+                    break;
+                --k;
+            }
+            if (k == 0 && s <= z[0])
+            {
+                v[0] = q;
+                z[1] = kInf;
+            }
+            else
+            {
+                ++k;
+                v[k] = q;
+                z[k] = s;
+                z[k + 1] = kInf;
+            }
+        }
+        k = 0;
+        for (int q = 0; q < static_cast<int>(len); ++q)
+        {
+            while (z[k + 1] < static_cast<float>(q)) ++k;
+            const float d = static_cast<float>(q - v[k]);
+            line[q] = scale2 * d * d + f[v[k]];
+        }
+    };
+
+    const float sx2 = cellW * cellW;
+    const float sz2 = cellH * cellH;
+    for (uint32_t row = 0; row < N; ++row)
+        edt1d(dist.data() + static_cast<size_t>(row) * N, N, sx2);
+
+    std::vector<float> col(N);
+    for (uint32_t c = 0; c < N; ++c)
+    {
+        for (uint32_t r = 0; r < N; ++r) col[r] = dist[static_cast<size_t>(r) * N + c];
+        edt1d(col.data(), N, sz2);
+        for (uint32_t r = 0; r < N; ++r) dist[static_cast<size_t>(r) * N + c] = std::sqrt(std::max(col[r], 0.0f));
+    }
+
+    // Sub-texel exact point-to-segment distance in a narrow band near the coast
+    const float bandThresh = 3.5f * std::max(cellW, cellH);
+    for (float &d : dist)
+    {
+        if (d <= bandThresh)
+            d = kInf;
+    }
+    constexpr int kBandPad = 5;
+    for (const WaterCoastSeg &sg : segs)
+    {
+        const float tx0 = (sg.ax - minX) * invSpanX;
+        const float tz0 = (sg.az - minZ) * invSpanZ;
+        const float tx1 = (sg.bx - minX) * invSpanX;
+        const float tz1 = (sg.bz - minZ) * invSpanZ;
+        const int bx0 = std::max(0, static_cast<int>(std::floor(std::min(tx0, tx1))) - kBandPad);
+        const int bz0 = std::max(0, static_cast<int>(std::floor(std::min(tz0, tz1))) - kBandPad);
+        const int bx1 = std::min(static_cast<int>(N) - 1, static_cast<int>(std::ceil(std::max(tx0, tx1))) + kBandPad);
+        const int bz1 = std::min(static_cast<int>(N) - 1, static_cast<int>(std::ceil(std::max(tz0, tz1))) + kBandPad);
+        const float abx = sg.bx - sg.ax;
+        const float abz = sg.bz - sg.az;
+        const float abLen2 = abx * abx + abz * abz;
+        for (int iz = bz0; iz <= bz1; ++iz)
+        {
+            const float pz = minZ + (static_cast<float>(iz) + 0.5f) * cellH;
+            for (int ix = bx0; ix <= bx1; ++ix)
+            {
+                const float px = minX + (static_cast<float>(ix) + 0.5f) * cellW;
+                float t = 0.0f;
+                if (abLen2 > 1e-8f)
+                    t = std::clamp(((px - sg.ax) * abx + (pz - sg.az) * abz) / abLen2, 0.0f, 1.0f);
+                const float dx = px - (sg.ax + abx * t);
+                const float dz = pz - (sg.az + abz * t);
+                const float d = std::sqrt(dx * dx + dz * dz);
+                float &cell = dist[static_cast<size_t>(iz) * N + static_cast<size_t>(ix)];
+                if (d < cell)
+                    cell = d;
+            }
+        }
+    }
 }
 
 void waterEnsureGeometry()
@@ -353,6 +516,8 @@ void waterEnsureGeometry()
     double allYSum = 0.0;
     size_t allYCount = 0;
     float minX = 1e30f, minZ = 1e30f, maxX = -1e30f, maxZ = -1e30f;
+    float foamMinX = 1e30f, foamMinZ = 1e30f, foamMaxX = -1e30f, foamMaxZ = -1e30f;
+    bool hasFoamBounds = false;
 
     for (const RdWaterPiece &wp : scn->water)
     {
@@ -365,6 +530,12 @@ void waterEnsureGeometry()
             const float z = pc.positions[vi * 3u + 2u];
             minX = std::min(minX, x); maxX = std::max(maxX, x);
             minZ = std::min(minZ, z); maxZ = std::max(maxZ, z);
+            if (wp.isFoam)
+            {
+                foamMinX = std::min(foamMinX, x); foamMaxX = std::max(foamMaxX, x);
+                foamMinZ = std::min(foamMinZ, z); foamMaxZ = std::max(foamMaxZ, z);
+                hasFoamBounds = true;
+            }
             allYSum += y; ++allYCount;
             if (!wp.isFoam) { seaYSum += y; ++seaYCount; }
         }
@@ -439,8 +610,134 @@ void waterEnsureGeometry()
         s_water.seabedSpanX = std::max(maxX - minX + 40.0f, 10.0f);
         s_water.seabedSpanZ = std::max(maxZ - minZ + 40.0f, 10.0f);
         s_water.hasWaterBounds = true;
-        waterBuildSeabedMap(*scn, s_water.baseWaterY, s_water.seabedMinX, s_water.seabedMinZ,
-                            s_water.seabedMinX + s_water.seabedSpanX, s_water.seabedMinZ + s_water.seabedSpanZ);
+
+        const uint64_t gen = s_waterBuildGen.fetch_add(1u) + 1u; // FEAT-WATER3f
+        if (s_waterBuildThread.joinable())
+            s_waterBuildThread.join();
+        {
+            std::lock_guard<std::mutex> lk(s_waterBuildMtx);
+            s_waterCompletedBuild = WaterPendingMapBuild{};
+        }
+
+        const float baseY = s_water.baseWaterY;
+        s_waterBuildThread = std::thread([scn, baseY, minX, minZ, maxX, maxZ, foamMinX, foamMinZ, foamMaxX, foamMaxZ, hasFoamBounds, gen]() {
+            const auto t0 = std::chrono::steady_clock::now();
+            std::vector<WaterCoastSeg> segs;
+            float sMinX = 1e30f, sMinZ = 1e30f, sMaxX = -1e30f, sMaxZ = -1e30f;
+
+            for (const RdSceneryPiece &pc : scn->pieces)
+            {
+                const size_t nv = pc.positions.size() / 3u;
+                for (size_t ii = 0; ii + 2u < pc.indices.size(); ii += 3u)
+                {
+                    if (s_waterBuildGen.load() != gen)
+                        return;
+                    const uint32_t idx[3] = {pc.indices[ii + 0u], pc.indices[ii + 1u], pc.indices[ii + 2u]};
+                    if (idx[0] >= nv || idx[1] >= nv || idx[2] >= nv) continue;
+                    const float d[3] = {
+                        pc.positions[idx[0] * 3u + 1u] - baseY,
+                        pc.positions[idx[1] * 3u + 1u] - baseY,
+                        pc.positions[idx[2] * 3u + 1u] - baseY};
+                    if ((d[0] > 0.0f && d[1] > 0.0f && d[2] > 0.0f) ||
+                        (d[0] < 0.0f && d[1] < 0.0f && d[2] < 0.0f))
+                        continue;
+
+                    float hx[3]{}, hz[3]{};
+                    int hits = 0;
+                    for (int e = 0; e < 3; ++e)
+                    {
+                        const int a = e;
+                        const int b = (e + 1) % 3;
+                        if ((d[a] <= 0.0f && d[b] > 0.0f) || (d[a] > 0.0f && d[b] <= 0.0f) ||
+                            (d[a] == 0.0f && d[b] == 0.0f))
+                        {
+                            const float denom = d[a] - d[b];
+                            const float t = (std::fabs(denom) > 1e-6f) ? std::clamp(d[a] / denom, 0.0f, 1.0f) : 0.0f;
+                            hx[hits] = pc.positions[idx[a] * 3u + 0u] +
+                                       (pc.positions[idx[b] * 3u + 0u] - pc.positions[idx[a] * 3u + 0u]) * t;
+                            hz[hits] = pc.positions[idx[a] * 3u + 2u] +
+                                       (pc.positions[idx[b] * 3u + 2u] - pc.positions[idx[a] * 3u + 2u]) * t;
+                            ++hits;
+                            if (d[a] == 0.0f && d[b] == 0.0f && hits < 3)
+                            {
+                                hx[hits] = pc.positions[idx[b] * 3u + 0u];
+                                hz[hits] = pc.positions[idx[b] * 3u + 2u];
+                                ++hits;
+                            }
+                        }
+                    }
+                    if (hits >= 2)
+                    {
+                        const float mx = 0.5f * (hx[0] + hx[1]);
+                        const float mz = 0.5f * (hz[0] + hz[1]);
+                        if (mx >= minX && mx <= maxX && mz >= minZ && mz <= maxZ)
+                        {
+                            segs.push_back(WaterCoastSeg{hx[0], hz[0], hx[1], hz[1]});
+                            sMinX = std::min({sMinX, hx[0], hx[1]});
+                            sMaxX = std::max({sMaxX, hx[0], hx[1]});
+                            sMinZ = std::min({sMinZ, hz[0], hz[1]});
+                            sMaxZ = std::max({sMaxZ, hz[0], hz[1]});
+                        }
+                    }
+                }
+            }
+
+            float mapMinX = minX - 20.0f, mapMinZ = minZ - 20.0f;
+            float mapMaxX = maxX + 20.0f, mapMaxZ = maxZ + 20.0f;
+            if (!segs.empty())
+            {
+                mapMinX = sMinX - 250.0f;
+                mapMinZ = sMinZ - 250.0f;
+                mapMaxX = sMaxX + 250.0f;
+                mapMaxZ = sMaxZ + 250.0f;
+                if (hasFoamBounds)
+                {
+                    const float cMinX = foamMinX - 600.0f, cMaxX = foamMaxX + 600.0f;
+                    const float cMinZ = foamMinZ - 600.0f, cMaxZ = foamMaxZ + 600.0f;
+                    if ((mapMaxX - mapMinX) > 2.0f * (cMaxX - cMinX))
+                    {
+                        mapMinX = std::max(mapMinX, cMinX);
+                        mapMaxX = std::min(mapMaxX, cMaxX);
+                    }
+                    if ((mapMaxZ - mapMinZ) > 2.0f * (cMaxZ - cMinZ))
+                    {
+                        mapMinZ = std::max(mapMinZ, cMinZ);
+                        mapMaxZ = std::min(mapMaxZ, cMaxZ);
+                    }
+                }
+            }
+            const float mapSpanX = std::max(mapMaxX - mapMinX, 10.0f);
+            const float mapSpanZ = std::max(mapMaxZ - mapMinZ, 10.0f);
+            mapMaxX = mapMinX + mapSpanX;
+            mapMaxZ = mapMinZ + mapSpanZ;
+
+            std::vector<float> sb, dist;
+            waterBuildSeabedCpu(*scn, baseY, mapMinX, mapMinZ, mapMaxX, mapMaxZ, sb);
+            if (s_waterBuildGen.load() != gen)
+                return;
+            waterBuildShoreDistCpu(segs, mapMinX, mapMinZ, mapMaxX, mapMaxZ, dist);
+            if (s_waterBuildGen.load() != gen)
+                return;
+
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            ps2xSafeLog("[water] map bounds=(%.1f,%.1f)-(%.1f,%.1f) texel=(%.2f,%.2f) build=%.1fms\n",
+                        mapMinX, mapMinZ, mapMaxX, mapMaxZ,
+                        mapSpanX / static_cast<float>(RdWaterVkState::kSeabedSize),
+                        mapSpanZ / static_cast<float>(RdWaterVkState::kSeabedSize), ms);
+
+            std::lock_guard<std::mutex> lk(s_waterBuildMtx);
+            if (s_waterBuildGen.load() == gen)
+            {
+                s_waterCompletedBuild.gen = gen;
+                s_waterCompletedBuild.minX = mapMinX;
+                s_waterCompletedBuild.minZ = mapMinZ;
+                s_waterCompletedBuild.spanX = mapSpanX;
+                s_waterCompletedBuild.spanZ = mapSpanZ;
+                s_waterCompletedBuild.sb = std::move(sb);
+                s_waterCompletedBuild.dist = std::move(dist);
+                s_waterCompletedBuild.ready = true;
+            }
+        });
     }
 }
 
@@ -652,14 +949,15 @@ bool waterEnsureSurfacePass(bool useMsaa) // FEAT-WATER2
     const VkDescriptorSetLayoutBinding foamB[2] = {
         {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
         {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
-    const VkDescriptorSetLayoutBinding surfB[7] = {
+    const VkDescriptorSetLayoutBinding surfB[8] = {
         {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
         {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
         {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
         {3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
         {4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
         {5, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
-        {6, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
+        {6, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+        {7, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
 
     auto makeLayout = [&](const VkDescriptorSetLayoutBinding *b, uint32_t count,
                           VkDescriptorSetLayout &sl, VkPipelineLayout &pl) {
@@ -675,12 +973,12 @@ bool waterEnsureSurfacePass(bool useMsaa) // FEAT-WATER2
     };
     if (!makeLayout(dcopyB, 1u, s_water.dcopySetLayout, s_water.dcopyPipeLayout) ||
         !makeLayout(foamB, 2u, s_water.foamSetLayout, s_water.foamPipeLayout) ||
-        !makeLayout(surfB, 7u, s_water.surfSetLayout, s_water.surfPipeLayout))
+        !makeLayout(surfB, 8u, s_water.surfSetLayout, s_water.surfPipeLayout))
         return false;
 
     const VkDescriptorPoolSize poolSizes[2] = {
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2u * s_vk.framesInFlight},
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8u * s_vk.framesInFlight}};
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 9u * s_vk.framesInFlight}};
     VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     dpci.maxSets = 3u * s_vk.framesInFlight;
     dpci.poolSizeCount = 2;
@@ -1137,6 +1435,13 @@ bool waterEnsureWaveTex() // FEAT-WATER2c
 
 void waterDestroy()
 {
+    s_waterBuildGen.fetch_add(1u); // FEAT-WATER3e FEAT-WATER3f
+    if (s_waterBuildThread.joinable())
+        s_waterBuildThread.join();
+    {
+        std::lock_guard<std::mutex> lk(s_waterBuildMtx);
+        s_waterCompletedBuild = WaterPendingMapBuild{};
+    }
     if (s_vk.device == VK_NULL_HANDLE)
         return;
     waterRetireGeometry();
@@ -1168,14 +1473,53 @@ void waterDraw(const RdEnhanceFrame &frame, bool useMsaa) // FEAT-WATER2
 {
     waterTickRetired();
     const RdEnhanceSettings settings = ps2xEnhanceSettings();
-    if (!settings.water.on)
+    const bool debugShore = (ps2xEnhanceDebugView() == 11); // FEAT-WATER3b
+    if (!settings.water.on && !debugShore)
         return;
     const std::string stage = ps2xEnhanceStageName();
     if (stage.empty())
         return;
 
     waterEnsureGeometry();
-    if (!s_water.hasWaterBounds || s_water.seabedView == VK_NULL_HANDLE)
+    { // FEAT-WATER3e FEAT-WATER3f: pick up completed async seabed + shore distance map build
+        WaterPendingMapBuild readyBuild;
+        {
+            std::lock_guard<std::mutex> lk(s_waterBuildMtx);
+            if (s_waterCompletedBuild.ready && s_waterCompletedBuild.gen == s_waterBuildGen.load())
+            {
+                readyBuild = std::move(s_waterCompletedBuild);
+                s_waterCompletedBuild = WaterPendingMapBuild{};
+            }
+        }
+        if (readyBuild.ready)
+        {
+            constexpr uint32_t N = RdWaterVkState::kSeabedSize;
+            const VkDeviceSize bytes = static_cast<VkDeviceSize>(N) * N * sizeof(float);
+            s_water.seabedMinX = readyBuild.minX;
+            s_water.seabedMinZ = readyBuild.minZ;
+            s_water.seabedSpanX = readyBuild.spanX;
+            s_water.seabedSpanZ = readyBuild.spanZ;
+            if (createHostBuffer(bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, s_water.pendingSeabedStaging) &&
+                createImageAndView(N, N, VK_FORMAT_R32_SFLOAT, VK_SAMPLE_COUNT_1_BIT,
+                                   VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                                   VK_IMAGE_ASPECT_COLOR_BIT, s_water.seabedImg, s_water.seabedMem, s_water.seabedView))
+            {
+                if (s_water.pendingSeabedStaging.mapped)
+                    std::memcpy(s_water.pendingSeabedStaging.mapped, readyBuild.sb.data(), static_cast<size_t>(bytes));
+                s_water.pendingSeabedUpload = true;
+            }
+            if (createHostBuffer(bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, s_water.pendingShoreStaging) &&
+                createImageAndView(N, N, VK_FORMAT_R32_SFLOAT, VK_SAMPLE_COUNT_1_BIT,
+                                   VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                                   VK_IMAGE_ASPECT_COLOR_BIT, s_water.shoreImg, s_water.shoreMem, s_water.shoreView))
+            {
+                if (s_water.pendingShoreStaging.mapped)
+                    std::memcpy(s_water.pendingShoreStaging.mapped, readyBuild.dist.data(), static_cast<size_t>(bytes));
+                s_water.pendingShoreUpload = true;
+            }
+        }
+    }
+    if (!s_water.hasWaterBounds || s_water.seabedView == VK_NULL_HANDLE || s_water.shoreView == VK_NULL_HANDLE)
         return;
 
     double m[4][4], inv[4][4];
@@ -1207,6 +1551,26 @@ void waterDraw(const RdEnhanceFrame &frame, bool useMsaa) // FEAT-WATER2
                                                   std::max(1u, s_vk.framesInFlight)});
         s_water.pendingSeabedStaging = BufferCopy{};
         s_water.pendingSeabedUpload = false;
+    }
+    if (s_water.pendingShoreUpload && s_water.shoreImg != VK_NULL_HANDLE) // FEAT-WATER3
+    {
+        imageBarrier(s_vk.cmd, s_water.shoreImg, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                     VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+                     VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                     VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        VkBufferImageCopy reg{};
+        reg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        reg.imageExtent = {RdWaterVkState::kSeabedSize, RdWaterVkState::kSeabedSize, 1u};
+        vkCmdCopyBufferToImage(s_vk.cmd, s_water.pendingShoreStaging.buffer, s_water.shoreImg,
+                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &reg);
+        imageBarrier(s_vk.cmd, s_water.shoreImg, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                     VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                     VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        s_water.retired.push_back(WaterRetiredRes{s_water.pendingShoreStaging, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE,
+                                                  std::max(1u, s_vk.framesInFlight)});
+        s_water.pendingShoreStaging = BufferCopy{};
+        s_water.pendingShoreUpload = false;
     }
 
     if (!s_water.hasStartTp)
@@ -1396,6 +1760,12 @@ void waterDraw(const RdEnhanceFrame &frame, bool useMsaa) // FEAT-WATER2
     su.waterParam[3] = settings.water.sparkle;
     su.waterExtra[0] = timeSec;
     su.waterExtra[1] = (settings.water.foam && s_water.foamVertexCount > 0u) ? 1.0f : 0.0f;
+    su.waterExtra[2] = debugShore ? 1.0f : 0.0f; // FEAT-WATER3b
+    su.waterExtra[3] = settings.water.foamwidth; // FEAT-WATER3c
+    su.waterParam2[0] = settings.water.foamamount; // FEAT-WATER3
+    su.waterParam2[1] = settings.water.runup;
+    su.waterParam2[2] = settings.water.rhythm;
+    su.waterParam2[3] = settings.water.wet;
     if (s_water.surfUbos[s_vk.curFrame].mapped)
         std::memcpy(s_water.surfUbos[s_vk.curFrame].mapped, &su, sizeof(su));
 
@@ -1404,11 +1774,12 @@ void waterDraw(const RdEnhanceFrame &frame, bool useMsaa) // FEAT-WATER2
     const VkDescriptorBufferInfo surfUboInfo{s_water.surfUbos[s_vk.curFrame].buffer, 0, sizeof(WaterSurfUniforms)};
     const VkDescriptorImageInfo scColImg{linear, s_enh.copyView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     const VkDescriptorImageInfo scDepImg{nearest, s_water.sceneDepthView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    const VkDescriptorImageInfo sbImg{linear, s_water.seabedView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    const VkDescriptorImageInfo sbImg{nearest, s_water.seabedView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     const VkDescriptorImageInfo fmImg{nearest, s_water.foamMaskView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     const VkDescriptorImageInfo spImg{sparkleSampler, s_water.sparkleView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     const VkDescriptorImageInfo wvImg{sparkleSampler, s_water.waveView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}; // FEAT-WATER2c
-    VkWriteDescriptorSet sw[7]{};
+    const VkDescriptorImageInfo shImg{nearest, s_water.shoreView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}; // FEAT-WATER3 FEAT-WATER3e
+    VkWriteDescriptorSet sw[8]{};
     sw[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s_water.surfSets[s_vk.curFrame], 0, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &surfUboInfo, nullptr};
     sw[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s_water.surfSets[s_vk.curFrame], 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &scColImg, nullptr, nullptr};
     sw[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s_water.surfSets[s_vk.curFrame], 2, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &scDepImg, nullptr, nullptr};
@@ -1416,7 +1787,8 @@ void waterDraw(const RdEnhanceFrame &frame, bool useMsaa) // FEAT-WATER2
     sw[4] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s_water.surfSets[s_vk.curFrame], 4, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &fmImg, nullptr, nullptr};
     sw[5] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s_water.surfSets[s_vk.curFrame], 5, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &spImg, nullptr, nullptr};
     sw[6] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s_water.surfSets[s_vk.curFrame], 6, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &wvImg, nullptr, nullptr};
-    vkUpdateDescriptorSets(s_vk.device, 7, sw, 0, nullptr);
+    sw[7] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s_water.surfSets[s_vk.curFrame], 7, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &shImg, nullptr, nullptr};
+    vkUpdateDescriptorSets(s_vk.device, 8, sw, 0, nullptr);
 
     enhColorToAttachment(srcImage, srcLayout);
     enhAttachmentBarrier();

@@ -32,6 +32,7 @@
 #include <cstring>
 #include <filesystem>
 #include <mutex> // FEAT-LIGHT1
+#include <thread> // FEAT-WATER3e
 #include <unordered_map>
 #include <vector>
 

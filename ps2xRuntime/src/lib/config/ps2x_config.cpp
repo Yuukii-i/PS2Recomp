@@ -384,6 +384,7 @@ void ps2xGfxInitLazy() // FIX-P1
         else if (dbg && !std::strcmp(dbg, "relief")) s_gfxEnhanceDebug.store(8); // FEAT-RELIEF
         else if (dbg && !std::strcmp(dbg, "focus")) s_gfxEnhanceDebug.store(9); // FEAT-DOF1
         else if (dbg && !std::strcmp(dbg, "water")) s_gfxEnhanceDebug.store(10); // FEAT-WATER1
+        else if (dbg && !std::strcmp(dbg, "shore")) s_gfxEnhanceDebug.store(11); // FEAT-WATER3c
 
         const char *fgIn = std::getenv("PS2X_FG_INPUTS"); // FEAT-FSR1
         s_gfxFgInputs.store(fgIn && std::strcmp(fgIn, "1") == 0); // FEAT-FSR1
@@ -452,7 +453,7 @@ int ps2xEnhanceDebugView() // FEAT-ENH2
 void ps2xEnhanceSetDebugView(int view) // FEAT-ENH2
 {
     ps2xGfxInitLazy();
-    s_gfxEnhanceDebug.store((view >= 1 && view <= 10) ? view : 0); // FEAT-FSR1 FEAT-SCN2 FEAT-SCN7 FIX-SCN16 FEAT-BOUNCE FEAT-RELIEF FEAT-DOF1 FEAT-WATER1
+    s_gfxEnhanceDebug.store((view >= 1 && view <= 11) ? view : 0); // FEAT-FSR1 FEAT-SCN2 FEAT-SCN7 FIX-SCN16 FEAT-BOUNCE FEAT-RELIEF FEAT-DOF1 FEAT-WATER1 FEAT-WATER3c
 }
 
 bool ps2xEnhanceFgInputsOn() // FEAT-FSR1
