@@ -2798,6 +2798,8 @@ namespace
             slider("Wave runup##waterRunup", s.water.runup, 0.0f, 4.0f); // FEAT-WATER3
             slider("Wave rhythm##waterRhythm", s.water.rhythm, 2.0f, 12.0f); // FEAT-WATER3
             slider("Wet sand##waterWet", s.water.wet, 0.0f, 1.0f); // FEAT-WATER3
+            slider("Caustics##waterCaustics", s.water.caustics, 0.0f, 2.0f); // FEAT-WATER4
+            slider("Reflections##waterReflect", s.water.reflect, 0.0f, 1.0f); // FEAT-WATER4
             changed |= ImGui::Checkbox("Keep original foam##waterFoam", &s.water.foam);
             bool hideWater = ps2xHideGameWater();
             if (ImGui::Checkbox("Hide game water##hideGameWater", &hideWater))

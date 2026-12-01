@@ -29,8 +29,9 @@ struct WaterSurfUniforms // FEAT-WATER2
     float waterParam[4]; // x = waterY, y = clarity, z = waves, w = sparkle
     float waterExtra[4]; // x = time (s), y = keepFoam (0/1)
     float waterParam2[4]; // x = foamamount, y = runup, z = rhythm, w = wet // FEAT-WATER3
+    float waterParam3[4]; // x = caustics, y = reflect // FEAT-WATER4
 };
-static_assert(sizeof(WaterSurfUniforms) == (2 * 16 + 12 * 4) * sizeof(float), "WaterSurfUniforms std140 layout");
+static_assert(sizeof(WaterSurfUniforms) == (2 * 16 + 13 * 4) * sizeof(float), "WaterSurfUniforms std140 layout");
 
 struct WaterRetiredRes
 {
@@ -78,13 +79,14 @@ struct RdWaterVkState
     VkImageView sparkleView = VK_NULL_HANDLE;
     bool sparkleUploaded = false;
 
-    // FEAT-WATER2c: tileable 256x256 RG8 mipmapped wave-gradient texture
-    static constexpr uint32_t kWaveSize = 256u;
-    static constexpr uint32_t kWaveMips = 9u;
+    // FEAT-WATER2c FEAT-WATER4b: tileable 512x512 RG8 mipmapped Perlin wave-gradient texture
+    static constexpr uint32_t kWaveSize = 512u;
+    static constexpr uint32_t kWaveMips = 10u;
     VkImage waveImg = VK_NULL_HANDLE;
     VkDeviceMemory waveMem = VK_NULL_HANDLE;
     VkImageView waveView = VK_NULL_HANDLE;
     bool waveUploaded = false;
+    VkSampler anisoRepeatSampler = VK_NULL_HANDLE;
 
     // Debug view 10 resources
     std::vector<BufferCopy> ubos;
@@ -224,6 +226,7 @@ void waterBuildSeabedCpu(const RdScenery &scn, float baseY, float minX, float mi
     sb.assign(static_cast<size_t>(N) * N, -1e30f);
     for (const RdSceneryPiece &pc : scn.pieces)
     {
+        if (pc.noShadowCast) continue; // FEAT-WATER4b: skip foam strips / non-shadow-casters
         const size_t nv = pc.positions.size() / 3u;
         for (size_t ii = 0; ii + 2u < pc.indices.size(); ii += 3u)
         {
@@ -627,6 +630,7 @@ void waterEnsureGeometry()
 
             for (const RdSceneryPiece &pc : scn->pieces)
             {
+                if (pc.noShadowCast) continue; // FEAT-WATER4b: skip foam strips / non-shadow-casters
                 const size_t nv = pc.positions.size() / 3u;
                 for (size_t ii = 0; ii + 2u < pc.indices.size(); ii += 3u)
                 {
@@ -1270,14 +1274,13 @@ bool waterEnsureSparkleTex() // FEAT-WATER2b
     return true;
 }
 
-bool waterEnsureWaveTex() // FEAT-WATER2c
+bool waterEnsureWaveTex() // FEAT-WATER2c FEAT-WATER4b: 512x512 multi-octave tileable Perlin gradient noise
 {
     if (s_water.waveUploaded && s_water.waveView != VK_NULL_HANDLE)
         return true;
 
     constexpr uint32_t S = RdWaterVkState::kWaveSize;
     constexpr uint32_t M = RdWaterVkState::kWaveMips;
-    constexpr int kCells = 16;
 
     if (s_water.waveImg == VK_NULL_HANDLE)
     {
@@ -1316,18 +1319,6 @@ bool waterEnsureWaveTex() // FEAT-WATER2c
             return false;
     }
 
-    float grid[kCells * kCells];
-    for (int cy = 0; cy < kCells; ++cy)
-    {
-        for (int cx = 0; cx < kCells; ++cx)
-        {
-            uint32_t h = static_cast<uint32_t>(cx * 374761393u + cy * 668265263u + 0x27d4eb2du);
-            h = (h ^ (h >> 15u)) * 2246822519u;
-            h ^= (h >> 13u);
-            grid[cy * kCells + cx] = static_cast<float>(h & 0xFFFFu) / 65535.0f;
-        }
-    }
-
     size_t totalBytes = 0;
     for (uint32_t m = 0; m < M; ++m)
     {
@@ -1341,36 +1332,62 @@ bool waterEnsureWaveTex() // FEAT-WATER2c
         return false;
     }
 
+    auto gradForCell = [](int cx, int cy, int period, uint32_t seed, float &gx, float &gy) {
+        const int wx = ((cx % period) + period) % period;
+        const int wy = ((cy % period) + period) % period;
+        uint32_t h = static_cast<uint32_t>(wx * 374761393u + wy * 668265263u + seed);
+        h = (h ^ (h >> 15u)) * 2246822519u;
+        h ^= (h >> 13u);
+        const float ang = static_cast<float>(h & 0xFFFFu) / 65536.0f * 6.2831853f;
+        gx = std::cos(ang);
+        gy = std::sin(ang);
+    };
+    auto perlinOctaveGrad = [&](float u01, float v01, int period, uint32_t seed, float &outGx, float &outGy) {
+        const float x = u01 * static_cast<float>(period);
+        const float y = v01 * static_cast<float>(period);
+        const int ix = static_cast<int>(std::floor(x));
+        const int iy = static_cast<int>(std::floor(y));
+        const float fx = x - static_cast<float>(ix);
+        const float fy = y - static_cast<float>(iy);
+        const float ux = fx * fx * fx * (10.0f + fx * (-15.0f + 6.0f * fx));
+        const float uy = fy * fy * fy * (10.0f + fy * (-15.0f + 6.0f * fy));
+        const float dux = 30.0f * fx * fx * (1.0f - fx) * (1.0f - fx);
+        const float duy = 30.0f * fy * fy * (1.0f - fy) * (1.0f - fy);
+
+        float g00x, g00y, g10x, g10y, g01x, g01y, g11x, g11y;
+        gradForCell(ix + 0, iy + 0, period, seed, g00x, g00y);
+        gradForCell(ix + 1, iy + 0, period, seed, g10x, g10y);
+        gradForCell(ix + 0, iy + 1, period, seed, g01x, g01y);
+        gradForCell(ix + 1, iy + 1, period, seed, g11x, g11y);
+
+        const float n00 = g00x * fx + g00y * fy;
+        const float n10 = g10x * (fx - 1.0f) + g10y * fy;
+        const float n01 = g01x * fx + g01y * (fy - 1.0f);
+        const float n11 = g11x * (fx - 1.0f) + g11y * (fy - 1.0f);
+
+        const float nx0 = n00 + ux * (n10 - n00);
+        const float nx1 = n01 + ux * (n11 - n01);
+        const float dnx0x = g00x + ux * (g10x - g00x) + dux * (n10 - n00);
+        const float dnx1x = g01x + ux * (g11x - g01x) + dux * (n11 - n01);
+        const float dnx0y = g00y + ux * (g10y - g00y);
+        const float dnx1y = g01y + ux * (g11y - g01y);
+        outGx = dnx0x + uy * (dnx1x - dnx0x);
+        outGy = (dnx0y + uy * (dnx1y - dnx0y)) + duy * (nx1 - nx0);
+    };
+
     uint8_t *dst = static_cast<uint8_t *>(staging.mapped);
     for (uint32_t y = 0; y < S; ++y)
     {
-        const float v = (static_cast<float>(y) + 0.5f) / static_cast<float>(S) * static_cast<float>(kCells);
-        const int iy0 = static_cast<int>(std::floor(v));
-        const float fy = v - static_cast<float>(iy0);
-        const int cy0 = ((iy0 % kCells) + kCells) % kCells;
-        const int cy1 = (cy0 + 1) % kCells;
-        const float uy = fy * fy * (3.0f - 2.0f * fy);
-        const float duy = 6.0f * fy * (1.0f - fy);
-
+        const float v01 = (static_cast<float>(y) + 0.5f) / static_cast<float>(S);
         for (uint32_t x = 0; x < S; ++x)
         {
-            const float u = (static_cast<float>(x) + 0.5f) / static_cast<float>(S) * static_cast<float>(kCells);
-            const int ix0 = static_cast<int>(std::floor(u));
-            const float fx = u - static_cast<float>(ix0);
-            const int cx0 = ((ix0 % kCells) + kCells) % kCells;
-            const int cx1 = (cx0 + 1) % kCells;
-            const float ux = fx * fx * (3.0f - 2.0f * fx);
-            const float dux = 6.0f * fx * (1.0f - fx);
-
-            const float a = grid[cy0 * kCells + cx0];
-            const float b = grid[cy0 * kCells + cx1];
-            const float c = grid[cy1 * kCells + cx0];
-            const float d = grid[cy1 * kCells + cx1];
-            const float k1 = b - a;
-            const float k2 = c - a;
-            const float k3 = a - b - c + d;
-            const float gx = dux * (k1 + k3 * uy);
-            const float gy = duy * (k2 + k3 * ux);
+            const float u01 = (static_cast<float>(x) + 0.5f) / static_cast<float>(S);
+            float gx0, gy0, gx1, gy1, gx2, gy2;
+            perlinOctaveGrad(u01, v01, 8, 0x27d4eb2du, gx0, gy0);
+            perlinOctaveGrad(u01, v01, 16, 0x9e3779b9u, gx1, gy1);
+            perlinOctaveGrad(u01, v01, 32, 0x7f4a7c15u, gx2, gy2);
+            const float gx = gx0 * 0.55f + gx1 * 0.30f + gx2 * 0.15f;
+            const float gy = gy0 * 0.55f + gy1 * 0.30f + gy2 * 0.15f;
 
             const size_t idx = (static_cast<size_t>(y) * S + x) * 2u;
             dst[idx + 0u] = static_cast<uint8_t>(std::clamp(std::lround((0.5f + gx / 3.0f) * 255.0f), 0l, 255l));
@@ -1466,6 +1483,7 @@ void waterDestroy()
     if (s_water.waveView != VK_NULL_HANDLE) vkDestroyImageView(s_vk.device, s_water.waveView, nullptr);
     if (s_water.waveImg != VK_NULL_HANDLE) vkDestroyImage(s_vk.device, s_water.waveImg, nullptr);
     if (s_water.waveMem != VK_NULL_HANDLE) vkFreeMemory(s_vk.device, s_water.waveMem, nullptr);
+    if (s_water.anisoRepeatSampler != VK_NULL_HANDLE) vkDestroySampler(s_vk.device, s_water.anisoRepeatSampler, nullptr);
     s_water = RdWaterVkState{};
 }
 
@@ -1766,11 +1784,39 @@ void waterDraw(const RdEnhanceFrame &frame, bool useMsaa) // FEAT-WATER2
     su.waterParam2[1] = settings.water.runup;
     su.waterParam2[2] = settings.water.rhythm;
     su.waterParam2[3] = settings.water.wet;
+    su.waterParam3[0] = settings.water.caustics; // FEAT-WATER4
+    su.waterParam3[1] = settings.water.reflect;
     if (s_water.surfUbos[s_vk.curFrame].mapped)
         std::memcpy(s_water.surfUbos[s_vk.curFrame].mapped, &su, sizeof(su));
 
-    const VkSampler sparkleSampler = getOrCreateSampler(SamplerKey{rdgfx::TextureFilter::MipLinear, rdgfx::TextureFilter::Linear,
-                                                                   rdgfx::TextureWrap::Repeat, rdgfx::TextureWrap::Repeat}); // FEAT-WATER2b
+    if (s_water.anisoRepeatSampler == VK_NULL_HANDLE) // FEAT-WATER4b
+    {
+        VkPhysicalDeviceFeatures feats{};
+        VkPhysicalDeviceProperties props{};
+        if (s_vk.physicalDevice != VK_NULL_HANDLE)
+        {
+            vkGetPhysicalDeviceFeatures(s_vk.physicalDevice, &feats);
+            vkGetPhysicalDeviceProperties(s_vk.physicalDevice, &props);
+        }
+        VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+        sci.magFilter = VK_FILTER_LINEAR;
+        sci.minFilter = VK_FILTER_LINEAR;
+        sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+        sci.addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+        sci.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+        sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+        sci.maxLod = 16.0f;
+        if (feats.samplerAnisotropy == VK_TRUE && props.limits.maxSamplerAnisotropy > 1.0f)
+        {
+            sci.anisotropyEnable = VK_TRUE;
+            sci.maxAnisotropy = std::min(8.0f, props.limits.maxSamplerAnisotropy);
+        }
+        vkCreateSampler(s_vk.device, &sci, nullptr, &s_water.anisoRepeatSampler);
+    }
+    const VkSampler sparkleSampler = (s_water.anisoRepeatSampler != VK_NULL_HANDLE)
+                                         ? s_water.anisoRepeatSampler
+                                         : getOrCreateSampler(SamplerKey{rdgfx::TextureFilter::MipLinear, rdgfx::TextureFilter::Linear,
+                                                                         rdgfx::TextureWrap::Repeat, rdgfx::TextureWrap::Repeat}); // FEAT-WATER2b FEAT-WATER4b
     const VkDescriptorBufferInfo surfUboInfo{s_water.surfUbos[s_vk.curFrame].buffer, 0, sizeof(WaterSurfUniforms)};
     const VkDescriptorImageInfo scColImg{linear, s_enh.copyView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     const VkDescriptorImageInfo scDepImg{nearest, s_water.sceneDepthView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};

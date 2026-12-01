@@ -221,6 +221,8 @@ static const FieldAccessor kFields[] = {
     SETTING_FIELD("water.runup", ValueType::Float, water.runup), // FEAT-WATER3
     SETTING_FIELD("water.rhythm", ValueType::Float, water.rhythm), // FEAT-WATER3
     SETTING_FIELD("water.wet", ValueType::Float, water.wet), // FEAT-WATER3
+    SETTING_FIELD("water.caustics", ValueType::Float, water.caustics), // FEAT-WATER4
+    SETTING_FIELD("water.reflect", ValueType::Float, water.reflect), // FEAT-WATER4
 };
 
 #undef SETTING_FIELD

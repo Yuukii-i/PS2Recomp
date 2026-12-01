@@ -227,6 +227,8 @@ struct RdEnhanceSettings {
         float runup = 2.0f; // FEAT-WATER3 FEAT-WATER3d
         float rhythm = 6.0f; // FEAT-WATER3
         float wet = 0.5f; // FEAT-WATER3
+        float caustics = 1.0f; // FEAT-WATER4
+        float reflect = 0.7f; // FEAT-WATER4
     } water;
 
     float sunDir[3] = {0.0f, 1.0f, 0.0f};

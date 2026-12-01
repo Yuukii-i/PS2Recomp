@@ -16,6 +16,7 @@ layout(std140, set = 0, binding = 0) uniform WaterSurfUniforms {
     vec4 uWaterParam;   // x = waterY, y = clarity, z = waves, w = sparkle
     vec4 uWaterExtra;   // x = time (s), y = keepFoam (0/1), z = debugShore (0/1), w = foamwidth // FEAT-WATER3c
     vec4 uWaterParam2;  // x = foamamount, y = runup, z = rhythm, w = wet // FEAT-WATER3
+    vec4 uWaterParam3;  // x = caustics, y = reflect // FEAT-WATER4
 };
 
 layout(set = 0, binding = 1) uniform sampler2D uSceneColor;
@@ -102,6 +103,82 @@ bool worldAtUv(vec2 uv, out vec3 outWorld, out float outDist)
         return false;
     }
     return true;
+}
+
+float sampleSeabedY(vec2 xz, out bool inBounds) // FEAT-WATER4
+{
+    vec2 uv = (xz - uSeabedBounds.xy) / max(uSeabedBounds.zw, vec2(1.0));
+    inBounds = all(greaterThanEqual(uv, vec2(0.0))) && all(lessThanEqual(uv, vec2(1.0)));
+    if (inBounds)
+        return sampleBilinearR32(uSeabed, uv);
+    return -1000.0;
+}
+
+vec3 traceReflection(vec3 hitPos, vec3 R, float waterY, vec2 uvMin, vec2 uvMax, vec3 skyFallback) // FEAT-WATER4
+{
+    float baseDist = max(dot(uCamRowW, vec4(hitPos, 1.0)), 10.0);
+    float stepLen = clamp(baseDist * 0.04, 2.5, 22.0);
+    float tPrev = 0.0;
+    float t = stepLen;
+    vec2 hitUv = vec2(0.0);
+    bool hit = false;
+    for (int i = 0; i < 16; ++i)
+    {
+        vec3 sp = hitPos + R * t;
+        vec4 clip = uClipFromWorld * vec4(sp, 1.0);
+        if (clip.w <= 1e-4)
+            break;
+        vec2 ndc = clip.xy / clip.w;
+        vec2 uv = ((ndc * 0.5 + 0.5) * uViewport.zw + uViewport.xy) * uTarget.zw;
+        if (uv.x < uvMin.x || uv.x > uvMax.x || uv.y < uvMin.y || uv.y > uvMax.y)
+            break;
+        vec3 scW;
+        float scD;
+        if (worldAtUv(uv, scW, scD))
+        {
+            float rayD = dot(uCamRowW, vec4(sp, 1.0));
+            if (rayD > scD && (rayD - scD) < stepLen * 2.5 && scW.y > waterY - 0.5)
+            {
+                hit = true;
+                hitUv = uv;
+                break;
+            }
+        }
+        tPrev = t;
+        stepLen *= 1.15;
+        t += stepLen;
+    }
+    if (!hit)
+        return skyFallback;
+
+    float tLo = tPrev;
+    float tHi = t;
+    for (int j = 0; j < 4; ++j)
+    {
+        float tMid = 0.5 * (tLo + tHi);
+        vec3 sp = hitPos + R * tMid;
+        vec4 clip = uClipFromWorld * vec4(sp, 1.0);
+        if (clip.w <= 1e-4)
+            break;
+        vec2 ndc = clip.xy / clip.w;
+        vec2 uv = ((ndc * 0.5 + 0.5) * uViewport.zw + uViewport.xy) * uTarget.zw;
+        vec3 scW;
+        float scD;
+        float rayD = dot(uCamRowW, vec4(sp, 1.0));
+        if (worldAtUv(uv, scW, scD) && rayD > scD)
+        {
+            tHi = tMid;
+            hitUv = uv;
+        }
+        else
+        {
+            tLo = tMid;
+        }
+    }
+    vec2 edgeD = min(hitUv - uvMin, uvMax - hitUv) / max(uvMax - uvMin, vec2(1e-4));
+    float edgeFade = smoothstep(0.0, 0.08, min(edgeD.x, edgeD.y));
+    vec3 ssrCol = texture(uSceneColor, clamp(hitUv, uvMin, uvMax)).rgb;
+    return mix(skyFallback, ssrCol, edgeFade);
 }
 
 void main()
@@ -239,36 +316,39 @@ void main()
         discard;
     gl_FragDepth = clamp(clipHit.z / clipHit.w, 0.0, 1.0);
 
-    // Water depth & seabed slope from seabed height map (and closer scene geometry if any)
-    vec2 sbUv = (hitPos.xz - uSeabedBounds.xy) / max(uSeabedBounds.zw, vec2(1.0));
+    // Water depth from seabed height map (and closer scene geometry if any)
+    bool inSbBounds = false;
+    float sbY = sampleSeabedY(hitPos.xz, inSbBounds);
     float waterDepth = 500.0;
-    float slope = 0.25;
-    if (all(greaterThanEqual(sbUv, vec2(0.0))) && all(lessThanEqual(sbUv, vec2(1.0))))
-    {
-        float sbY = sampleBilinearR32(uSeabed, sbUv);
-        float mapDepth = max(waterY - sbY, 0.0);
-        waterDepth = mix(500.0, mapDepth, mapEdgeBlend(hitPos.xz));
-        vec2 duv = 2.0 / vec2(textureSize(uSeabed, 0)); // FEAT-WATER3e: >= 2 texel finite difference
-        vec2 dw = max(uSeabedBounds.zw * duv, vec2(1e-4));
-        float sbL = sampleBilinearR32(uSeabed, sbUv - vec2(duv.x, 0.0));
-        float sbR = sampleBilinearR32(uSeabed, sbUv + vec2(duv.x, 0.0));
-        float sbD = sampleBilinearR32(uSeabed, sbUv - vec2(0.0, duv.y));
-        float sbU = sampleBilinearR32(uSeabed, sbUv + vec2(0.0, duv.y));
-        slope = length(vec2((sbR - sbL) / (2.0 * dw.x), (sbU - sbD) / (2.0 * dw.y)));
-    }
+    if (inSbBounds)
+        waterDepth = mix(500.0, max(waterY - sbY, 0.0), mapEdgeBlend(hitPos.xz));
     if (hasScene)
         waterDepth = min(waterDepth, max(waterY - sceneWorld.y, 0.0));
 
-    // FEAT-WATER2c FEAT-WATER3d: multi-layer scrolling wave normals (calm from coast + camera distance, not depth)
+    // FEAT-WATER4 FEAT-WATER4b: fine ripples fade early by footprint; long non-harmonic swells carry to horizon
     float shoreD = sampleShoreDist(hitPos.xz);
     const mat2 rot27 = mat2(0.89101, 0.45399, -0.45399, 0.89101);
     const mat2 rotN34 = mat2(0.82904, -0.55919, 0.55919, 0.82904);
-    vec2 g1 = sampleWaveGrad(hitPos.xz * 0.0020 + vec2(time * 0.0219, time * 0.0138));
-    vec2 g2 = transpose(rot27) * sampleWaveGrad((rot27 * hitPos.xz) * 0.0047 - vec2(time * 0.0175, -time * 0.0256));
-    vec2 g3 = transpose(rotN34) * sampleWaveGrad((rotN34 * hitPos.xz) * 0.0100 + vec2(-time * 0.0119, time * 0.0194));
-    vec2 waveGrad = g1 * 0.55 + g2 * 0.30 + g3 * 0.15;
+    const mat2 rot19 = mat2(0.94552, 0.32557, -0.32557, 0.94552);
+    const mat2 rotN43 = mat2(0.73135, -0.68200, 0.68200, 0.73135);
+    const mat2 rot67 = mat2(0.39073, 0.92050, -0.92050, 0.39073);
+
+    vec2 g1 = sampleWaveGrad(hitPos.xz * 0.0050 + vec2(time * 0.028, time * 0.018));
+    vec2 g2 = transpose(rot27) * sampleWaveGrad((rot27 * hitPos.xz) * 0.0115 - vec2(time * 0.022, -time * 0.032));
+    vec2 g3 = transpose(rotN34) * sampleWaveGrad((rotN34 * hitPos.xz) * 0.0240 + vec2(-time * 0.016, time * 0.024));
+    vec2 fineGrad = g1 * 0.50 + g2 * 0.32 + g3 * 0.18;
+
+    vec2 s1 = transpose(rot19) * sampleWaveGrad((rot19 * hitPos.xz) * 0.00073 + vec2(time * 0.008, time * 0.005));
+    vec2 s2 = transpose(rotN43) * sampleWaveGrad((rotN43 * hitPos.xz) * 0.00040 - vec2(time * 0.006, -time * 0.007));
+    vec2 s3 = transpose(rot67) * sampleWaveGrad((rot67 * hitPos.xz) * 0.00021 + vec2(-time * 0.004, time * 0.006));
+    vec2 swellGrad = s1 * 0.45 + s2 * 0.35 + s3 * 0.20;
+
     float calm = mix(0.4, 1.0, smoothstep(0.0, 150.0, shoreD)) * mix(0.55, 1.0, smoothstep(30.0, 320.0, waterDist));
-    float waveAmp = uWaterParam.z * 0.22 * calm;
+    float foot = length(fwidth(hitPos.xz));
+    float fineFootFade = 1.0 - smoothstep(0.6, 3.2, foot);
+    float swellFootFade = 1.0 - smoothstep(18.0, 90.0, foot);
+    vec2 waveGrad = fineGrad * fineFootFade + swellGrad * (0.55 * swellFootFade);
+    float waveAmp = uWaterParam.z * 0.14 * calm;
     vec3 N = normalize(vec3(waveGrad.x * waveAmp, 1.0, waveGrad.y * waveAmp));
 
     // Clear shallows refraction (reject samples above water, e.g. characters)
@@ -279,71 +359,77 @@ void main()
     vec2 refrUv = clamp(baseUv + N.xz * (0.018 * shallowMask + 0.004), uvMin, uvMax);
     vec3 refrWorld;
     float refrDist;
-    if (worldAtUv(refrUv, refrWorld, refrDist) && refrWorld.y > waterY + 0.5)
+    bool hasRefrScene = worldAtUv(refrUv, refrWorld, refrDist);
+    if (hasRefrScene && refrWorld.y > waterY + 0.5)
+    {
         refrUv = baseUv;
+        hasRefrScene = hasScene;
+        refrWorld = sceneWorld;
+    }
     vec3 refrCol = texture(uSceneColor, refrUv).rgb;
 
-    // FEAT-WATER3d: continuous colour by BOTH depth and coast distance (no step at rocks, >= 0.45 opacity)
+    // FEAT-WATER4: floor darkening/warming + floor caustics (only at seabed height) + Beer-Lambert absorption
+    vec3 floorCol = refrCol * vec3(0.80, 0.76, 0.68);
+    if (hasRefrScene && refrWorld.y <= waterY)
+    {
+        bool rInSb = false;
+        float rSbY = sampleSeabedY(refrWorld.xz, rInSb);
+        if (rInSb && abs(refrWorld.y - rSbY) < 2.5)
+        {
+            const mat2 rot38 = mat2(0.78801, 0.61566, -0.61566, 0.78801);
+            vec2 cUv = refrWorld.xz * 0.0055;
+            float c1 = texture(uSparkleNet, cUv + vec2(time * 0.014, time * 0.009)).r;
+            float c2 = texture(uSparkleNet, (rot38 * cUv) * 1.37 - vec2(time * 0.011, -time * 0.013)).r;
+            float causticNet = min(c1, c2);
+            float cDepthFade = smoothstep(0.15, 1.2, waterDepth) * (1.0 - smoothstep(6.0, 28.0, waterDepth));
+            float cDistFade = 1.0 - smoothstep(180.0, 750.0, waterDist);
+            floorCol += vec3(1.0, 0.96, 0.85) * (causticNet * cDepthFade * cDistFade * uWaterParam3.x * 0.85);
+        }
+    }
+
     float clarity = clamp(uWaterParam.y, 0.0, 1.0);
-    float effDepth = waterDepth + shoreD * 0.22;
-    float depthT = 1.0 - exp(-effDepth * mix(0.065, 0.016, clarity));
-    vec3 waterCol = mix(uShallow.rgb, uDeep.rgb, clamp(depthT, 0.0, 1.0));
-    float opacity = clamp(mix(0.45, 0.96, depthT) + (1.0 - clarity) * 0.28, 0.45, 0.98);
-    vec3 bodyCol = mix(refrCol, waterCol, opacity);
+    float path = waterDepth / clamp(abs(rd.y), 0.25, 1.0);
+    vec3 kAbsorb = vec3(0.16, 0.045, 0.024) * mix(1.9, 0.45, clarity);
+    vec3 transmit = exp(-kAbsorb * path);
+    float scatterT = 1.0 - exp(-waterDepth * 0.065);
+    vec3 scatter = mix(uShallow.rgb, uDeep.rgb, clamp(scatterT, 0.0, 1.0));
+    vec3 bodyCol = floorCol * transmit + scatter * (vec3(1.0) - transmit);
 
-    // FEAT-WATER2b/2c/3d: sparkle net (same strength inside/outside rocks, fade by camera dist, slightly weaker deep)
-    vec2 baseNetUv = hitPos.xz * 0.0038 + waveGrad * (0.028 * uWaterParam.z);
-    const mat2 rot38 = mat2(0.78801, 0.61566, -0.61566, 0.78801);
-    float net1 = texture(uSparkleNet, baseNetUv + vec2(time * 0.014, time * 0.009)).r;
-    float net2 = texture(uSparkleNet, (rot38 * baseNetUv) * 1.43 - vec2(time * 0.011, -time * 0.013)).r;
-    float net = max(net1, net2) * 0.7 + min(net1, net2) * 0.5;
-    float netDistFade = 1.0 - smoothstep(250.0, 1400.0, waterDist);
-    float netDepth = (1.0 - 0.35 * smoothstep(30.0, 120.0, waterDepth)) * netDistFade;
-    bodyCol = mix(bodyCol, vec3(0.9, 0.98, 1.0), clamp(net * netDepth * uWaterParam.w * 0.45, 0.0, 0.6));
-    bodyCol += vec3(0.03, 0.05, 0.06) * clamp(waveGrad.x + waveGrad.y, -1.0, 1.0) * (1.0 - smoothstep(0.0, 25.0, waterDepth));
-
-    // Fresnel sky reflection
+    // FEAT-WATER4: screen-space reflections + horizon-blended sky fallback + Schlick Fresnel
+    vec3 R = reflect(rd, N);
+    R.y = max(R.y, 0.01);
+    R = normalize(R);
+    vec3 skyFallback = mix(uSkyCol.rgb, mix(uSkyCol.rgb, vec3(0.92, 0.96, 1.0), 0.55), pow(1.0 - clamp(R.y, 0.0, 1.0), 2.5));
+    vec3 reflCol = traceReflection(hitPos, R, waterY, uvMin, uvMax, skyFallback);
     float ndotv = clamp(dot(N, -rd), 0.0, 1.0);
-    float fresnel = 0.04 + 0.96 * pow(1.0 - ndotv, 4.0);
-    bodyCol = mix(bodyCol, uSkyCol.rgb, fresnel * 0.72);
+    float fresnel = min(0.02 + 0.98 * pow(1.0 - ndotv, 5.0), 0.85) * clamp(uWaterParam3.y, 0.0, 1.0);
+    bodyCol = mix(bodyCol, reflCol, fresnel);
 
-    // FEAT-WATER3c/3d: thin Sunshine foam line + subtle narrow outer turquoise shade + thinner second following line
-    float edgeDist = waterDepth / max(slope, 0.03);
-    float lineDist = min(edgeDist, shoreD + 0.35 * waterDepth);
-    float W = max(uWaterExtra.w, 0.5);
-    float waveOff = sampleWaveGrad(hitPos.xz * 0.0045 + vec2(time * 0.025, -time * 0.018)).x * (0.40 * W);
-    float dLine = lineDist + waveOff;
-    float fw = max(fwidth(dLine), 0.05);
-    float lace = texture(uSparkleNet, hitPos.xz * 0.0075 + waveGrad * 0.02).r;
-    float mainLine = smoothstep(0.0, fw, dLine) * (1.0 - smoothstep(W - fw, W + fw, dLine)) *
-                     0.95 * mix(0.70, 1.0, smoothstep(0.15, 0.45, lace)) * smoothstep(0.0, 0.12, waterDepth);
+    // FEAT-WATER4b: large soft wind patches (wavelength ~1000+) of tint/roughness
+    vec2 windSample = sampleWaveGrad(hitPos.xz * 0.00009 + vec2(time * 0.001, -time * 0.0007));
+    float windFactor = clamp(0.5 + 0.5 * windSample.x, 0.0, 1.0);
+    bodyCol *= mix(0.92, 1.06, windFactor);
 
-    float outerShade = smoothstep(W * 0.8, W * 1.4, dLine) * (1.0 - smoothstep(W * 1.4, W * 2.8, dLine));
-    bodyCol = mix(bodyCol, uShallow.rgb * vec3(0.65, 0.92, 0.95), outerShade * 0.28);
-
-    float line2Center = mix(3.5 * W, 1.8 * W, p0);
-    float line2W = W * 0.55;
-    float line2 = (1.0 - smoothstep(line2W - fw, line2W + fw, abs(dLine - line2Center))) *
-                  sin(3.14159265 * p0) * 0.42 * mix(0.5, 1.0, lace);
-    float shoreFoam = clamp(max(mainLine, line2) * uWaterParam2.x, 0.0, 1.0);
-
-    // Far horizon fade, and clamp below bloom threshold
-    float farFade = smoothstep(1500.0, 8000.0, waterDist);
-    bodyCol = mix(bodyCol, uSkyCol.rgb, farFade);
-    bodyCol = min(bodyCol, vec3(0.92)); // FEAT-WATER2b: keep below bloom threshold except sun glitter
-
+    // FEAT-WATER4 FEAT-WATER4b: soft broad sun-glint path + sparse small glints (below bloom threshold)
     if (uSunDir.w > 0.5)
     {
         vec3 H = normalize(normalize(uSunDir.xyz) - rd);
-        float glitter = pow(max(dot(N, H), 0.0), 180.0) * 1.6;
-        bodyCol += vec3(1.0, 0.98, 0.9) * glitter * (0.4 + 0.6 * uWaterParam.w);
+        float ndoth = max(dot(N, H), 0.0);
+        float broadPath = pow(ndoth, 28.0) * 0.22 * mix(0.65, 1.25, windFactor);
+        float smallGlint = pow(ndoth, 260.0) * 0.85 * fineFootFade;
+        bodyCol += vec3(1.0, 0.98, 0.9) * (broadPath + smallGlint) * (0.4 + 0.6 * uWaterParam.w);
     }
 
-    float edgeAlpha = smoothstep(0.0, 0.8, waterDepth); // FEAT-WATER3d: short edge fade + 0.45 turquoise tint at depth 0
+    // Smooth gradient toward the horizon
+    float farFade = smoothstep(900.0, 6500.0, waterDist);
+    bodyCol = mix(bodyCol, skyFallback, farFade);
+
+    // FEAT-WATER4: thin soft pale edge along coast distance map (moving shore comes in W5)
+    float shoreFoam = (1.0 - smoothstep(0.5, 2.2, shoreD)) * smoothstep(0.0, 0.12, waterDepth) * 0.65 * clamp(uWaterParam2.x, 0.0, 2.0);
+    float edgeAlpha = smoothstep(0.0, 0.4, waterDepth);
     vec3 sharpScene = texture(uSceneColor, baseUv).rgb;
-    vec3 edgeBase = mix(sharpScene, uShallow.rgb, 0.45);
-    vec3 waterSurface = mix(edgeBase, bodyCol, edgeAlpha);
-    vec3 finalCol = mix(waterSurface, vec3(0.92), shoreFoam); // FEAT-WATER3b: apply foam after edgeAlpha
+    vec3 waterSurface = mix(sharpScene, bodyCol, edgeAlpha);
+    vec3 finalCol = min(mix(waterSurface, vec3(0.92), shoreFoam), vec3(0.94));
     if (debugShore)
     {
         float cMod = fract(shoreD / 10.0);
