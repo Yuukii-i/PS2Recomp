@@ -318,3 +318,5 @@ void ps2xPerfHudSetGrassBlades(int n); // FEAT-GRASS
 bool ps2xShowOurSun(); // FEAT-OURSUN
 void ps2xSetShowOurSun(bool on); // FEAT-OURSUN
 void ps2xToggleShowOurSun(); // FEAT-OURSUN
+bool ps2xHideGameWater(); // FEAT-WATER1
+void ps2xSetHideGameWater(bool on); // FEAT-WATER1

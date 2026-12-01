@@ -871,6 +871,7 @@ void enhanceDestroyTargets(); // FEAT-ENH1 (rd_enhance_vk.inc)
 void sceneryDestroy(); // FEAT-SCN2 (rd_scenery_vk.inc)
 void reliefDestroy(); // FEAT-RELIEF (rd_relief_vk.inc)
 void dofDestroy(); // FEAT-DOF1 (rd_dof_vk.inc)
+void waterDestroy(); // FEAT-WATER1 (rd_water_vk.inc)
 void enhanceVerifyCollect(uint32_t frameIdx); // PROBE-ENH1
 
 enum PerfTsSlot // FEAT-PERFHUD
@@ -1193,6 +1194,7 @@ void destroyTargets()
     sceneryDestroy(); // FEAT-SCN2
     reliefDestroy(); // FEAT-RELIEF
     dofDestroy(); // FEAT-DOF1
+    waterDestroy(); // FEAT-WATER1
     if (s_vk.colorView != VK_NULL_HANDLE)
     {
         vkDestroyImageView(s_vk.device, s_vk.colorView, nullptr);
@@ -4456,11 +4458,13 @@ VkImageView reliefView(); // FEAT-RELIEF
 VkImageView reliefGeoView(); // FEAT-RELIEF2
 void reliefDraw(const RdEnhanceFrame &frame, bool needed, float depth, float distance, float smooth, float flat); // FEAT-RELIEF FEAT-RELIEF2b FEAT-RELIEF2d
 void dofDraw(const RdEnhanceFrame &frame, bool useMsaa, bool debugFocus); // FEAT-DOF1
+void waterDrawDebug(const RdEnhanceFrame &frame, bool useMsaa); // FEAT-WATER1
 } // namespace // FIX-SCN3
 #include "rd_enhance_vk.inc" // FEAT-ENH1
 #include "rd_scenery_vk.inc" // FEAT-SCN2
 #include "rd_relief_vk.inc" // FEAT-RELIEF
 #include "rd_dof_vk.inc" // FEAT-DOF1
+#include "rd_water_vk.inc" // FEAT-WATER1
 
 } // namespace rdgfx_vk
 

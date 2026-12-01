@@ -286,22 +286,93 @@ void workerLoop() {
 
 } // namespace
 
+// FEAT-WATER1 FEAT-WATER1b: runtime test switch to hide game water by moving matrix translation Y (record+0x84) to -100000
+namespace {
+constexpr float kWaterHiddenTy = -100000.0f;
+struct WaterTransBackup {
+    uint32_t record = 0;
+    std::string name;
+    float origTy = 0.0f;
+};
+std::atomic<bool> s_hideGameWater{false};
+std::mutex s_waterPatchMutex;
+std::vector<WaterTransBackup> s_waterPatched;
+
+bool waterRecordNameMatches(const uint8_t *rdram, uint32_t record, const std::string &expected) {
+    if (record > kPs2RamSize || kPs2RamSize - record < 0x100u || expected.empty()) return false;
+    const char *raw = reinterpret_cast<const char *>(rdram + record);
+    const size_t n = expected.size();
+    for (size_t i = 0; i < n; ++i) {
+        if (raw[i] != expected[i]) return false;
+    }
+    return raw[n] == '\0';
+}
+
+void restoreWaterFlags(uint8_t *rwRdram) {
+    std::lock_guard<std::mutex> lock(s_waterPatchMutex);
+    if (rwRdram) {
+        for (const WaterTransBackup &wb : s_waterPatched) {
+            if (waterRecordNameMatches(rwRdram, wb.record, wb.name)) {
+                std::memcpy(rwRdram + wb.record + 0x84u, &wb.origTy, sizeof(float));
+            }
+        }
+    }
+    s_waterPatched.clear();
+}
+} // namespace
+
+bool ps2xHideGameWater() { // FEAT-WATER1
+    return s_hideGameWater.load(std::memory_order_acquire);
+}
+
+void ps2xSetHideGameWater(bool on) { // FEAT-WATER1
+    s_hideGameWater.store(on, std::memory_order_release);
+}
+
 void ps2xSceneryTick(const uint8_t *rdram) {
     if (!rdram) return;
     s_rdram.store(rdram, std::memory_order_release);
 
     std::shared_ptr<const RdScenery> curPub; // FEAT-SCN8
     const std::string stage = readStageName(rdram); // FEAT-SCN2
+    bool stageChanged = false;
     {
         std::lock_guard<std::mutex> lock(s_pubMutex);
         if (stage != s_liveStage) {
             s_liveStage = stage;
             s_stageSeq.fetch_add(1u, std::memory_order_release);
+            stageChanged = true;
         }
         if (s_published && stage != s_publishedStage) {
             dropPublishedLocked();
+            stageChanged = true;
         }
         curPub = s_published; // FEAT-SCN8
+    }
+
+    uint8_t *rwRdram = const_cast<uint8_t *>(rdram); // FEAT-WATER1 FEAT-WATER1b
+    const bool enhanceOn = ps2xEnhanceOn();
+    if (stageChanged || !enhanceOn || !s_hideGameWater.load(std::memory_order_acquire) || !curPub) {
+        restoreWaterFlags(rwRdram);
+    } else if (!curPub->water.empty()) {
+        std::lock_guard<std::mutex> lock(s_waterPatchMutex);
+        for (const RdWaterPiece &wp : curPub->water) {
+            if (!waterRecordNameMatches(rdram, wp.piece.record, wp.name)) continue;
+            bool tracked = false;
+            for (const WaterTransBackup &wb : s_waterPatched) {
+                if (wb.record == wp.piece.record) {
+                    tracked = true;
+                    break;
+                }
+            }
+            if (!tracked) {
+                float curTy = 0.0f;
+                std::memcpy(&curTy, rwRdram + wp.piece.record + 0x84u, sizeof(float));
+                const float origTy = (curTy < -50000.0f) ? (curTy + 100000.0f) : curTy;
+                s_waterPatched.push_back(WaterTransBackup{wp.piece.record, wp.name, origTy});
+            }
+            std::memcpy(rwRdram + wp.piece.record + 0x84u, &kWaterHiddenTy, sizeof(float));
+        }
     }
 
     if (!curPub || !ps2xEnhanceOn()) { // FEAT-SCN8
@@ -362,6 +433,7 @@ std::shared_ptr<const RdScenery> ps2xSceneryCurrent(uint64_t &generation) {
 }
 
 void ps2xSceneryShutdown() {
+    restoreWaterFlags(const_cast<uint8_t *>(s_rdram.load(std::memory_order_acquire))); // FEAT-WATER1
     std::thread toJoin;
     {
         std::lock_guard<std::mutex> lock(s_ctrlMutex);

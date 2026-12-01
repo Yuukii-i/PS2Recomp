@@ -133,6 +133,31 @@ bool hasWaterName(const uint8_t *rdram, size_t size, uint32_t namePtr) { // FIX-
     return false;
 }
 
+bool isWaterRecordName(const std::string &name) { // FEAT-WATER1
+    if (name.empty()) return false;
+    std::string s;
+    s.reserve(name.size());
+    for (char ch : name) {
+        const unsigned char u = static_cast<unsigned char>(ch);
+        s.push_back((u >= 'A' && u <= 'Z') ? static_cast<char>(u + ('a' - 'A')) : ch);
+    }
+    for (size_t pos = s.find("_sea"); pos != std::string::npos; pos = s.find("_sea", pos + 4u)) {
+        if (pos + 4u < s.size() && s[pos + 4u] >= '0' && s[pos + 4u] <= '9') {
+            return true;
+        }
+    }
+    if (s.find("nami") != std::string::npos) return true;
+    auto hasWholeToken = [&](const char *tok, size_t tokLen) {
+        for (size_t pos = s.find(tok); pos != std::string::npos; pos = s.find(tok, pos + tokLen)) {
+            const bool okBefore = (pos == 0u) || !(s[pos - 1u] >= 'a' && s[pos - 1u] <= 'z') && !(s[pos - 1u] >= '0' && s[pos - 1u] <= '9');
+            const bool okAfter = (pos + tokLen == s.size()) || !(s[pos + tokLen] >= 'a' && s[pos + tokLen] <= 'z');
+            if (okBefore && okAfter) return true;
+        }
+        return false;
+    };
+    return hasWholeToken("suimen", 6u) || hasWholeToken("umi", 3u);
+}
+
 void walkTree(const uint8_t *rdram, size_t size, uint32_t node, uint32_t depth,
               std::unordered_set<uint32_t> &seen, std::vector<BatchEntry> &batches,
               bool &hasSkinned, uint32_t &matCount, uint32_t &kageMatCount, uint32_t &waterMatCount,
@@ -1042,7 +1067,10 @@ bool rdSceneryDecode(const uint8_t *rdram, size_t size, RdScenery &out) {
             }
             continue;
         }
-        if (flag32 != 1u || !std::isfinite(radius) || radius > 2000.0f) continue; // FEAT-SCN8
+        const std::string recName = readTexName(rdram, size, b, 32u); // FEAT-WATER1
+        const bool isWaterRec = isWaterRecordName(recName); // FEAT-WATER1
+        if (flag32 != 1u || !std::isfinite(radius) || (!isWaterRec && radius > 2000.0f)) continue; // FEAT-SCN8 FEAT-WATER1
+        const bool keepPiece = (radius <= 2000.0f); // FEAT-WATER1: keep existing pieces list unchanged
 
         float W[4][4]{};
         bool matOk = true;
@@ -1056,6 +1084,8 @@ bool rdSceneryDecode(const uint8_t *rdram, size_t size, RdScenery &out) {
             if (!matOk) break;
         }
         if (!matOk) continue;
+        if (isWaterRec && W[3][1] < -50000.0f) // FEAT-WATER1b: restore real Y if hidden in RAM
+            W[3][1] += 100000.0f;
 
         if (matCount > 0u && kageMatCount == matCount) { // FIX-SCN6: pure shadow overlay
             if (std::find(out.shadowModels.begin(), out.shadowModels.end(), firstModel) == out.shadowModels.end()) {
@@ -1101,7 +1131,7 @@ bool rdSceneryDecode(const uint8_t *rdram, size_t size, RdScenery &out) {
             for (const Tri &t : tris) {
                 if (t.a >= 80u || t.b >= 80u || t.c >= 80u) continue;
                 if (!vu.valid[0x1DCu + t.a] || !vu.valid[0x1DCu + t.b] || !vu.valid[0x1DCu + t.c]) continue;
-                if (totalTriangles >= kMaxTotalTriangles) break;
+                if (keepPiece && totalTriangles >= kMaxTotalTriangles) break;
 
                 const uint16_t idx[3] = {t.a, t.b, t.c};
                 for (int k = 0; k < 3; ++k) {
@@ -1122,9 +1152,9 @@ bool rdSceneryDecode(const uint8_t *rdram, size_t size, RdScenery &out) {
                     piece.uvs.push_back(t.hasUv ? t.uv[k] : 0.0f);
                 }
                 triMatIdx.push_back(t.hasUv ? batchMatIdx : -1); // FEAT-GRASSTEX2
-                totalTriangles++;
+                if (keepPiece) totalTriangles++;
             }
-            if (totalTriangles >= kMaxTotalTriangles) break;
+            if (keepPiece && totalTriangles >= kMaxTotalTriangles) break;
         }
 
         if (!piece.indices.empty()) {
@@ -1165,26 +1195,35 @@ bool rdSceneryDecode(const uint8_t *rdram, size_t size, RdScenery &out) {
                 }
             }
 
-            const size_t triCount = piece.indices.size() / 3u;
-            if (piece.noShadowCast) { // FIX-SCN19
-                out.excludedCastTriangles += triCount;
+            if (isWaterRec) { // FEAT-WATER1
+                RdWaterPiece wp;
+                wp.piece = piece;
+                wp.name = recName;
+                wp.origFlag32 = flag32;
+                out.water.push_back(std::move(wp));
             }
-            layoutH = fnv1aMix(layoutH, b);
-            layoutH = fnv1aMix(layoutH, firstModel);
-            layoutH = fnv1aMix(layoutH, triCount);
-            for (uint32_t r = 0; r < 4u; ++r) {
-                for (uint32_t c = 0; c < 4u; ++c) {
-                    uint32_t bits = 0;
-                    std::memcpy(&bits, &W[r][c], 4);
-                    matrixH = fnv1aMix(matrixH, bits);
+            if (keepPiece) {
+                const size_t triCount = piece.indices.size() / 3u;
+                if (piece.noShadowCast) { // FIX-SCN19
+                    out.excludedCastTriangles += triCount;
                 }
+                layoutH = fnv1aMix(layoutH, b);
+                layoutH = fnv1aMix(layoutH, firstModel);
+                layoutH = fnv1aMix(layoutH, triCount);
+                for (uint32_t r = 0; r < 4u; ++r) {
+                    for (uint32_t c = 0; c < 4u; ++c) {
+                        uint32_t bits = 0;
+                        std::memcpy(&bits, &W[r][c], 4);
+                        matrixH = fnv1aMix(matrixH, bits);
+                    }
+                }
+                out.pieces.push_back(std::move(piece));
             }
-            out.pieces.push_back(std::move(piece));
         }
         if (totalTriangles >= kMaxTotalTriangles) break;
     }
 
-    if (out.pieces.empty()) return false;
+    if (out.pieces.empty() && out.water.empty()) return false;
     for (uint32_t m : out.shadowModels) { // FEAT-SCN5
         layoutH = fnv1aMix(layoutH, m);
     }
@@ -1193,5 +1232,25 @@ bool rdSceneryDecode(const uint8_t *rdram, size_t size, RdScenery &out) {
     }
     out.layoutHash = layoutH;
     out.matrixHash = matrixH;
+    if (!out.water.empty()) { // FEAT-WATER1: log once per layout
+        extern void ps2xSafeLog(const char *fmt, ...);
+        static uint64_t s_loggedWaterLayout = 0u;
+        if (s_loggedWaterLayout != layoutH) {
+            s_loggedWaterLayout = layoutH;
+            for (const RdWaterPiece &wp : out.water) {
+                float yMin = 0.0f, yMax = 0.0f;
+                if (wp.piece.positions.size() >= 3u) {
+                    yMin = yMax = wp.piece.positions[1];
+                    for (size_t vi = 4u; vi < wp.piece.positions.size(); vi += 3u) {
+                        yMin = std::min(yMin, wp.piece.positions[vi]);
+                        yMax = std::max(yMax, wp.piece.positions[vi]);
+                    }
+                }
+                ps2xSafeLog("[water] name=%s record=0x%x radius=%.1f tris=%zu y=[%.2f, %.2f]\n",
+                            wp.name.c_str(), wp.piece.record, wp.piece.radius,
+                            wp.piece.indices.size() / 3u, yMin, yMax);
+            }
+        }
+    }
     return true;
 }

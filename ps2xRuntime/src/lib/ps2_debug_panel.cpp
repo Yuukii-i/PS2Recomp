@@ -2783,6 +2783,14 @@ namespace
         }
         ImGui::PopID();
 
+        if (group("Water")) // FEAT-WATER1
+        {
+            bool hideWater = ps2xHideGameWater();
+            if (ImGui::Checkbox("Hide game water##hideGameWater", &hideWater))
+                ps2xSetHideGameWater(hideWater);
+        }
+        ImGui::PopID();
+
         if (changed)
         {
             ps2xEnhanceSetSettings(s);
@@ -3182,7 +3190,7 @@ namespace
             ps2xEnhanceSetOn(enhanced);
         }
         int debugView = ps2xEnhanceDebugView(); // FEAT-ENH2
-        if (ImGui::Combo("Enhanced debug view", &debugView, "None\0Depth\0Grid\0Motion\0Scenery\0Characters\0Shadows\0Bounce light\0Relief\0Focus\0")) // FEAT-ENH2 FEAT-FSR1 FEAT-SCN2 FEAT-SCN7 FIX-SCN16 FEAT-BOUNCE FEAT-RELIEF FEAT-DOF1
+        if (ImGui::Combo("Enhanced debug view", &debugView, "None\0Depth\0Grid\0Motion\0Scenery\0Characters\0Shadows\0Bounce light\0Relief\0Focus\0Water\0")) // FEAT-ENH2 FEAT-FSR1 FEAT-SCN2 FEAT-SCN7 FIX-SCN16 FEAT-BOUNCE FEAT-RELIEF FEAT-DOF1 FEAT-WATER1
         {
             ps2xEnhanceSetDebugView(debugView);
         }

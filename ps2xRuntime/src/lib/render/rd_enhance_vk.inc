@@ -5491,6 +5491,8 @@ bool enhStage(const RdEnhanceFrame &frame) // FEAT-FSR2: was the body of enhance
     }
     enhEndRendering(); // FEAT-DOF1
     dofDraw(frame, useMsaa, view == 9); // FEAT-DOF1
+    if (view == 10) // FEAT-WATER1
+        waterDrawDebug(frame, useMsaa);
     if (ps2xEnhanceOn())
     {
         enhFxGapRecord(fxGapOutcome); // FIX-SCN17

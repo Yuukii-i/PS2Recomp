@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory> // FEAT-GRASSTEX
+#include <string> // FEAT-WATER1
 #include <vector>
 
 struct RdSceneryTexture { // FEAT-GRASSTEX
@@ -31,8 +32,15 @@ struct RdSceneryActor { // FEAT-SCN8
     float radius = 0.0f;
 };
 
+struct RdWaterPiece { // FEAT-WATER1
+    RdSceneryPiece piece;
+    std::string name;
+    uint8_t origFlag32 = 1u;
+};
+
 struct RdScenery {
     std::vector<RdSceneryPiece> pieces;
+    std::vector<RdWaterPiece> water; // FEAT-WATER1
     std::vector<uint32_t> shadowModels; // FEAT-SCN5: "kage" shadow overlay model addresses
     std::vector<RdSceneryActor> actors; // FEAT-SCN8: skinned actor records
     std::vector<std::shared_ptr<const RdSceneryTexture>> textures; // FEAT-GRASSTEX
