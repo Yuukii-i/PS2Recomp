@@ -198,11 +198,15 @@ struct RdEnhanceSettings {
         float sky = 0.4f;
     } bounce;
 
-    // FEAT-RELIEF
+    // FEAT-RELIEF FEAT-RELIEF2 FEAT-RELIEF2b FEAT-RELIEF2c FEAT-RELIEF2d
     struct Relief {
         bool on = false;
         float depth = 3.0f;
         float distance = 2000.0f;
+        float strength = 1.0f;
+        float cavity = 0.35f;
+        float smooth = 1.0f;
+        float flat = 1.0f;
     } relief;
 
     float sunDir[3] = {0.0f, 1.0f, 0.0f};

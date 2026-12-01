@@ -4445,7 +4445,8 @@ VkImageView sceneryCharFarView(); // FIX-SCN16
 void sceneryGetFlashMapInfo(bool &nearValid, bool &farValid, bool &charValid, bool &charFarValid,
                             int64_t &nearSnapX, int64_t &nearSnapY, uint64_t &sceneryGen); // FIX-SCN19
 VkImageView reliefView(); // FEAT-RELIEF
-void reliefDraw(const RdEnhanceFrame &frame, bool needed, float depth, float distance); // FEAT-RELIEF
+VkImageView reliefGeoView(); // FEAT-RELIEF2
+void reliefDraw(const RdEnhanceFrame &frame, bool needed, float depth, float distance, float smooth, float flat); // FEAT-RELIEF FEAT-RELIEF2b FEAT-RELIEF2d
 } // namespace // FIX-SCN3
 #include "rd_enhance_vk.inc" // FEAT-ENH1
 #include "rd_scenery_vk.inc" // FEAT-SCN2

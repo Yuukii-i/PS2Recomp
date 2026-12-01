@@ -2768,11 +2768,15 @@ namespace
         }
         ImGui::PopID();
 
-        if (group("Surface relief")) // FEAT-RELIEF
+        if (group("Surface relief")) // FEAT-RELIEF FEAT-RELIEF2 FEAT-RELIEF2b FEAT-RELIEF2d
         {
             changed |= ImGui::Checkbox("Relief on##reliefOn", &s.relief.on);
             slider("Depth##reliefDepth", s.relief.depth, 0.0f, 12.0f);
             slider("Distance##reliefDist", s.relief.distance, 200.0f, 6000.0f);
+            slider("Sun on bumps##reliefStrength", s.relief.strength, 0.0f, 2.0f);
+            slider("Groove darkening##reliefCavity", s.relief.cavity, 0.0f, 1.0f);
+            slider("Bump smoothness##reliefSmooth", s.relief.smooth, 0.0f, 4.0f);
+            slider("Only gaps (no dents)##reliefFlat", s.relief.flat, 0.0f, 1.0f);
         }
         ImGui::PopID();
 

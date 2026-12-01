@@ -8,7 +8,7 @@ layout(location = 2) in uint inLayer;
 layout(std140, set = 0, binding = 0) uniform ReliefUniforms {
     mat4 clipFromWorld;
     vec4 camPos;      // xyz = camera pos
-    vec4 reliefParam; // x = depth, y = distance
+    vec4 reliefParam; // x = depth, y = distance, z = smooth (FEAT-RELIEF2b), w = flat (FEAT-RELIEF2d)
 } uRelief;
 
 layout(location = 0) out vec3 outWorldPos;

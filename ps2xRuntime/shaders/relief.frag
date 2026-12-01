@@ -4,7 +4,7 @@
 layout(std140, set = 0, binding = 0) uniform ReliefUniforms {
     mat4 clipFromWorld;
     vec4 camPos;      // xyz = camera pos
-    vec4 reliefParam; // x = depth, y = distance
+    vec4 reliefParam; // x = depth, y = distance, z = smooth (FEAT-RELIEF2b), w = flat (FEAT-RELIEF2d)
 } uRelief;
 
 layout(set = 0, binding = 1) uniform sampler2DArray uHeightTex;
@@ -20,6 +20,48 @@ layout(location = 1) in vec2 inUv;
 layout(location = 2) flat in uint inLayer;
 
 layout(location = 0) out vec4 outRelief;
+layout(location = 1) out vec4 outGeoNormal; // FEAT-RELIEF2
+
+vec2 sampleHeightBSplineLod(vec2 uv, float layer, int mip) // FEAT-RELIEF2b FEAT-RELIEF2d
+{
+    float texSize = 256.0 / exp2(float(mip));
+    float invTex = 1.0 / texSize;
+    vec2 tc = uv * texSize - 0.5;
+    vec2 f = fract(tc);
+    vec2 i = floor(tc);
+
+    vec2 f2 = f * f;
+    vec2 f3 = f2 * f;
+    vec2 omt = 1.0 - f;
+    vec2 w0 = (omt * omt * omt) / 6.0;
+    vec2 w1 = (4.0 - 6.0 * f2 + 3.0 * f3) / 6.0;
+    vec2 w2 = (1.0 + 3.0 * f + 3.0 * f2 - 3.0 * f3) / 6.0;
+    vec2 w3 = f3 / 6.0;
+
+    vec2 g0 = w0 + w1;
+    vec2 g1 = w2 + w3;
+    vec2 h0 = (i - 0.5 + w1 / g0) * invTex;
+    vec2 h1 = (i + 1.5 + w3 / g1) * invTex;
+
+    float m = float(mip);
+    vec2 s00 = textureLod(uHeightTex, vec3(h0.x, h0.y, layer), m).rg;
+    vec2 s10 = textureLod(uHeightTex, vec3(h1.x, h0.y, layer), m).rg;
+    vec2 s01 = textureLod(uHeightTex, vec3(h0.x, h1.y, layer), m).rg;
+    vec2 s11 = textureLod(uHeightTex, vec3(h1.x, h1.y, layer), m).rg;
+    return (s00 * g0.x + s10 * g1.x) * g0.y + (s01 * g0.x + s11 * g1.x) * g1.y;
+}
+
+vec2 sampleHeightBSpline(vec2 uv, float layer, float lod) // FEAT-RELIEF2b FEAT-RELIEF2d
+{
+    int mip0 = clamp(int(floor(lod)), 0, 8);
+    int mip1 = min(mip0 + 1, 8);
+    float t = fract(lod);
+    vec2 v0 = sampleHeightBSplineLod(uv, layer, mip0);
+    if (t <= 1e-4 || mip0 == mip1)
+        return v0;
+    vec2 v1 = sampleHeightBSplineLod(uv, layer, mip1);
+    return mix(v0, v1, t);
+}
 
 void main()
 {
@@ -48,12 +90,15 @@ void main()
     if (dot(N, V) < 0.0)
         N = -N;
 
-    float mip = clamp(textureQueryLod(uHeightTex, inUv).x, 0.0, 8.0);
-    float texSize = 256.0 / exp2(floor(mip + 0.5));
+    float extraLod = max(uRelief.reliefParam.z, 0.0) * 0.6; // FEAT-RELIEF2c
+    float lod = clamp(textureQueryLod(uHeightTex, inUv).x + extraLod, 0.0, 8.0); // FEAT-RELIEF2b FEAT-RELIEF2c
+    float texSize = 256.0 / exp2(lod);
     float du = 1.0 / texSize;
 
     float layerF = float(inLayer);
-    float h = texture(uHeightTex, vec3(inUv, layerF)).r;
+    float flatBlend = clamp(uRelief.reliefParam.w, 0.0, 1.0); // FEAT-RELIEF2d
+    vec2 hPair = sampleHeightBSpline(inUv, layerF, lod); // FEAT-RELIEF2b FEAT-RELIEF2d
+    float h = mix(hPair.r, hPair.g, flatBlend);
 
     vec3 Nout = N;
     vec2 duv1 = dFdx(inUv);
@@ -71,16 +116,21 @@ void main()
         {
             vec3 Tu = tuRaw / lenU;
             vec3 Tv = tvRaw / lenV;
-            float worldTexelU = length(dPdu) / texSize;
-            float worldTexelV = length(dPdv) / texSize;
+            float worldTexelU = length(dPdu) * du;
+            float worldTexelV = length(dPdv) * du;
 
-            float hR = textureLod(uHeightTex, vec3(inUv + vec2(du, 0.0), layerF), mip).r;
-            float hL = textureLod(uHeightTex, vec3(inUv - vec2(du, 0.0), layerF), mip).r;
-            float hU = textureLod(uHeightTex, vec3(inUv + vec2(0.0, du), layerF), mip).r;
-            float hD = textureLod(uHeightTex, vec3(inUv - vec2(0.0, du), layerF), mip).r;
+            vec2 pR = sampleHeightBSpline(inUv + vec2(du, 0.0), layerF, lod); // FEAT-RELIEF2b FEAT-RELIEF2d
+            vec2 pL = sampleHeightBSpline(inUv - vec2(du, 0.0), layerF, lod);
+            vec2 pU = sampleHeightBSpline(inUv + vec2(0.0, du), layerF, lod);
+            vec2 pD = sampleHeightBSpline(inUv - vec2(0.0, du), layerF, lod);
+            float hR = mix(pR.r, pR.g, flatBlend);
+            float hL = mix(pL.r, pL.g, flatBlend);
+            float hU = mix(pU.r, pU.g, flatBlend);
+            float hD = mix(pD.r, pD.g, flatBlend);
 
-            float dhdu = (hR - hL) * uRelief.reliefParam.x / max(2.0 * worldTexelU, 1e-4);
-            float dhdv = (hU - hD) * uRelief.reliefParam.x / max(2.0 * worldTexelV, 1e-4);
+            float slopeScale = (1.0 + 0.25 * extraLod) * uRelief.reliefParam.x; // FEAT-RELIEF2c
+            float dhdu = (hR - hL) * slopeScale / max(2.0 * worldTexelU, 1e-4);
+            float dhdv = (hU - hD) * slopeScale / max(2.0 * worldTexelV, 1e-4);
             vec3 Npert = normalize(N - Tu * dhdu - Tv * dhdv);
 
             float maxDist = max(uRelief.reliefParam.y, 1.0);
@@ -92,4 +142,5 @@ void main()
 
     float hOut = max(h, 1.0 / 255.0);
     outRelief = vec4(Nout * 0.5 + 0.5, hOut);
+    outGeoNormal = vec4(N * 0.5 + 0.5, 1.0); // FEAT-RELIEF2
 }

@@ -592,11 +592,11 @@ std::shared_ptr<const RdSceneryTexture> decodeTim2Box64(const uint8_t *rdram, si
         }
     }
 
-    // FEAT-RELIEF: build 256x256 high-pass height map from the full-resolution texture before box-downsampling.
+    // FEAT-RELIEF FEAT-RELIEF2b FEAT-RELIEF2d: build 256x256 high-pass height map and thin-gap map before box-downsampling.
     constexpr uint32_t kHSize = 256u;
     std::vector<uint8_t> heightMap(static_cast<size_t>(kHSize) * kHSize, 128u);
+    std::vector<uint8_t> gapMap(static_cast<size_t>(kHSize) * kHSize, 128u);
     {
-        std::vector<float> lum(static_cast<size_t>(kHSize) * kHSize, 0.0f);
         auto wrapCoord = [](int v, int m) -> uint32_t {
             int r = v % m;
             return static_cast<uint32_t>(r < 0 ? (r + m) : r);
@@ -604,32 +604,51 @@ std::shared_ptr<const RdSceneryTexture> decodeTim2Box64(const uint8_t *rdram, si
         const int srcW = static_cast<int>(width);
         const int srcH = static_cast<int>(height);
         const float inv255 = 1.0f / 255.0f;
+        std::vector<float> srcLum(static_cast<size_t>(srcW) * srcH, 0.0f);
+        for (size_t i = 0; i < srcLum.size(); ++i)
+        {
+            srcLum[i] = (0.299f * static_cast<float>(rgb[i * 3u + 0u]) +
+                         0.587f * static_cast<float>(rgb[i * 3u + 1u]) +
+                         0.114f * static_cast<float>(rgb[i * 3u + 2u])) *
+                        inv255;
+        }
+
+        // Wrapping bicubic B-spline upsample (non-negative weights, no overshoot)
+        auto bsplineWeights = [](float t, float w[4]) {
+            const float omt = 1.0f - t;
+            const float t2 = t * t;
+            const float t3 = t2 * t;
+            w[0] = (omt * omt * omt) * (1.0f / 6.0f);
+            w[1] = (4.0f - 6.0f * t2 + 3.0f * t3) * (1.0f / 6.0f);
+            w[2] = (1.0f + 3.0f * t + 3.0f * t2 - 3.0f * t3) * (1.0f / 6.0f);
+            w[3] = t3 * (1.0f / 6.0f);
+        };
+
+        std::vector<float> lum(static_cast<size_t>(kHSize) * kHSize, 0.0f);
         for (uint32_t y = 0; y < kHSize; ++y)
         {
             const float fy = ((static_cast<float>(y) + 0.5f) / static_cast<float>(kHSize)) * static_cast<float>(srcH) - 0.5f;
-            const int y0 = static_cast<int>(std::floor(fy));
-            const float ty = fy - static_cast<float>(y0);
-            const uint32_t wy0 = wrapCoord(y0, srcH);
-            const uint32_t wy1 = wrapCoord(y0 + 1, srcH);
+            const int iy = static_cast<int>(std::floor(fy));
+            float wyW[4];
+            bsplineWeights(fy - static_cast<float>(iy), wyW);
+            const uint32_t wy[4] = {
+                wrapCoord(iy - 1, srcH), wrapCoord(iy, srcH), wrapCoord(iy + 1, srcH), wrapCoord(iy + 2, srcH)};
             for (uint32_t x = 0; x < kHSize; ++x)
             {
                 const float fx = ((static_cast<float>(x) + 0.5f) / static_cast<float>(kHSize)) * static_cast<float>(srcW) - 0.5f;
-                const int x0 = static_cast<int>(std::floor(fx));
-                const float tx = fx - static_cast<float>(x0);
-                const uint32_t wx0 = wrapCoord(x0, srcW);
-                const uint32_t wx1 = wrapCoord(x0 + 1, srcW);
-                const size_t i00 = (static_cast<size_t>(wy0) * width + wx0) * 3u;
-                const size_t i10 = (static_cast<size_t>(wy0) * width + wx1) * 3u;
-                const size_t i01 = (static_cast<size_t>(wy1) * width + wx0) * 3u;
-                const size_t i11 = (static_cast<size_t>(wy1) * width + wx1) * 3u;
-                auto pixLum = [&](size_t off) {
-                    return (0.299f * static_cast<float>(rgb[off + 0u]) +
-                            0.587f * static_cast<float>(rgb[off + 1u]) +
-                            0.114f * static_cast<float>(rgb[off + 2u])) * inv255;
-                };
-                const float l0 = pixLum(i00) + (pixLum(i10) - pixLum(i00)) * tx;
-                const float l1 = pixLum(i01) + (pixLum(i11) - pixLum(i01)) * tx;
-                lum[static_cast<size_t>(y) * kHSize + x] = l0 + (l1 - l0) * ty;
+                const int ix = static_cast<int>(std::floor(fx));
+                float wxW[4];
+                bsplineWeights(fx - static_cast<float>(ix), wxW);
+                const uint32_t wx[4] = {
+                    wrapCoord(ix - 1, srcW), wrapCoord(ix, srcW), wrapCoord(ix + 1, srcW), wrapCoord(ix + 2, srcW)};
+                float val = 0.0f;
+                for (int b = 0; b < 4; ++b)
+                {
+                    const float *row = &srcLum[static_cast<size_t>(wy[b]) * srcW];
+                    const float rowVal = row[wx[0]] * wxW[0] + row[wx[1]] * wxW[1] + row[wx[2]] * wxW[2] + row[wx[3]] * wxW[3];
+                    val += rowVal * wyW[b];
+                }
+                lum[static_cast<size_t>(y) * kHSize + x] = val;
             }
         }
 
@@ -666,23 +685,48 @@ std::shared_ptr<const RdSceneryTexture> decodeTim2Box64(const uint8_t *rdram, si
             }
         }
 
-        // Subtract wide blur, then light 3x3 wrapping smoothing
-        std::vector<float> hp(static_cast<size_t>(kHSize) * kHSize, 0.0f);
-        for (size_t i = 0; i < hp.size(); ++i)
+        // Subtract wide blur, then wrapping separable Gaussian relative to source texel size
+        for (size_t i = 0; i < tmp.size(); ++i)
             tmp[i] = lum[i] - blur[i];
+
+        const float sigma = std::clamp(0.6f * 256.0f / static_cast<float>(std::min(srcW, srcH)), 0.8f, 4.0f);
+        const int gRad = std::max(1, static_cast<int>(std::ceil(2.5f * sigma)));
+        std::vector<float> gKernel(static_cast<size_t>(gRad * 2 + 1), 0.0f);
+        float gSum = 0.0f;
+        const float inv2Sig2 = 0.5f / (sigma * sigma);
+        for (int k = -gRad; k <= gRad; ++k)
+        {
+            const float w = std::exp(-static_cast<float>(k * k) * inv2Sig2);
+            gKernel[static_cast<size_t>(k + gRad)] = w;
+            gSum += w;
+        }
+        for (float &w : gKernel)
+            w /= gSum;
+
+        for (uint32_t y = 0; y < kHSize; ++y)
+        {
+            const float *row = &tmp[static_cast<size_t>(y) * kHSize];
+            for (uint32_t x = 0; x < kHSize; ++x)
+            {
+                float s = 0.0f;
+                for (int k = -gRad; k <= gRad; ++k)
+                    s += row[(x + static_cast<uint32_t>(k)) & (kHSize - 1u)] * gKernel[static_cast<size_t>(k + gRad)];
+                blur[static_cast<size_t>(y) * kHSize + x] = s;
+            }
+        }
+
+        std::vector<float> hp(static_cast<size_t>(kHSize) * kHSize, 0.0f);
         double sumHp = 0.0, sumHp2 = 0.0;
         for (uint32_t y = 0; y < kHSize; ++y)
         {
-            const uint32_t ym = (y - 1u) & (kHSize - 1u);
-            const uint32_t yp = (y + 1u) & (kHSize - 1u);
             for (uint32_t x = 0; x < kHSize; ++x)
             {
-                const uint32_t xm = (x - 1u) & (kHSize - 1u);
-                const uint32_t xp = (x + 1u) & (kHSize - 1u);
-                const float v = (tmp[static_cast<size_t>(ym) * kHSize + xm] + 2.0f * tmp[static_cast<size_t>(ym) * kHSize + x] + tmp[static_cast<size_t>(ym) * kHSize + xp] +
-                                 2.0f * tmp[static_cast<size_t>(y) * kHSize + xm] + 4.0f * tmp[static_cast<size_t>(y) * kHSize + x] + 2.0f * tmp[static_cast<size_t>(y) * kHSize + xp] +
-                                 tmp[static_cast<size_t>(yp) * kHSize + xm] + 2.0f * tmp[static_cast<size_t>(yp) * kHSize + x] + tmp[static_cast<size_t>(yp) * kHSize + xp]) *
-                                (1.0f / 16.0f);
+                float v = 0.0f;
+                for (int k = -gRad; k <= gRad; ++k)
+                {
+                    const uint32_t yy = (y + static_cast<uint32_t>(k)) & (kHSize - 1u);
+                    v += blur[static_cast<size_t>(yy) * kHSize + x] * gKernel[static_cast<size_t>(k + gRad)];
+                }
                 hp[static_cast<size_t>(y) * kHSize + x] = v;
                 sumHp += v;
                 sumHp2 += static_cast<double>(v) * v;
@@ -700,6 +744,114 @@ std::shared_ptr<const RdSceneryTexture> decodeTim2Box64(const uint8_t *rdram, si
             {
                 const float hVal = std::clamp(128.0f + (hp[i] - static_cast<float>(mean)) * scale, 0.0f, 255.0f);
                 heightMap[i] = static_cast<uint8_t>(std::lround(hVal));
+            }
+
+            // FEAT-RELIEF2d: thin-gap height map (Hessian ridge response across sigmas 1.8 and 2.8)
+            auto gaussianBlur256 = [&](const std::vector<float> &src, float gSig, std::vector<float> &dst) {
+                const int rad = std::max(1, static_cast<int>(std::ceil(2.5f * gSig)));
+                std::vector<float> kern(static_cast<size_t>(rad * 2 + 1), 0.0f);
+                float kSum = 0.0f;
+                const float inv2s2 = 0.5f / (gSig * gSig);
+                for (int k = -rad; k <= rad; ++k)
+                {
+                    const float w = std::exp(-static_cast<float>(k * k) * inv2s2);
+                    kern[static_cast<size_t>(k + rad)] = w;
+                    kSum += w;
+                }
+                for (float &w : kern) w /= kSum;
+
+                std::vector<float> gTmp(static_cast<size_t>(kHSize) * kHSize, 0.0f);
+                for (uint32_t y = 0; y < kHSize; ++y)
+                {
+                    const float *row = &src[static_cast<size_t>(y) * kHSize];
+                    for (uint32_t x = 0; x < kHSize; ++x)
+                    {
+                        float s = 0.0f;
+                        for (int k = -rad; k <= rad; ++k)
+                            s += row[(x + static_cast<uint32_t>(k)) & (kHSize - 1u)] * kern[static_cast<size_t>(k + rad)];
+                        gTmp[static_cast<size_t>(y) * kHSize + x] = s;
+                    }
+                }
+                dst.resize(static_cast<size_t>(kHSize) * kHSize);
+                for (uint32_t y = 0; y < kHSize; ++y)
+                {
+                    for (uint32_t x = 0; x < kHSize; ++x)
+                    {
+                        float s = 0.0f;
+                        for (int k = -rad; k <= rad; ++k)
+                        {
+                            const uint32_t yy = (y + static_cast<uint32_t>(k)) & (kHSize - 1u);
+                            s += gTmp[static_cast<size_t>(yy) * kHSize + x] * kern[static_cast<size_t>(k + rad)];
+                        }
+                        dst[static_cast<size_t>(y) * kHSize + x] = s;
+                    }
+                }
+            };
+
+            auto computePolarityResp = [&](float pol, std::vector<float> &outR) {
+                std::vector<float> pHp(hp.size());
+                for (size_t i = 0; i < hp.size(); ++i)
+                    pHp[i] = pol * hp[i];
+                outR.assign(hp.size(), 0.0f);
+                const float sigmas[2] = {1.8f, 2.8f};
+                std::vector<float> g;
+                for (float sig : sigmas)
+                {
+                    gaussianBlur256(pHp, sig, g);
+                    const float sig2 = sig * sig;
+                    for (uint32_t y = 0; y < kHSize; ++y)
+                    {
+                        const uint32_t ym = (y - 1u) & (kHSize - 1u);
+                        const uint32_t yp = (y + 1u) & (kHSize - 1u);
+                        for (uint32_t x = 0; x < kHSize; ++x)
+                        {
+                            const uint32_t xm = (x - 1u) & (kHSize - 1u);
+                            const uint32_t xp = (x + 1u) & (kHSize - 1u);
+                            const size_t idx = static_cast<size_t>(y) * kHSize + x;
+                            const float g0 = g[idx];
+                            const float xx = g[static_cast<size_t>(y) * kHSize + xp] + g[static_cast<size_t>(y) * kHSize + xm] - 2.0f * g0;
+                            const float yy = g[static_cast<size_t>(yp) * kHSize + x] + g[static_cast<size_t>(ym) * kHSize + x] - 2.0f * g0;
+                            const float xy = (g[static_cast<size_t>(yp) * kHSize + xp] - g[static_cast<size_t>(yp) * kHSize + xm] -
+                                              g[static_cast<size_t>(ym) * kHSize + xp] + g[static_cast<size_t>(ym) * kHSize + xm]) * 0.25f;
+                            const float t = std::sqrt((xx - yy) * (xx - yy) + 4.0f * xy * xy);
+                            const float l1 = 0.5f * (xx + yy + t);
+                            const float l2 = 0.5f * (xx + yy - t);
+                            const float ratio = std::clamp(std::max(l2, 0.0f) / std::max(l1, 1e-9f), 0.0f, 1.0f);
+                            const float resp = std::max(l1, 0.0f) * (1.0f - ratio) * sig2;
+                            outR[idx] = std::max(outR[idx], resp);
+                        }
+                    }
+                }
+            };
+
+            auto percentile = [](std::vector<float> copy, float p) -> float {
+                if (copy.empty()) return 0.0f;
+                const size_t k = std::min(copy.size() - 1u, static_cast<size_t>(p * static_cast<float>(copy.size() - 1u)));
+                std::nth_element(copy.begin(), copy.begin() + static_cast<ptrdiff_t>(k), copy.end());
+                return copy[k];
+            };
+
+            std::vector<float> rDark, rLight;
+            computePolarityResp(1.0f, rDark);
+            computePolarityResp(-1.0f, rLight);
+            const float p93Dark = percentile(rDark, 0.93f);
+            const float p93Light = percentile(rLight, 0.93f);
+            const std::vector<float> &R = (p93Light > 1.4f * p93Dark) ? rLight : rDark;
+
+            const float aPct = percentile(R, 0.60f);
+            const float bPct = percentile(R, 0.95f);
+            const float denom = std::max(bPct - aPct, 1e-6f);
+            std::vector<float> line(R.size(), 0.0f);
+            for (size_t i = 0; i < R.size(); ++i)
+                line[i] = std::clamp((R[i] - aPct) / denom, 0.0f, 1.0f);
+
+            std::vector<float> lineBlur;
+            gaussianBlur256(line, 1.5f, lineBlur);
+            for (size_t i = 0; i < lineBlur.size(); ++i)
+            {
+                const float z = 1.0f - lineBlur[i];
+                const float gVal = std::clamp(128.0f + 115.0f * amp * (z - 0.8f), 0.0f, 255.0f);
+                gapMap[i] = static_cast<uint8_t>(std::lround(gVal));
             }
         }
     }
@@ -743,6 +895,7 @@ std::shared_ptr<const RdSceneryTexture> decodeTim2Box64(const uint8_t *rdram, si
     tex->rgb = std::move(rgb);
     tex->heightSize = 256u; // FEAT-RELIEF
     tex->heightMap = std::move(heightMap); // FEAT-RELIEF
+    tex->gapMap = std::move(gapMap); // FEAT-RELIEF2d
     return tex;
 }
 

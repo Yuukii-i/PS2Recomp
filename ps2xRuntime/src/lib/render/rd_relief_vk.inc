@@ -14,7 +14,7 @@ struct ReliefUniforms
 {
     float clipFromWorld[16];
     float camPos[4];
-    float reliefParam[4]; // x = depth, y = distance
+    float reliefParam[4]; // x = depth, y = distance, z = smooth (FEAT-RELIEF2b), w = flat (FEAT-RELIEF2d)
 };
 
 struct ReliefRetiredRes
@@ -39,6 +39,12 @@ struct RdReliefVkState
     VkImageView targetView = VK_NULL_HANDLE;
     VkImageLayout targetLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     bool targetClearedOnce = false;
+
+    VkImage geoImage = VK_NULL_HANDLE; // FEAT-RELIEF2
+    VkDeviceMemory geoMem = VK_NULL_HANDLE;
+    VkImageView geoView = VK_NULL_HANDLE;
+    VkImageLayout geoLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    bool geoClearedOnce = false;
 
     VkImage dummyHeightImage = VK_NULL_HANDLE;
     VkDeviceMemory dummyHeightMem = VK_NULL_HANDLE;
@@ -168,7 +174,7 @@ bool reliefCreateHeightArray(uint32_t layers, uint32_t mipLevels, VkImage &outIm
 {
     VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ici.imageType = VK_IMAGE_TYPE_2D;
-    ici.format = VK_FORMAT_R8_UNORM;
+    ici.format = VK_FORMAT_R8G8_UNORM; // FEAT-RELIEF2d
     ici.extent = {256u, 256u, 1u};
     ici.mipLevels = mipLevels;
     ici.arrayLayers = layers;
@@ -196,7 +202,7 @@ bool reliefCreateHeightArray(uint32_t layers, uint32_t mipLevels, VkImage &outIm
     VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
     vci.image = outImg;
     vci.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
-    vci.format = VK_FORMAT_R8_UNORM;
+    vci.format = VK_FORMAT_R8G8_UNORM; // FEAT-RELIEF2d
     vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, mipLevels, 0, layers};
     if (vkCreateImageView(s_vk.device, &vci, nullptr, &outView) != VK_SUCCESS)
         return false;
@@ -213,6 +219,15 @@ bool reliefEnsureResources()
             return false;
         s_relief.targetLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         s_relief.targetClearedOnce = false;
+    }
+    if (s_relief.geoImage == VK_NULL_HANDLE) // FEAT-RELIEF2
+    {
+        if (!createImageAndView(s_vk.targetW, s_vk.targetH, VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_1_BIT,
+                                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                VK_IMAGE_ASPECT_COLOR_BIT, s_relief.geoImage, s_relief.geoMem, s_relief.geoView))
+            return false;
+        s_relief.geoLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        s_relief.geoClearedOnce = false;
     }
 
     if (s_relief.dummyHeightImage == VK_NULL_HANDLE)
@@ -328,18 +343,19 @@ bool reliefEnsureResources()
         ds.depthTestEnable = VK_FALSE;
         ds.depthWriteEnable = VK_FALSE;
 
-        VkPipelineColorBlendAttachmentState cbAtt{};
-        cbAtt.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
-                               VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+        VkPipelineColorBlendAttachmentState cbAtts[2]{}; // FEAT-RELIEF2
+        for (int i = 0; i < 2; ++i)
+            cbAtts[i].colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                                       VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
         VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
-        cb.attachmentCount = 1;
-        cb.pAttachments = &cbAtt;
+        cb.attachmentCount = 2;
+        cb.pAttachments = cbAtts;
 
         const VkDynamicState dynStates[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
         VkPipelineDynamicStateCreateInfo dyn{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, nullptr, 0, 2, dynStates};
 
-        const VkFormat colorFmt = VK_FORMAT_R8G8B8A8_UNORM;
-        VkPipelineRenderingCreateInfo rend{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, nullptr, 0, 1, &colorFmt,
+        const VkFormat colorFmts[2] = {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM}; // FEAT-RELIEF2
+        VkPipelineRenderingCreateInfo rend{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, nullptr, 0, 2, colorFmts,
                                            VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED};
         VkGraphicsPipelineCreateInfo gpci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &rend};
         gpci.stageCount = 2;
@@ -503,14 +519,14 @@ void reliefEnsureGeometry(const std::shared_ptr<const RdScenery> &scn, uint64_t 
         std::memcpy(s_relief.vertexBuffer.mapped, verts.data(), static_cast<size_t>(vbBytes));
     s_relief.vertexCount = static_cast<uint32_t>(verts.size());
 
-    // Build 9 mip levels (256 -> 1) on CPU for each height layer
+    // Build 9 mip levels (256 -> 1) on CPU for each R8G8 height layer (FEAT-RELIEF2d)
     constexpr uint32_t kMips = 9u;
     const uint32_t layers = static_cast<uint32_t>(usedTextures.size());
     size_t perLayerBytes = 0;
     for (uint32_t m = 0; m < kMips; ++m)
     {
         const uint32_t sz = 256u >> m;
-        perLayerBytes += static_cast<size_t>(sz) * sz;
+        perLayerBytes += static_cast<size_t>(sz) * sz * 2u;
     }
     const VkDeviceSize stagingBytes = static_cast<VkDeviceSize>(perLayerBytes) * layers;
     if (!createHostBuffer(stagingBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, s_relief.pendingStaging) ||
@@ -524,12 +540,23 @@ void reliefEnsureGeometry(const std::shared_ptr<const RdScenery> &scn, uint64_t 
     size_t mipOff = 0;
     std::vector<std::vector<uint8_t>> prevLayerMips(layers);
     for (uint32_t l = 0; l < layers; ++l)
-        prevLayerMips[l] = usedTextures[l]->heightMap;
+    {
+        const size_t nPix = 256u * 256u;
+        prevLayerMips[l].resize(nPix * 2u);
+        const uint8_t *hSrc = usedTextures[l]->heightMap.data();
+        const bool hasGap = (usedTextures[l]->gapMap.size() == nPix);
+        const uint8_t *gSrc = hasGap ? usedTextures[l]->gapMap.data() : nullptr;
+        for (size_t i = 0; i < nPix; ++i)
+        {
+            prevLayerMips[l][i * 2u + 0u] = hSrc[i];
+            prevLayerMips[l][i * 2u + 1u] = gSrc ? gSrc[i] : 128u;
+        }
+    }
 
     for (uint32_t m = 0; m < kMips; ++m)
     {
         const uint32_t sz = 256u >> m;
-        const size_t planeBytes = static_cast<size_t>(sz) * sz;
+        const size_t planeBytes = static_cast<size_t>(sz) * sz * 2u;
         for (uint32_t l = 0; l < layers; ++l)
         {
             if (m == 0u)
@@ -547,9 +574,14 @@ void reliefEnsureGeometry(const std::shared_ptr<const RdScenery> &scn, uint64_t 
                     {
                         const uint32_t sx = x * 2u;
                         const uint32_t sy = y * 2u;
-                        const uint32_t sum = src[sy * prevSz + sx] + src[sy * prevSz + sx + 1u] +
-                                             src[(sy + 1u) * prevSz + sx] + src[(sy + 1u) * prevSz + sx + 1u];
-                        nextMip[y * sz + x] = static_cast<uint8_t>((sum + 2u) >> 2);
+                        for (uint32_t c = 0; c < 2u; ++c)
+                        {
+                            const uint32_t sum = src[(sy * prevSz + sx) * 2u + c] +
+                                                 src[(sy * prevSz + sx + 1u) * 2u + c] +
+                                                 src[((sy + 1u) * prevSz + sx) * 2u + c] +
+                                                 src[((sy + 1u) * prevSz + sx + 1u) * 2u + c];
+                            nextMip[(y * sz + x) * 2u + c] = static_cast<uint8_t>((sum + 2u) >> 2);
+                        }
                     }
                 }
                 std::memcpy(dstBase + mipOff + l * planeBytes, nextMip.data(), planeBytes);
@@ -571,6 +603,11 @@ void reliefEnsureGeometry(const std::shared_ptr<const RdScenery> &scn, uint64_t 
 VkImageView reliefView()
 {
     return s_relief.targetView;
+}
+
+VkImageView reliefGeoView() // FEAT-RELIEF2
+{
+    return s_relief.geoView;
 }
 
 void reliefDestroy()
@@ -601,11 +638,14 @@ void reliefDestroy()
     if (s_relief.targetView != VK_NULL_HANDLE) vkDestroyImageView(s_vk.device, s_relief.targetView, nullptr);
     if (s_relief.targetImage != VK_NULL_HANDLE) vkDestroyImage(s_vk.device, s_relief.targetImage, nullptr);
     if (s_relief.targetMem != VK_NULL_HANDLE) vkFreeMemory(s_vk.device, s_relief.targetMem, nullptr);
+    if (s_relief.geoView != VK_NULL_HANDLE) vkDestroyImageView(s_vk.device, s_relief.geoView, nullptr); // FEAT-RELIEF2
+    if (s_relief.geoImage != VK_NULL_HANDLE) vkDestroyImage(s_vk.device, s_relief.geoImage, nullptr);
+    if (s_relief.geoMem != VK_NULL_HANDLE) vkFreeMemory(s_vk.device, s_relief.geoMem, nullptr);
 
     s_relief = RdReliefVkState{};
 }
 
-void reliefDraw(const RdEnhanceFrame &frame, bool needed, float depth, float distance)
+void reliefDraw(const RdEnhanceFrame &frame, bool needed, float depth, float distance, float smooth, float flat) // FEAT-RELIEF2b FEAT-RELIEF2d
 {
     reliefTickRetired();
     if (!reliefEnsureResources())
@@ -620,16 +660,15 @@ void reliefDraw(const RdEnhanceFrame &frame, bool needed, float depth, float dis
         s_relief.dummyHeightInit = true;
     }
 
-    if (!needed)
-    {
-        if (!s_relief.targetClearedOnce)
+    auto clearTargets = [&]() { // FEAT-RELIEF2
+        const VkClearColorValue zero{};
+        const VkImageSubresourceRange sub{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        if (!s_relief.targetClearedOnce || needed)
         {
             imageBarrier(s_vk.cmd, s_relief.targetImage, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
                          VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0,
                          VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
                          s_relief.targetLayout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-            const VkClearColorValue zero{};
-            const VkImageSubresourceRange sub{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
             vkCmdClearColorImage(s_vk.cmd, s_relief.targetImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &sub);
             imageBarrier(s_vk.cmd, s_relief.targetImage, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
                          VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
@@ -638,6 +677,25 @@ void reliefDraw(const RdEnhanceFrame &frame, bool needed, float depth, float dis
             s_relief.targetLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
             s_relief.targetClearedOnce = true;
         }
+        if (!s_relief.geoClearedOnce || needed)
+        {
+            imageBarrier(s_vk.cmd, s_relief.geoImage, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0,
+                         VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                         s_relief.geoLayout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            vkCmdClearColorImage(s_vk.cmd, s_relief.geoImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &sub);
+            imageBarrier(s_vk.cmd, s_relief.geoImage, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                         VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            s_relief.geoLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            s_relief.geoClearedOnce = true;
+        }
+    };
+
+    if (!needed)
+    {
+        clearTargets();
         return;
     }
 
@@ -676,7 +734,7 @@ void reliefDraw(const RdEnhanceFrame &frame, bool needed, float depth, float dis
             regions[m].bufferOffset = off;
             regions[m].imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m, 0, s_relief.pendingLayers};
             regions[m].imageExtent = {sz, sz, 1u};
-            off += static_cast<VkDeviceSize>(sz) * sz * s_relief.pendingLayers;
+            off += static_cast<VkDeviceSize>(sz) * sz * 2u * s_relief.pendingLayers; // FEAT-RELIEF2d: R8G8
         }
         vkCmdCopyBufferToImage(s_vk.cmd, s_relief.pendingStaging.buffer, s_relief.heightImage,
                                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, kMips, regions.data());
@@ -694,19 +752,7 @@ void reliefDraw(const RdEnhanceFrame &frame, bool needed, float depth, float dis
                        (s_relief.vertexCount > 0u) && (s_relief.vertexBuffer.buffer != VK_NULL_HANDLE);
     if (!camOk)
     {
-        imageBarrier(s_vk.cmd, s_relief.targetImage, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
-                     VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0,
-                     VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                     s_relief.targetLayout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-        const VkClearColorValue zero{};
-        const VkImageSubresourceRange sub{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        vkCmdClearColorImage(s_vk.cmd, s_relief.targetImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &sub);
-        imageBarrier(s_vk.cmd, s_relief.targetImage, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
-                     VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                     VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
-                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-        s_relief.targetLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        s_relief.targetClearedOnce = true;
+        clearTargets();
         return;
     }
 
@@ -719,13 +765,15 @@ void reliefDraw(const RdEnhanceFrame &frame, bool needed, float depth, float dis
     ru.camPos[2] = static_cast<float>(inv[2][2] / inv[3][2]);
     ru.reliefParam[0] = depth;
     ru.reliefParam[1] = distance;
+    ru.reliefParam[2] = smooth; // FEAT-RELIEF2b
+    ru.reliefParam[3] = flat; // FEAT-RELIEF2d
     if (s_relief.ubos[s_vk.curFrame].mapped)
         std::memcpy(s_relief.ubos[s_vk.curFrame].mapped, &ru, sizeof(ru));
 
     const VkSampler nearest = getOrCreateSampler(SamplerKey{rdgfx::TextureFilter::Nearest, rdgfx::TextureFilter::Nearest,
                                                             rdgfx::TextureWrap::Clamp, rdgfx::TextureWrap::Clamp});
-    const VkSampler repeatMip = getOrCreateSampler(SamplerKey{rdgfx::TextureFilter::Linear, rdgfx::TextureFilter::MipLinear,
-                                                              rdgfx::TextureWrap::Repeat, rdgfx::TextureWrap::Repeat});
+    const VkSampler repeatMip = getOrCreateSampler(SamplerKey{rdgfx::TextureFilter::MipLinear, rdgfx::TextureFilter::Linear,
+                                                              rdgfx::TextureWrap::Repeat, rdgfx::TextureWrap::Repeat}); // FEAT-RELIEF2c
     const VkDescriptorBufferInfo uboInfo{s_relief.ubos[s_vk.curFrame].buffer, 0, sizeof(ReliefUniforms)};
     const VkDescriptorImageInfo hImg{repeatMip,
                                      (s_relief.heightView != VK_NULL_HANDLE) ? s_relief.heightView : s_relief.dummyHeightView,
@@ -754,18 +802,31 @@ void reliefDraw(const RdEnhanceFrame &frame, bool needed, float depth, float dis
                  s_relief.targetLayout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     s_relief.targetLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
 
-    VkRenderingAttachmentInfo colorAtt{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
-    colorAtt.imageView = s_relief.targetView;
-    colorAtt.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-    colorAtt.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-    colorAtt.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-    colorAtt.clearValue.color = {{0.0f, 0.0f, 0.0f, 0.0f}};
+    imageBarrier(s_vk.cmd, s_relief.geoImage, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                 VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0,
+                 VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                 s_relief.geoLayout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    s_relief.geoLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+
+    VkRenderingAttachmentInfo colorAtts[2]{}; // FEAT-RELIEF2
+    colorAtts[0].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+    colorAtts[0].imageView = s_relief.targetView;
+    colorAtts[0].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    colorAtts[0].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    colorAtts[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    colorAtts[0].clearValue.color = {{0.0f, 0.0f, 0.0f, 0.0f}};
+    colorAtts[1].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+    colorAtts[1].imageView = s_relief.geoView;
+    colorAtts[1].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    colorAtts[1].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    colorAtts[1].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    colorAtts[1].clearValue.color = {{0.0f, 0.0f, 0.0f, 0.0f}};
 
     VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
     ri.renderArea = {{0, 0}, {s_vk.targetW, s_vk.targetH}};
     ri.layerCount = 1;
-    ri.colorAttachmentCount = 1;
-    ri.pColorAttachments = &colorAtt;
+    ri.colorAttachmentCount = 2;
+    ri.pColorAttachments = colorAtts;
 
     const VkViewport vp = s_vk.enh3dViewport;
     const VkRect2D sc{{std::max(0, static_cast<int32_t>(vp.x)), std::max(0, static_cast<int32_t>(vp.y))},
@@ -795,6 +856,13 @@ void reliefDraw(const RdEnhanceFrame &frame, bool needed, float depth, float dis
                  VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     s_relief.targetLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     s_relief.targetClearedOnce = true;
+
+    imageBarrier(s_vk.cmd, s_relief.geoImage, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                 VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                 VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+                 VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    s_relief.geoLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    s_relief.geoClearedOnce = true;
     invalidateCommandBufferState();
 }
 

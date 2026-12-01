@@ -194,10 +194,14 @@ static const FieldAccessor kFields[] = {
     SETTING_FIELD("bounce.sat", ValueType::Float, bounce.sat),
     SETTING_FIELD("bounce.sky", ValueType::Float, bounce.sky),
 
-    // FEAT-RELIEF
+    // FEAT-RELIEF FEAT-RELIEF2 FEAT-RELIEF2b FEAT-RELIEF2d
     SETTING_FIELD("relief.on", ValueType::Bool, relief.on),
     SETTING_FIELD("relief.depth", ValueType::Float, relief.depth),
     SETTING_FIELD("relief.distance", ValueType::Float, relief.distance),
+    SETTING_FIELD("relief.strength", ValueType::Float, relief.strength),
+    SETTING_FIELD("relief.cavity", ValueType::Float, relief.cavity),
+    SETTING_FIELD("relief.smooth", ValueType::Float, relief.smooth),
+    SETTING_FIELD("relief.flat", ValueType::Float, relief.flat),
 };
 
 #undef SETTING_FIELD

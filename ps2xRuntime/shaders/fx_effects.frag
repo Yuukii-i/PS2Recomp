@@ -84,7 +84,8 @@ layout(std140, set = 0, binding = 6) uniform Settings {
     vec4 uBounceOriginCell; // FEAT-BOUNCE: xyz = grid origin, w = cell size (0 when not ready)
     vec4 uBounceCounts;     // FEAT-BOUNCE: x = nx, y = ny, z = nz, w = debugView7 (0/1)
     vec4 uBounceParams;     // FEAT-BOUNCE2: x = strength, y = sat, z = sky, w = fade (0..1)
-    vec4 uReliefExtra;      // FEAT-RELIEF: x = debugView8 (0/1)
+    vec4 uReliefExtra;      // FEAT-RELIEF FEAT-RELIEF2: x = debugView8 (0/1), y = fade (0..1)
+    vec4 uReliefParams;     // FEAT-RELIEF2: x = strength, y = cavity
 };
 
 layout(set = 0, binding = 7) uniform sampler2DShadow uSunMap; // FEAT-SCN4
@@ -101,6 +102,7 @@ layout(std430, set = 0, binding = 17) readonly buffer BounceGrid { // FEAT-BOUNC
     vec4 uBounceProbes[];
 };
 layout(set = 0, binding = 18) uniform sampler2D uReliefTex; // FEAT-RELIEF
+layout(set = 0, binding = 19) uniform sampler2D uReliefGeoTex; // FEAT-RELIEF2
 
 layout(location = 0) out vec4 oColor;
 
@@ -755,6 +757,23 @@ void main()
         color *= mix(vec3(1.0), mix(uLightShade.rgb, uLightSun.rgb, lit), uLightSun.w);
     }
 
+    bool hasRelief = false; // FEAT-RELIEF2
+    vec3 reliefDelta = vec3(0.0);
+    float reliefHeight = 0.5;
+    if (!s.sky && uReliefExtra.y > 0.0)
+    {
+        vec4 rel = texelFetch(uReliefTex, ivec2(p), 0);
+        vec4 relGeo = texelFetch(uReliefGeoTex, ivec2(p), 0);
+        if (rel.a > 0.0 && relGeo.a > 0.5)
+        {
+            vec3 nPert = normalize(rel.rgb * 2.0 - 1.0);
+            vec3 nGeo = normalize(relGeo.rgb * 2.0 - 1.0);
+            reliefDelta = (nPert - nGeo) * (1.0 - gm.a) * uReliefExtra.y;
+            reliefHeight = rel.a;
+            hasRelief = true;
+        }
+    }
+
     int lampCount = clamp(int(uLampInfo.x + 0.5), 0, 32); // FEAT-LAMP
     vec3 nUse = nSurf; // FEAT-FORM
     if (!s.sky && (uFormSky.w > 0.0 || lampCount > 0)) // FEAT-FORM FEAT-LAMP
@@ -769,10 +788,11 @@ void main()
         nUse = (uFormGround.w > 0.0) ? normalize(mix(nSurf, smoothNormal(s, p, nSurf), uFormGround.w)) : nSurf;
     }
 
+    vec3 nShadeUse = hasRelief ? normalize(nUse + reliefDelta) : nUse; // FEAT-RELIEF2
     if (!s.sky && uFormSky.w > 0.0) // FEAT-FORM
     {
-        vec3 hemi = mix(uFormGround.rgb, uFormSky.rgb, clamp(nUse.y * 0.5 + 0.5, 0.0, 1.0));
-        float ndlForm = (uSunDir.w > 0.5) ? dot(nUse, uSunDir.xyz) : 0.0;
+        vec3 hemi = mix(uFormGround.rgb, uFormSky.rgb, clamp(nShadeUse.y * 0.5 + 0.5, 0.0, 1.0));
+        float ndlForm = (uSunDir.w > 0.5) ? dot(nShadeUse, uSunDir.xyz) : 0.0;
         float side = 1.0 + uFormExtra.x * (ndlForm * 0.5);
         color *= mix(vec3(1.0), hemi * side, uFormSky.w);
     }
@@ -790,7 +810,7 @@ void main()
                 float t = d / r;
                 float f = 1.0 - t * t;
                 f *= f;
-                float k = max(dot(nUse, v / d), 0.0) * 0.8 + 0.2;
+                float k = max(dot(nShadeUse, v / d), 0.0) * 0.8 + 0.2;
                 lampSum += source.rgb * uLampColor[i].rgb * uLampColor[i].w * f * k;
             }
         }
@@ -807,6 +827,8 @@ void main()
             hasNormal = true;
         }
         vec3 nBounce = (gm.a > 0.0) ? nSurf : smoothNormal(s, p, nSurf);
+        if (hasRelief) // FEAT-RELIEF2
+            nBounce = normalize(nBounce + reliefDelta);
         float gridFade = 1.0;
         vec4 b = sampleBounceLight(s.world, nBounce, gridFade);
         float bWeight = uBounceParams.w * gridFade;
@@ -820,6 +842,18 @@ void main()
             color += color * indirect * (uBounceParams.x * bWeight * (1.0 - 0.6 * sunlit));
             color *= max(0.0, 1.0 + (uBounceParams.z * bWeight) * (b.a - 0.5) * 0.5);
         }
+    }
+
+    if (hasRelief) // FEAT-RELIEF2
+    {
+        if (uSunDir.w > 0.5)
+        {
+            vec3 L = normalize(uSunDir.xyz);
+            float sunDiff = dot(reliefDelta, L);
+            color *= clamp(1.0 + uReliefParams.x * sunDiff * mix(0.3, 1.0, vShadow), 0.5, 1.6);
+        }
+        float groove = uReliefParams.y * smoothstep(0.0, 0.5, 0.5 - reliefHeight) * (1.0 - gm.a) * uReliefExtra.y;
+        color *= max(0.0, 1.0 - groove);
     }
 
     vec3 viewDir = vec3(0.0, 1.0, 0.0); // FEAT-ATMO
