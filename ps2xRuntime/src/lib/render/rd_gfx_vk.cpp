@@ -869,6 +869,7 @@ std::filesystem::path getExeDir()
 
 void enhanceDestroyTargets(); // FEAT-ENH1 (rd_enhance_vk.inc)
 void sceneryDestroy(); // FEAT-SCN2 (rd_scenery_vk.inc)
+void reliefDestroy(); // FEAT-RELIEF (rd_relief_vk.inc)
 void enhanceVerifyCollect(uint32_t frameIdx); // PROBE-ENH1
 
 enum PerfTsSlot // FEAT-PERFHUD
@@ -1183,6 +1184,7 @@ void destroyTargets()
     perfHudDestroyQueries(); // FEAT-PERFHUD
     enhanceDestroyTargets(); // FEAT-ENH1
     sceneryDestroy(); // FEAT-SCN2
+    reliefDestroy(); // FEAT-RELIEF
     if (s_vk.colorView != VK_NULL_HANDLE)
     {
         vkDestroyImageView(s_vk.device, s_vk.colorView, nullptr);
@@ -4442,9 +4444,12 @@ void sceneryCharFarUniforms(float charFarFromWorld[16], float params[4]); // FIX
 VkImageView sceneryCharFarView(); // FIX-SCN16
 void sceneryGetFlashMapInfo(bool &nearValid, bool &farValid, bool &charValid, bool &charFarValid,
                             int64_t &nearSnapX, int64_t &nearSnapY, uint64_t &sceneryGen); // FIX-SCN19
+VkImageView reliefView(); // FEAT-RELIEF
+void reliefDraw(const RdEnhanceFrame &frame, bool needed, float depth, float distance); // FEAT-RELIEF
 } // namespace // FIX-SCN3
 #include "rd_enhance_vk.inc" // FEAT-ENH1
 #include "rd_scenery_vk.inc" // FEAT-SCN2
+#include "rd_relief_vk.inc" // FEAT-RELIEF
 
 } // namespace rdgfx_vk
 

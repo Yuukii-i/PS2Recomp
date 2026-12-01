@@ -2768,6 +2768,14 @@ namespace
         }
         ImGui::PopID();
 
+        if (group("Surface relief")) // FEAT-RELIEF
+        {
+            changed |= ImGui::Checkbox("Relief on##reliefOn", &s.relief.on);
+            slider("Depth##reliefDepth", s.relief.depth, 0.0f, 12.0f);
+            slider("Distance##reliefDist", s.relief.distance, 200.0f, 6000.0f);
+        }
+        ImGui::PopID();
+
         if (changed)
         {
             ps2xEnhanceSetSettings(s);
@@ -3167,7 +3175,7 @@ namespace
             ps2xEnhanceSetOn(enhanced);
         }
         int debugView = ps2xEnhanceDebugView(); // FEAT-ENH2
-        if (ImGui::Combo("Enhanced debug view", &debugView, "None\0Depth\0Grid\0Motion\0Scenery\0Characters\0Shadows\0Bounce light\0")) // FEAT-ENH2 FEAT-FSR1 FEAT-SCN2 FEAT-SCN7 FIX-SCN16 FEAT-BOUNCE
+        if (ImGui::Combo("Enhanced debug view", &debugView, "None\0Depth\0Grid\0Motion\0Scenery\0Characters\0Shadows\0Bounce light\0Relief\0")) // FEAT-ENH2 FEAT-FSR1 FEAT-SCN2 FEAT-SCN7 FIX-SCN16 FEAT-BOUNCE FEAT-RELIEF
         {
             ps2xEnhanceSetDebugView(debugView);
         }

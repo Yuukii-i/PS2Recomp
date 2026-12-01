@@ -10,6 +10,8 @@ struct RdSceneryTexture { // FEAT-GRASSTEX
     uint32_t width = 0;
     uint32_t height = 0;
     std::vector<uint8_t> rgb; // width * height * 3
+    uint32_t heightSize = 0;         // FEAT-RELIEF: 256
+    std::vector<uint8_t> heightMap;  // FEAT-RELIEF: 256x256 R8 height, 128 = flat
 };
 
 struct RdSceneryPiece {

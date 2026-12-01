@@ -94,8 +94,9 @@ struct EnhFxUniforms // FEAT-ENH4: std140, matches shaders/fx_effects.frag
     float bounceOriginCell[4];  // FEAT-BOUNCE: xyz = grid origin, w = cell size (0 when not ready)
     float bounceCounts[4];      // FEAT-BOUNCE: x = nx, y = ny, z = nz, w = debugView7 (0/1)
     float bounceParams[4];      // FEAT-BOUNCE2: x = strength, y = sat, z = sky, w = fade (0..1)
+    float reliefExtra[4];       // FEAT-RELIEF: x = debugView8 (0/1)
 };
-static_assert(sizeof(EnhFxUniforms) == (6 * 16 + 532 * 4) * sizeof(float), "std140 layout"); // FEAT-ENH4 FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FEAT-LIGHT1 FEAT-ATMO FIX-SHAFT2 FEAT-LAMP FEAT-NIGHT FEAT-PICK FEAT-BEAM FEAT-MIST FEAT-GLOW FEAT-FORM FIX-PREVIEW FEAT-GRASS2 FEAT-OURSUN FEAT-SHAPE FEAT-AREA FEAT-AREA2 FEAT-BEAMDRAFT FEAT-VOLFOG FEAT-BEAMRAYS FEAT-BOUNCE FEAT-BOUNCE2
+static_assert(sizeof(EnhFxUniforms) == (6 * 16 + 533 * 4) * sizeof(float), "std140 layout"); // FEAT-ENH4 FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FEAT-LIGHT1 FEAT-ATMO FIX-SHAFT2 FEAT-LAMP FEAT-NIGHT FEAT-PICK FEAT-BEAM FEAT-MIST FEAT-GLOW FEAT-FORM FIX-PREVIEW FEAT-GRASS2 FEAT-OURSUN FEAT-SHAPE FEAT-AREA FEAT-AREA2 FEAT-BEAMDRAFT FEAT-VOLFOG FEAT-BEAMRAYS FEAT-BOUNCE FEAT-BOUNCE2 FEAT-RELIEF
 
 struct EnhVolFogUniforms // FEAT-VOLFOG: std140, matches shaders/fog_light.frag & shaders/fog_integrate.frag
 {
@@ -2347,7 +2348,7 @@ bool enhCreateEffects()
         return false;
     fx.fogVolNonHazeInit = false;
 
-    // 0: colour copy, 1: depth, 2..5: downsampled colour, 6: settings, 7: near sun map, 8: char map, 9: far sun map, 10: far char map, 11: shadow history, 12: bloom, 13: grass mask, 14: volfog integrated, 15: volfog light end, 16: volfog non-haze, 17: bounce probes
+    // 0: colour copy, 1: depth, 2..5: downsampled colour, 6: settings, 7: near sun map, 8: char map, 9: far sun map, 10: far char map, 11: shadow history, 12: bloom, 13: grass mask, 14: volfog integrated, 15: volfog light end, 16: volfog non-haze, 17: bounce probes, 18: surface relief
     constexpr uint32_t kImages = 2 + kEnhLevels;
     constexpr uint32_t kUboBinding = kImages; // 6
     constexpr uint32_t kSunBinding = kImages + 1; // 7 FEAT-SCN4
@@ -2361,7 +2362,8 @@ bool enhCreateEffects()
     constexpr uint32_t kFogLightEndBinding = kImages + 9; // 15 FEAT-VOLFOG
     constexpr uint32_t kFogVolNonHazeBinding = kImages + 10; // 16 FEAT-VOLFOG2
     constexpr uint32_t kBounceBinding = kImages + 11; // 17 FEAT-BOUNCE
-    VkDescriptorSetLayoutBinding bindings[kImages + 12]{}; // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22 FIX-ATMO2 FEAT-GRASSMASK FEAT-VOLFOG FEAT-VOLFOG2 FEAT-BOUNCE
+    constexpr uint32_t kReliefBinding = kImages + 12; // 18 FEAT-RELIEF
+    VkDescriptorSetLayoutBinding bindings[kImages + 13]{}; // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22 FIX-ATMO2 FEAT-GRASSMASK FEAT-VOLFOG FEAT-VOLFOG2 FEAT-BOUNCE FEAT-RELIEF
     for (uint32_t i = 0; i < kImages; ++i)
         bindings[i] = {i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
     bindings[kUboBinding] = {kUboBinding, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
@@ -2376,9 +2378,10 @@ bool enhCreateEffects()
     bindings[kFogLightEndBinding] = {kFogLightEndBinding, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}; // FEAT-VOLFOG
     bindings[kFogVolNonHazeBinding] = {kFogVolNonHazeBinding, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}; // FEAT-VOLFOG2
     bindings[kBounceBinding] = {kBounceBinding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}; // FEAT-BOUNCE
+    bindings[kReliefBinding] = {kReliefBinding, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}; // FEAT-RELIEF
     VkDescriptorSetLayoutCreateInfo dslci{};
     dslci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-    dslci.bindingCount = kImages + 12; // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22 FIX-ATMO2 FEAT-GRASSMASK FEAT-VOLFOG FEAT-VOLFOG2 FEAT-BOUNCE
+    dslci.bindingCount = kImages + 13; // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22 FIX-ATMO2 FEAT-GRASSMASK FEAT-VOLFOG FEAT-VOLFOG2 FEAT-BOUNCE FEAT-RELIEF
     dslci.pBindings = bindings;
     if (vkCreateDescriptorSetLayout(s_vk.device, &dslci, nullptr, &fx.setLayout) != VK_SUCCESS)
         return false;
@@ -2391,7 +2394,7 @@ bool enhCreateEffects()
         return false;
 
     const VkDescriptorPoolSize poolSizes[3] = {
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, (kImages + 10u) * s_vk.framesInFlight}, // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22 FIX-ATMO2 FEAT-GRASSMASK FEAT-VOLFOG FEAT-VOLFOG2
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, (kImages + 11u) * s_vk.framesInFlight}, // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22 FIX-ATMO2 FEAT-GRASSMASK FEAT-VOLFOG FEAT-VOLFOG2 FEAT-RELIEF
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, s_vk.framesInFlight},
         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, s_vk.framesInFlight}}; // FEAT-BOUNCE
     VkDescriptorPoolCreateInfo dpci{};
@@ -2448,8 +2451,8 @@ bool enhCreateEffects()
         const VkDescriptorBufferInfo ubo{fx.ubos[f].buffer, 0, sizeof(EnhFxUniforms)};
         const VkDescriptorBufferInfo bounceInit{fx.bounceDummyBuf.buffer, 0, VK_WHOLE_SIZE}; // FEAT-BOUNCE
 
-        VkWriteDescriptorSet writes[kImages + 12]{}; // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22 FIX-ATMO2 FEAT-GRASSMASK FEAT-VOLFOG FEAT-VOLFOG2 FEAT-BOUNCE
-        for (uint32_t i = 0; i <= kImages + 11; ++i) // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22 FIX-ATMO2 FEAT-GRASSMASK FEAT-VOLFOG FEAT-VOLFOG2 FEAT-BOUNCE
+        VkWriteDescriptorSet writes[kImages + 13]{}; // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22 FIX-ATMO2 FEAT-GRASSMASK FEAT-VOLFOG FEAT-VOLFOG2 FEAT-BOUNCE FEAT-RELIEF
+        for (uint32_t i = 0; i <= kImages + 12; ++i) // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22 FIX-ATMO2 FEAT-GRASSMASK FEAT-VOLFOG FEAT-VOLFOG2 FEAT-BOUNCE FEAT-RELIEF
         {
             writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             writes[i].dstSet = fx.sets[f];
@@ -2515,13 +2518,18 @@ bool enhCreateEffects()
                 writes[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
                 writes[i].pImageInfo = &fogVolNhInitImg;
             }
-            else // FEAT-BOUNCE: kBounceBinding
+            else if (i == kBounceBinding) // FEAT-BOUNCE
             {
                 writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
                 writes[i].pBufferInfo = &bounceInit;
             }
+            else // FEAT-RELIEF: kReliefBinding
+            {
+                writes[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                writes[i].pImageInfo = &grassMaskImg;
+            }
         }
-        vkUpdateDescriptorSets(s_vk.device, kImages + 12, writes, 0, nullptr); // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22 FIX-ATMO2 FEAT-GRASSMASK FEAT-VOLFOG FEAT-VOLFOG2 FEAT-BOUNCE
+        vkUpdateDescriptorSets(s_vk.device, kImages + 13, writes, 0, nullptr); // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22 FIX-ATMO2 FEAT-GRASSMASK FEAT-VOLFOG FEAT-VOLFOG2 FEAT-BOUNCE FEAT-RELIEF
     }
 
     // FIX-SCN22: shadow history pass descriptor layout, pool, sets, and RG16F pipeline
@@ -3432,7 +3440,7 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
         const std::shared_ptr<const RdScenery> bScn = ps2xSceneryCurrent(bScnGen);
         ps2xBounceUpdate(bounceWanted, stage, bScn, bSunDir, settings.sunColor);
     }
-    if (stage.empty() || (!enhAnyEffect(settings) && !hasLamps && debugView != 6 && debugView != 7 && !settings.bounce.on && s_enh.fx.bounceFade <= 0.0f)) // FIX-SCN16 FEAT-LAMP FEAT-BOUNCE FEAT-BOUNCE2
+    if (stage.empty() || (!enhAnyEffect(settings) && !hasLamps && debugView != 6 && debugView != 7 && debugView != 8 && !settings.bounce.on && s_enh.fx.bounceFade <= 0.0f && !settings.relief.on)) // FIX-SCN16 FEAT-LAMP FEAT-BOUNCE FEAT-BOUNCE2 FEAT-RELIEF
     {
         s_loggedStage.clear();
         if (outGap) *outGap = kFxGapOther; // FIX-SCN17
@@ -4455,6 +4463,7 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
     u.bounceParams[1] = settings.bounce.sat;
     u.bounceParams[2] = settings.bounce.sky;
     u.bounceParams[3] = s_enh.fx.bounceFade;
+    u.reliefExtra[0] = (debugView == 8) ? 1.0f : 0.0f; // FEAT-RELIEF
     const VkDescriptorBufferInfo bounceInfo{
         (s_enh.fx.bounceBuf.buffer != VK_NULL_HANDLE) ? s_enh.fx.bounceBuf.buffer : s_enh.fx.bounceDummyBuf.buffer,
         0, VK_WHOLE_SIZE};
@@ -4528,8 +4537,10 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
     const VkDescriptorImageInfo fogVolImg{nearest, fogVolView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     const VkDescriptorImageInfo fogLightEndImg{nearest, fogLightEndView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     const VkDescriptorImageInfo fogVolNhImg{nearest, fogVolNonHazeView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    const VkImageView relView = (reliefView() != VK_NULL_HANDLE) ? reliefView() : s_enh.grassMaskView; // FEAT-RELIEF
+    const VkDescriptorImageInfo relImg{nearest, relView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}; // FEAT-RELIEF
 
-    VkWriteDescriptorSet mapWrites[9]{}; // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22 FEAT-VOLFOG FEAT-VOLFOG2 FEAT-BOUNCE
+    VkWriteDescriptorSet mapWrites[10]{}; // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22 FEAT-VOLFOG FEAT-VOLFOG2 FEAT-BOUNCE FEAT-RELIEF
     mapWrites[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
     mapWrites[0].dstSet = s_enh.fx.sets[s_vk.curFrame];
     mapWrites[0].dstBinding = 7;
@@ -4584,7 +4595,13 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
     mapWrites[8].descriptorCount = 1;
     mapWrites[8].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     mapWrites[8].pBufferInfo = &bounceInfo;
-    vkUpdateDescriptorSets(s_vk.device, 9, mapWrites, 0, nullptr); // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22 FEAT-VOLFOG FEAT-VOLFOG2 FEAT-BOUNCE
+    mapWrites[9].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; // FEAT-RELIEF
+    mapWrites[9].dstSet = s_enh.fx.sets[s_vk.curFrame];
+    mapWrites[9].dstBinding = 18;
+    mapWrites[9].descriptorCount = 1;
+    mapWrites[9].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    mapWrites[9].pImageInfo = &relImg;
+    vkUpdateDescriptorSets(s_vk.device, 10, mapWrites, 0, nullptr); // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22 FEAT-VOLFOG FEAT-VOLFOG2 FEAT-BOUNCE FEAT-RELIEF
 
     enhBuildChain();
     if (settings.shafts.on && u.shafts[1] > 0.0f) // FIX-ATMO2: diagnostic log for lightShafts()
@@ -5340,6 +5357,10 @@ bool enhStage(const RdEnhanceFrame &frame) // FEAT-FSR2: was the body of enhance
     if (!skipGrassForSample)
         enhDrawGrass(frame); // FEAT-GRASS FEAT-GRASSSOFT: draw after world pass ends into LOADed colour+depth
     enhDrawGrassMask(skipGrassForSample); // FEAT-GRASSMASK
+    { // FEAT-RELIEF
+        const RdEnhanceSettings relSettings = ps2xEnhanceSettings();
+        reliefDraw(frame, relSettings.relief.on || (view == 8), relSettings.relief.depth, relSettings.relief.distance);
+    }
 
     const bool useMsaa = (s_vk.msaaSamples > VK_SAMPLE_COUNT_1_BIT && s_vk.resolveImage != VK_NULL_HANDLE);
     const VkImage srcImage = useMsaa ? s_vk.resolveImage : s_vk.colorImage;
@@ -5413,7 +5434,7 @@ bool enhStage(const RdEnhanceFrame &frame) // FEAT-FSR2: was the body of enhance
     {
         enhDrawWithDepth(s_enh.dbgPipeline, s_enh.dbgPipeLayout, s_enh.sets[s_vk.curFrame], &push, useMsaa);
     }
-    else if ((view == 0 || view == 4 || view == 5 || view == 6 || view == 7) && enhApplyEffects(frame, useMsaa, &fxGapOutcome)) // FEAT-ENH4 FEAT-SCN2 FEAT-SCN7 FIX-SCN16 FEAT-BOUNCE
+    else if ((view == 0 || view == 4 || view == 5 || view == 6 || view == 7 || view == 8) && enhApplyEffects(frame, useMsaa, &fxGapOutcome)) // FEAT-ENH4 FEAT-SCN2 FEAT-SCN7 FIX-SCN16 FEAT-BOUNCE FEAT-RELIEF
     {
     }
     else

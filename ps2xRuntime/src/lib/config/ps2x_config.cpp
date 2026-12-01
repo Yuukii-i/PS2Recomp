@@ -381,6 +381,7 @@ void ps2xGfxInitLazy() // FIX-P1
         else if (dbg && !std::strcmp(dbg, "characters")) s_gfxEnhanceDebug.store(5); // FEAT-SCN7
         else if (dbg && !std::strcmp(dbg, "shadows")) s_gfxEnhanceDebug.store(6); // FIX-SCN16
         else if (dbg && !std::strcmp(dbg, "bounce")) s_gfxEnhanceDebug.store(7); // FEAT-BOUNCE
+        else if (dbg && !std::strcmp(dbg, "relief")) s_gfxEnhanceDebug.store(8); // FEAT-RELIEF
 
         const char *fgIn = std::getenv("PS2X_FG_INPUTS"); // FEAT-FSR1
         s_gfxFgInputs.store(fgIn && std::strcmp(fgIn, "1") == 0); // FEAT-FSR1
@@ -449,7 +450,7 @@ int ps2xEnhanceDebugView() // FEAT-ENH2
 void ps2xEnhanceSetDebugView(int view) // FEAT-ENH2
 {
     ps2xGfxInitLazy();
-    s_gfxEnhanceDebug.store((view >= 1 && view <= 7) ? view : 0); // FEAT-FSR1 FEAT-SCN2 FEAT-SCN7 FIX-SCN16 FEAT-BOUNCE
+    s_gfxEnhanceDebug.store((view >= 1 && view <= 8) ? view : 0); // FEAT-FSR1 FEAT-SCN2 FEAT-SCN7 FIX-SCN16 FEAT-BOUNCE FEAT-RELIEF
 }
 
 bool ps2xEnhanceFgInputsOn() // FEAT-FSR1

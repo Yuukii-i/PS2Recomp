@@ -84,6 +84,7 @@ layout(std140, set = 0, binding = 6) uniform Settings {
     vec4 uBounceOriginCell; // FEAT-BOUNCE: xyz = grid origin, w = cell size (0 when not ready)
     vec4 uBounceCounts;     // FEAT-BOUNCE: x = nx, y = ny, z = nz, w = debugView7 (0/1)
     vec4 uBounceParams;     // FEAT-BOUNCE2: x = strength, y = sat, z = sky, w = fade (0..1)
+    vec4 uReliefExtra;      // FEAT-RELIEF: x = debugView8 (0/1)
 };
 
 layout(set = 0, binding = 7) uniform sampler2DShadow uSunMap; // FEAT-SCN4
@@ -99,6 +100,7 @@ layout(set = 0, binding = 16) uniform sampler2D uFogVolNonHaze; // FEAT-VOLFOG2
 layout(std430, set = 0, binding = 17) readonly buffer BounceGrid { // FEAT-BOUNCE
     vec4 uBounceProbes[];
 };
+layout(set = 0, binding = 18) uniform sampler2D uReliefTex; // FEAT-RELIEF
 
 layout(location = 0) out vec4 oColor;
 
@@ -696,6 +698,22 @@ void main()
         float gridFade = 1.0;
         vec4 b = sampleBounceLight(s.world, n, gridFade);
         oColor = vec4((b.rgb * 2.0 + vec3(0.25 * b.a)) * gridFade, 1.0);
+        return;
+    }
+    if (uReliefExtra.x > 0.5) // FEAT-RELIEF: "Relief" debug view (8)
+    {
+        vec4 rel = texelFetch(uReliefTex, ivec2(p), 0);
+        if (rel.a > 0.0 && !s.sky)
+        {
+            vec3 rn = normalize(rel.rgb * 2.0 - 1.0);
+            vec3 sdir = (uSunDir.w > 0.5) ? normalize(uSunDir.xyz) : vec3(0.0, 1.0, 0.0);
+            float grey = (0.25 + 0.75 * max(dot(rn, sdir), 0.0)) * mix(0.7, 1.15, rel.a);
+            oColor = vec4(vec3(grey), 1.0);
+        }
+        else
+        {
+            oColor = vec4(source.rgb * 0.3, 1.0);
+        }
         return;
     }
 
