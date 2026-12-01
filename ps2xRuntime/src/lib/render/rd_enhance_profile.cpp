@@ -24,6 +24,7 @@ namespace {
 
 enum class ValueType {
     Bool,
+    Int, // FEAT-DOF1
     Float,
     Float3,
 };
@@ -79,6 +80,8 @@ static const FieldAccessor kFields[] = {
     SETTING_FIELD("dof.focus", ValueType::Float, dof.focus),
     SETTING_FIELD("dof.range", ValueType::Float, dof.range),
     SETTING_FIELD("dof.blur", ValueType::Float, dof.blur),
+    SETTING_FIELD("dof.mode", ValueType::Int, dof.mode), // FEAT-DOF1
+    SETTING_FIELD("dof.highlights", ValueType::Float, dof.highlights), // FEAT-DOF1
 
     // Shafts
     SETTING_FIELD("shafts.on", ValueType::Bool, shafts.on),
@@ -308,6 +311,15 @@ static bool parseIniFile(const std::filesystem::path &path,
                 return false;
             }
             values.push_back(bVal ? 1.0f : 0.0f);
+        } else if (field->type == ValueType::Int) { // FEAT-DOF1
+            const std::string t = trimString(val);
+            char *end = nullptr;
+            const long iVal = std::strtol(t.c_str(), &end, 10);
+            if (t.empty() || !end || *end != '\0') {
+                errLine = lineNum;
+                return false;
+            }
+            values.push_back(static_cast<float>(iVal));
         } else if (field->type == ValueType::Float) {
             float fVal = 0.0f;
             if (!parseFloat(val, fVal)) {
@@ -336,6 +348,8 @@ static void applyField(RdEnhanceSettings &settings, const FieldAccessor *field, 
     char *base = reinterpret_cast<char *>(&settings) + field->offset;
     if (field->type == ValueType::Bool) {
         *reinterpret_cast<bool *>(base) = (vals[0] != 0.0f);
+    } else if (field->type == ValueType::Int) { // FEAT-DOF1
+        *reinterpret_cast<int *>(base) = static_cast<int>(std::lround(vals[0]));
     } else if (field->type == ValueType::Float) {
         *reinterpret_cast<float *>(base) = vals[0];
     } else if (field->type == ValueType::Float3) {
@@ -677,6 +691,8 @@ bool ps2xEnhanceSave(bool wholeLevel) {
         out << field.key << "=";
         if (field.type == ValueType::Bool) {
             out << (*reinterpret_cast<const bool *>(base) ? "1" : "0");
+        } else if (field.type == ValueType::Int) { // FEAT-DOF1
+            out << *reinterpret_cast<const int *>(base);
         } else if (field.type == ValueType::Float) {
             out << *reinterpret_cast<const float *>(base);
         } else if (field.type == ValueType::Float3) {

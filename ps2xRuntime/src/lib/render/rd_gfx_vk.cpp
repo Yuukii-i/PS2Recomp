@@ -870,6 +870,7 @@ std::filesystem::path getExeDir()
 void enhanceDestroyTargets(); // FEAT-ENH1 (rd_enhance_vk.inc)
 void sceneryDestroy(); // FEAT-SCN2 (rd_scenery_vk.inc)
 void reliefDestroy(); // FEAT-RELIEF (rd_relief_vk.inc)
+void dofDestroy(); // FEAT-DOF1 (rd_dof_vk.inc)
 void enhanceVerifyCollect(uint32_t frameIdx); // PROBE-ENH1
 
 enum PerfTsSlot // FEAT-PERFHUD
@@ -882,7 +883,9 @@ enum PerfTsSlot // FEAT-PERFHUD
     kPerfTsBloom1 = 5,
     kPerfTsShadow0 = 6,
     kPerfTsShadow1 = 7,
-    kPerfTsCount = 8
+    kPerfTsDof0 = 8, // FEAT-DOF1
+    kPerfTsDof1 = 9, // FEAT-DOF1
+    kPerfTsCount = 10
 };
 
 struct PerfHudState // FEAT-PERFHUD
@@ -923,6 +926,7 @@ struct PerfHudState // FEAT-PERFHUD
     float lastGpuFxMs = 0.0f;
     float lastGpuBloomMs = 0.0f;
     float lastGpuShadowMs = 0.0f;
+    float lastGpuDofMs = 0.0f; // FEAT-DOF1
     bool lastGpuValid = false;
     int lastGrassBlades = 0; // FEAT-GRASS
 
@@ -1018,11 +1022,12 @@ void perfHudBeginFrame(uint32_t frameIdx, VkCommandBuffer cmd) // FEAT-PERFHUD
                 const uint64_t delta = (raw[b][0] - raw[a][0]) & s_perf.tsMask;
                 return static_cast<float>(static_cast<double>(delta) * static_cast<double>(s_perf.timestampPeriod) * 1e-6);
             };
-            bool frameOk = false, fxOk = false, bloomOk = false, shadowOk = false;
+            bool frameOk = false, fxOk = false, bloomOk = false, shadowOk = false, dofOk = false;
             const float frameMs = pairMs(kPerfTsFrame0, kPerfTsFrame1, frameOk);
             const float fxMs = pairMs(kPerfTsFx0, kPerfTsFx1, fxOk);
             const float bloomMs = pairMs(kPerfTsBloom0, kPerfTsBloom1, bloomOk);
             const float shadowMs = pairMs(kPerfTsShadow0, kPerfTsShadow1, shadowOk);
+            const float dofMs = pairMs(kPerfTsDof0, kPerfTsDof1, dofOk); // FEAT-DOF1
             if (frameOk)
             {
                 std::lock_guard<std::mutex> lock(s_perf.mtx);
@@ -1030,6 +1035,7 @@ void perfHudBeginFrame(uint32_t frameIdx, VkCommandBuffer cmd) // FEAT-PERFHUD
                 s_perf.lastGpuFxMs = fxOk ? fxMs : 0.0f;
                 s_perf.lastGpuBloomMs = bloomOk ? bloomMs : 0.0f;
                 s_perf.lastGpuShadowMs = shadowOk ? shadowMs : 0.0f;
+                s_perf.lastGpuDofMs = dofOk ? dofMs : 0.0f; // FEAT-DOF1
                 s_perf.lastGpuValid = true;
             }
         }
@@ -1154,6 +1160,7 @@ void perfHudEndFrame(bool had3d) // FEAT-PERFHUD
             next.gpuFxMs = s_perf.lastGpuFxMs;
             next.gpuBloomMs = s_perf.lastGpuBloomMs;
             next.gpuShadowMs = s_perf.lastGpuShadowMs;
+            next.gpuDofMs = s_perf.lastGpuDofMs; // FEAT-DOF1
             next.grassBladesDrawn = s_perf.lastGrassBlades; // FEAT-GRASS
             s_perf.published = next;
         }
@@ -1165,12 +1172,12 @@ void perfHudEndFrame(bool had3d) // FEAT-PERFHUD
             s_perf.hasLogTp = true;
             if (next.gpuValid)
             {
-                ps2xSafeLog("[perfhud] fps=%.1f worst=%.2f gpu=%.2f fx=%.2f bloom=%.2f shadow=%.2f\n",
-                            next.fps, next.worstMs, next.gpuFrameMs, next.gpuFxMs, next.gpuBloomMs, next.gpuShadowMs);
+                ps2xSafeLog("[perfhud] fps=%.1f worst=%.2f gpu=%.2f fx=%.2f bloom=%.2f shadow=%.2f dof=%.2f\n",
+                            next.fps, next.worstMs, next.gpuFrameMs, next.gpuFxMs, next.gpuBloomMs, next.gpuShadowMs, next.gpuDofMs);
             }
             else
             {
-                ps2xSafeLog("[perfhud] fps=%.1f worst=%.2f gpu=n/a fx=n/a bloom=n/a shadow=n/a\n",
+                ps2xSafeLog("[perfhud] fps=%.1f worst=%.2f gpu=n/a fx=n/a bloom=n/a shadow=n/a dof=n/a\n",
                             next.fps, next.worstMs);
             }
         }
@@ -1185,6 +1192,7 @@ void destroyTargets()
     enhanceDestroyTargets(); // FEAT-ENH1
     sceneryDestroy(); // FEAT-SCN2
     reliefDestroy(); // FEAT-RELIEF
+    dofDestroy(); // FEAT-DOF1
     if (s_vk.colorView != VK_NULL_HANDLE)
     {
         vkDestroyImageView(s_vk.device, s_vk.colorView, nullptr);
@@ -4447,10 +4455,12 @@ void sceneryGetFlashMapInfo(bool &nearValid, bool &farValid, bool &charValid, bo
 VkImageView reliefView(); // FEAT-RELIEF
 VkImageView reliefGeoView(); // FEAT-RELIEF2
 void reliefDraw(const RdEnhanceFrame &frame, bool needed, float depth, float distance, float smooth, float flat); // FEAT-RELIEF FEAT-RELIEF2b FEAT-RELIEF2d
+void dofDraw(const RdEnhanceFrame &frame, bool useMsaa, bool debugFocus); // FEAT-DOF1
 } // namespace // FIX-SCN3
 #include "rd_enhance_vk.inc" // FEAT-ENH1
 #include "rd_scenery_vk.inc" // FEAT-SCN2
 #include "rd_relief_vk.inc" // FEAT-RELIEF
+#include "rd_dof_vk.inc" // FEAT-DOF1
 
 } // namespace rdgfx_vk
 

@@ -1323,10 +1323,7 @@ void main()
     }
 
     // Only the picture's detail is blurred; the darkening and fog above stay.
-    if (!s.sky && uDof.x > 0.0)
-        color += depthOfFieldDelta(s, p, source.rgb) * worldFactor * shade * (1.0 - fog); // FEAT-NIGHT
-
-    if (uBloom.x > 0.0)
+    if (uBloom.x > 0.0) // FEAT-DOF1: old depthOfFieldDelta removed
         color += bloomColor(p) * worldFactor; // FEAT-NIGHT
 
     if (uGrade.x > 0.0)

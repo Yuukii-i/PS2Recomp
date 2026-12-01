@@ -54,10 +54,12 @@ struct RdEnhanceSettings {
 
     struct Dof {
         bool on = false;
-        float strength = 0.0f;
+        float strength = 0.7f; // FEAT-DOF1
         float focus = 100.0f;
-        float range = 50.0f;
-        float blur = 1.0f;
+        float range = 150.0f; // FEAT-DOF1
+        float blur = 1.2f; // FEAT-DOF1
+        int mode = 0; // FEAT-DOF1: 0 character, 1 look, 2 fixed
+        float highlights = 0.3f; // FEAT-DOF1
     } dof;
 
     struct Shafts {
@@ -300,6 +302,7 @@ struct RdPerfHudData
     float gpuFxMs = 0.0f;
     float gpuBloomMs = 0.0f;
     float gpuShadowMs = 0.0f;
+    float gpuDofMs = 0.0f; // FEAT-DOF1
     float frameTimesMs[200] = {};
     int frameTimeCount = 0;
     int lampCount = 0;

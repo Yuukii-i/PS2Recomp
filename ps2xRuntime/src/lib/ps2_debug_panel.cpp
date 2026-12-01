@@ -2307,13 +2307,16 @@ namespace
         }
         ImGui::PopID();
 
-        if (group("Depth of field"))
+        if (group("Depth of field")) // FEAT-DOF1
         {
-            changed |= ImGui::Checkbox("On", &s.dof.on);
-            slider("Strength", s.dof.strength, 0.0f, 1.0f);
-            slider("Focus", s.dof.focus, 0.0f, 20000.0f);
-            slider("Range", s.dof.range, 0.0f, 20000.0f);
-            slider("Blur", s.dof.blur, 0.0f, 8.0f);
+            changed |= ImGui::Checkbox("Depth of field on##dofOn", &s.dof.on);
+            changed |= ImGui::Combo("Focus on##dofMode", &s.dof.mode, "Character\0Where you look\0Fixed distance\0");
+            slider("Strength##dofStrength", s.dof.strength, 0.0f, 1.0f);
+            slider("Range##dofRange", s.dof.range, 0.0f, 3000.0f);
+            slider("Blur (%)##dofBlur", s.dof.blur, 0.0f, 5.0f);
+            slider("Highlights##dofHighlights", s.dof.highlights, 0.0f, 1.0f);
+            if (s.dof.mode == 2)
+                slider("Focus##dofFocus", s.dof.focus, 0.0f, 20000.0f);
         }
         ImGui::PopID();
 
@@ -3179,7 +3182,7 @@ namespace
             ps2xEnhanceSetOn(enhanced);
         }
         int debugView = ps2xEnhanceDebugView(); // FEAT-ENH2
-        if (ImGui::Combo("Enhanced debug view", &debugView, "None\0Depth\0Grid\0Motion\0Scenery\0Characters\0Shadows\0Bounce light\0Relief\0")) // FEAT-ENH2 FEAT-FSR1 FEAT-SCN2 FEAT-SCN7 FIX-SCN16 FEAT-BOUNCE FEAT-RELIEF
+        if (ImGui::Combo("Enhanced debug view", &debugView, "None\0Depth\0Grid\0Motion\0Scenery\0Characters\0Shadows\0Bounce light\0Relief\0Focus\0")) // FEAT-ENH2 FEAT-FSR1 FEAT-SCN2 FEAT-SCN7 FIX-SCN16 FEAT-BOUNCE FEAT-RELIEF FEAT-DOF1
         {
             ps2xEnhanceSetDebugView(debugView);
         }
@@ -3462,12 +3465,12 @@ void PS2DebugPanel::draw(PS2Runtime &runtime)
                 ImGui::Text("Game (3D) %.1f fps", ph.gameFps);
             if (ph.gpuValid)
             {
-                ImGui::Text("GPU %.2f ms  fx %.2f  bloom %.2f  shadow %.2f",
-                            ph.gpuFrameMs, ph.gpuFxMs, ph.gpuBloomMs, ph.gpuShadowMs);
+                ImGui::Text("GPU %.2f ms  fx %.2f  bloom %.2f  shadow %.2f  dof %.2f",
+                            ph.gpuFrameMs, ph.gpuFxMs, ph.gpuBloomMs, ph.gpuShadowMs, ph.gpuDofMs);
             }
             else
             {
-                ImGui::Text("GPU n/a  fx n/a  bloom n/a  shadow n/a");
+                ImGui::Text("GPU n/a  fx n/a  bloom n/a  shadow n/a  dof n/a");
             }
             if (ph.frameTimeCount > 0)
             {

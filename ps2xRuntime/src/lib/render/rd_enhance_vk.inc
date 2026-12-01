@@ -2130,7 +2130,7 @@ bool enhAnyEffect(const RdEnhanceSettings &s)
 {
     return (s.grade.on && s.grade.strength > 0.0f) || (s.bloom.on && s.bloom.strength > 0.0f) ||
            (s.fog.on && s.fog.strength > 0.0f) || (s.ao.on && s.ao.strength > 0.0f) ||
-           (s.dof.on && s.dof.strength > 0.0f) || (s.shafts.on && s.shafts.strength > 0.0f) ||
+           (s.dof.on) || (s.shafts.on && s.shafts.strength > 0.0f) || // FEAT-DOF1
            (s.shadows.on && s.shadows.strength > 0.0f) ||
            (s.world.brightness != 1.0f || s.world.sky != 1.0f ||
             s.world.tint[0] != 1.0f || s.world.tint[1] != 1.0f || s.world.tint[2] != 1.0f) || // FEAT-NIGHT
@@ -5489,6 +5489,8 @@ bool enhStage(const RdEnhanceFrame &frame) // FEAT-FSR2: was the body of enhance
                                 &s_enh.sets[s_vk.curFrame], 0, nullptr);
         vkCmdDraw(s_vk.cmd, 3, 1, 0, 0);
     }
+    enhEndRendering(); // FEAT-DOF1
+    dofDraw(frame, useMsaa, view == 9); // FEAT-DOF1
     if (ps2xEnhanceOn())
     {
         enhFxGapRecord(fxGapOutcome); // FIX-SCN17
