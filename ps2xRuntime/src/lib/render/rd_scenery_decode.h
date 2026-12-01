@@ -32,10 +32,11 @@ struct RdSceneryActor { // FEAT-SCN8
     float radius = 0.0f;
 };
 
-struct RdWaterPiece { // FEAT-WATER1
+struct RdWaterPiece { // FEAT-WATER1 FEAT-WATER2
     RdSceneryPiece piece;
     std::string name;
     uint8_t origFlag32 = 1u;
+    bool isFoam = false;
 };
 
 struct RdScenery {

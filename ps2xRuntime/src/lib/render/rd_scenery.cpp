@@ -350,28 +350,44 @@ void ps2xSceneryTick(const uint8_t *rdram) {
         curPub = s_published; // FEAT-SCN8
     }
 
-    uint8_t *rwRdram = const_cast<uint8_t *>(rdram); // FEAT-WATER1 FEAT-WATER1b
+    uint8_t *rwRdram = const_cast<uint8_t *>(rdram); // FEAT-WATER1 FEAT-WATER1b FEAT-WATER2
     const bool enhanceOn = ps2xEnhanceOn();
-    if (stageChanged || !enhanceOn || !s_hideGameWater.load(std::memory_order_acquire) || !curPub) {
+    const bool hideTest = s_hideGameWater.load(std::memory_order_acquire);
+    const RdEnhanceSettings enhSettings = enhanceOn ? ps2xEnhanceSettings() : RdEnhanceSettings{};
+    const bool hideSea = enhanceOn && (hideTest || enhSettings.water.on);
+    const bool hideFoam = enhanceOn && (hideTest || (enhSettings.water.on && !enhSettings.water.foam));
+    if (stageChanged || !enhanceOn || (!hideSea && !hideFoam) || !curPub) {
         restoreWaterFlags(rwRdram);
     } else if (!curPub->water.empty()) {
         std::lock_guard<std::mutex> lock(s_waterPatchMutex);
         for (const RdWaterPiece &wp : curPub->water) {
             if (!waterRecordNameMatches(rdram, wp.piece.record, wp.name)) continue;
-            bool tracked = false;
-            for (const WaterTransBackup &wb : s_waterPatched) {
-                if (wb.record == wp.piece.record) {
-                    tracked = true;
-                    break;
+            const bool shouldHide = wp.isFoam ? hideFoam : hideSea;
+            if (shouldHide) {
+                bool tracked = false;
+                for (const WaterTransBackup &wb : s_waterPatched) {
+                    if (wb.record == wp.piece.record) {
+                        tracked = true;
+                        break;
+                    }
+                }
+                if (!tracked) {
+                    float curTy = 0.0f;
+                    std::memcpy(&curTy, rwRdram + wp.piece.record + 0x84u, sizeof(float));
+                    const float origTy = (curTy < -50000.0f) ? (curTy + 100000.0f) : curTy;
+                    s_waterPatched.push_back(WaterTransBackup{wp.piece.record, wp.name, origTy});
+                }
+                std::memcpy(rwRdram + wp.piece.record + 0x84u, &kWaterHiddenTy, sizeof(float));
+            } else {
+                for (size_t i = 0; i < s_waterPatched.size(); ++i) {
+                    if (s_waterPatched[i].record == wp.piece.record) {
+                        std::memcpy(rwRdram + wp.piece.record + 0x84u, &s_waterPatched[i].origTy, sizeof(float));
+                        s_waterPatched[i] = std::move(s_waterPatched.back());
+                        s_waterPatched.pop_back();
+                        break;
+                    }
                 }
             }
-            if (!tracked) {
-                float curTy = 0.0f;
-                std::memcpy(&curTy, rwRdram + wp.piece.record + 0x84u, sizeof(float));
-                const float origTy = (curTy < -50000.0f) ? (curTy + 100000.0f) : curTy;
-                s_waterPatched.push_back(WaterTransBackup{wp.piece.record, wp.name, origTy});
-            }
-            std::memcpy(rwRdram + wp.piece.record + 0x84u, &kWaterHiddenTy, sizeof(float));
         }
     }
 

@@ -2783,8 +2783,17 @@ namespace
         }
         ImGui::PopID();
 
-        if (group("Water")) // FEAT-WATER1
+        if (group("Water")) // FEAT-WATER1 FEAT-WATER2
         {
+            changed |= ImGui::Checkbox("Water on##waterOn", &s.water.on);
+            slider("Height offset##waterOffset", s.water.offset, -10.0f, 10.0f);
+            color("Shallow colour##waterShallow", s.water.shallow);
+            color("Deep colour##waterDeep", s.water.deep);
+            slider("Clarity##waterClarity", s.water.clarity, 0.0f, 1.0f);
+            slider("Waves##waterWaves", s.water.waves, 0.0f, 2.0f);
+            slider("Sparkle##waterSparkle", s.water.sparkle, 0.0f, 2.0f);
+            color("Sky reflection##waterSky", s.water.sky);
+            changed |= ImGui::Checkbox("Keep original foam##waterFoam", &s.water.foam);
             bool hideWater = ps2xHideGameWater();
             if (ImGui::Checkbox("Hide game water##hideGameWater", &hideWater))
                 ps2xSetHideGameWater(hideWater);
@@ -3473,12 +3482,12 @@ void PS2DebugPanel::draw(PS2Runtime &runtime)
                 ImGui::Text("Game (3D) %.1f fps", ph.gameFps);
             if (ph.gpuValid)
             {
-                ImGui::Text("GPU %.2f ms  fx %.2f  bloom %.2f  shadow %.2f  dof %.2f",
-                            ph.gpuFrameMs, ph.gpuFxMs, ph.gpuBloomMs, ph.gpuShadowMs, ph.gpuDofMs);
+                ImGui::Text("GPU %.2f ms  fx %.2f  bloom %.2f  shadow %.2f  dof %.2f  water %.2f",
+                            ph.gpuFrameMs, ph.gpuFxMs, ph.gpuBloomMs, ph.gpuShadowMs, ph.gpuDofMs, ph.gpuWaterMs); // FEAT-WATER2b
             }
             else
             {
-                ImGui::Text("GPU n/a  fx n/a  bloom n/a  shadow n/a  dof n/a");
+                ImGui::Text("GPU n/a  fx n/a  bloom n/a  shadow n/a  dof n/a  water n/a"); // FEAT-WATER2b
             }
             if (ph.frameTimeCount > 0)
             {

@@ -2136,7 +2136,8 @@ bool enhAnyEffect(const RdEnhanceSettings &s)
             s.world.tint[0] != 1.0f || s.world.tint[1] != 1.0f || s.world.tint[2] != 1.0f) || // FEAT-NIGHT
            (s.form.strength > 0.0f) || // FEAT-FORM
            (s.skySun.on) || // FEAT-OURSUN
-           (s.fogv.on); // FEAT-VOLFOG
+           (s.fogv.on) || // FEAT-VOLFOG
+           (s.water.on); // FEAT-WATER2
 }
 
 // False: no usable camera this frame.
@@ -5397,13 +5398,15 @@ bool enhStage(const RdEnhanceFrame &frame) // FEAT-FSR2: was the body of enhance
     enhEndRendering();
     if (!skipGrassForSample)
         enhDrawGrass(frame); // FEAT-GRASS FEAT-GRASSSOFT: draw after world pass ends into LOADed colour+depth
+    const bool useMsaa = (s_vk.msaaSamples > VK_SAMPLE_COUNT_1_BIT && s_vk.resolveImage != VK_NULL_HANDLE); // FEAT-WATER2
+    if (view != 10) // FEAT-WATER2: draw water before grass mask, relief, and effects
+        waterDraw(frame, useMsaa);
     enhDrawGrassMask(skipGrassForSample); // FEAT-GRASSMASK
     { // FEAT-RELIEF FEAT-RELIEF2b FEAT-RELIEF2d
         const RdEnhanceSettings relSettings = ps2xEnhanceSettings();
         reliefDraw(frame, relSettings.relief.on || (view == 8) || (s_enh.fx.reliefFade > 0.0f), relSettings.relief.depth, relSettings.relief.distance, relSettings.relief.smooth, relSettings.relief.flat);
     }
 
-    const bool useMsaa = (s_vk.msaaSamples > VK_SAMPLE_COUNT_1_BIT && s_vk.resolveImage != VK_NULL_HANDLE);
     const VkImage srcImage = useMsaa ? s_vk.resolveImage : s_vk.colorImage;
     VkImageLayout &srcLayout = useMsaa ? s_vk.resolveLayout : s_vk.colorLayout;
 

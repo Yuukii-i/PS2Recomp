@@ -211,6 +211,19 @@ struct RdEnhanceSettings {
         float flat = 1.0f;
     } relief;
 
+    // FEAT-WATER2
+    struct Water {
+        bool on = false;
+        float offset = 0.0f;
+        float shallow[3] = {0.35f, 0.92f, 0.85f};
+        float deep[3] = {0.02f, 0.28f, 0.62f};
+        float clarity = 0.7f;
+        float waves = 1.0f;
+        float sparkle = 1.0f;
+        float sky[3] = {0.62f, 0.82f, 1.0f};
+        bool foam = true;
+    } water;
+
     float sunDir[3] = {0.0f, 1.0f, 0.0f};
     float sunColor[3] = {1.0f, 1.0f, 1.0f};
     float ambient[3] = {0.2f, 0.2f, 0.2f};
@@ -303,6 +316,7 @@ struct RdPerfHudData
     float gpuBloomMs = 0.0f;
     float gpuShadowMs = 0.0f;
     float gpuDofMs = 0.0f; // FEAT-DOF1
+    float gpuWaterMs = 0.0f; // FEAT-WATER2b
     float frameTimesMs[200] = {};
     int frameTimeCount = 0;
     int lampCount = 0;

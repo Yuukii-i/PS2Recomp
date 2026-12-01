@@ -886,7 +886,9 @@ enum PerfTsSlot // FEAT-PERFHUD
     kPerfTsShadow1 = 7,
     kPerfTsDof0 = 8, // FEAT-DOF1
     kPerfTsDof1 = 9, // FEAT-DOF1
-    kPerfTsCount = 10
+    kPerfTsWater0 = 10, // FEAT-WATER2b
+    kPerfTsWater1 = 11, // FEAT-WATER2b
+    kPerfTsCount = 12
 };
 
 struct PerfHudState // FEAT-PERFHUD
@@ -928,6 +930,7 @@ struct PerfHudState // FEAT-PERFHUD
     float lastGpuBloomMs = 0.0f;
     float lastGpuShadowMs = 0.0f;
     float lastGpuDofMs = 0.0f; // FEAT-DOF1
+    float lastGpuWaterMs = 0.0f; // FEAT-WATER2b
     bool lastGpuValid = false;
     int lastGrassBlades = 0; // FEAT-GRASS
 
@@ -1023,12 +1026,13 @@ void perfHudBeginFrame(uint32_t frameIdx, VkCommandBuffer cmd) // FEAT-PERFHUD
                 const uint64_t delta = (raw[b][0] - raw[a][0]) & s_perf.tsMask;
                 return static_cast<float>(static_cast<double>(delta) * static_cast<double>(s_perf.timestampPeriod) * 1e-6);
             };
-            bool frameOk = false, fxOk = false, bloomOk = false, shadowOk = false, dofOk = false;
+            bool frameOk = false, fxOk = false, bloomOk = false, shadowOk = false, dofOk = false, waterOk = false;
             const float frameMs = pairMs(kPerfTsFrame0, kPerfTsFrame1, frameOk);
             const float fxMs = pairMs(kPerfTsFx0, kPerfTsFx1, fxOk);
             const float bloomMs = pairMs(kPerfTsBloom0, kPerfTsBloom1, bloomOk);
             const float shadowMs = pairMs(kPerfTsShadow0, kPerfTsShadow1, shadowOk);
             const float dofMs = pairMs(kPerfTsDof0, kPerfTsDof1, dofOk); // FEAT-DOF1
+            const float waterMs = pairMs(kPerfTsWater0, kPerfTsWater1, waterOk); // FEAT-WATER2b
             if (frameOk)
             {
                 std::lock_guard<std::mutex> lock(s_perf.mtx);
@@ -1037,6 +1041,7 @@ void perfHudBeginFrame(uint32_t frameIdx, VkCommandBuffer cmd) // FEAT-PERFHUD
                 s_perf.lastGpuBloomMs = bloomOk ? bloomMs : 0.0f;
                 s_perf.lastGpuShadowMs = shadowOk ? shadowMs : 0.0f;
                 s_perf.lastGpuDofMs = dofOk ? dofMs : 0.0f; // FEAT-DOF1
+                s_perf.lastGpuWaterMs = waterOk ? waterMs : 0.0f; // FEAT-WATER2b
                 s_perf.lastGpuValid = true;
             }
         }
@@ -1162,6 +1167,7 @@ void perfHudEndFrame(bool had3d) // FEAT-PERFHUD
             next.gpuBloomMs = s_perf.lastGpuBloomMs;
             next.gpuShadowMs = s_perf.lastGpuShadowMs;
             next.gpuDofMs = s_perf.lastGpuDofMs; // FEAT-DOF1
+            next.gpuWaterMs = s_perf.lastGpuWaterMs; // FEAT-WATER2b
             next.grassBladesDrawn = s_perf.lastGrassBlades; // FEAT-GRASS
             s_perf.published = next;
         }
@@ -1173,12 +1179,12 @@ void perfHudEndFrame(bool had3d) // FEAT-PERFHUD
             s_perf.hasLogTp = true;
             if (next.gpuValid)
             {
-                ps2xSafeLog("[perfhud] fps=%.1f worst=%.2f gpu=%.2f fx=%.2f bloom=%.2f shadow=%.2f dof=%.2f\n",
-                            next.fps, next.worstMs, next.gpuFrameMs, next.gpuFxMs, next.gpuBloomMs, next.gpuShadowMs, next.gpuDofMs);
+                ps2xSafeLog("[perfhud] fps=%.1f worst=%.2f gpu=%.2f fx=%.2f bloom=%.2f shadow=%.2f dof=%.2f water=%.2f\n",
+                            next.fps, next.worstMs, next.gpuFrameMs, next.gpuFxMs, next.gpuBloomMs, next.gpuShadowMs, next.gpuDofMs, next.gpuWaterMs);
             }
             else
             {
-                ps2xSafeLog("[perfhud] fps=%.1f worst=%.2f gpu=n/a fx=n/a bloom=n/a shadow=n/a dof=n/a\n",
+                ps2xSafeLog("[perfhud] fps=%.1f worst=%.2f gpu=n/a fx=n/a bloom=n/a shadow=n/a dof=n/a water=n/a\n",
                             next.fps, next.worstMs);
             }
         }
@@ -4458,6 +4464,7 @@ VkImageView reliefView(); // FEAT-RELIEF
 VkImageView reliefGeoView(); // FEAT-RELIEF2
 void reliefDraw(const RdEnhanceFrame &frame, bool needed, float depth, float distance, float smooth, float flat); // FEAT-RELIEF FEAT-RELIEF2b FEAT-RELIEF2d
 void dofDraw(const RdEnhanceFrame &frame, bool useMsaa, bool debugFocus); // FEAT-DOF1
+void waterDraw(const RdEnhanceFrame &frame, bool useMsaa); // FEAT-WATER2
 void waterDrawDebug(const RdEnhanceFrame &frame, bool useMsaa); // FEAT-WATER1
 } // namespace // FIX-SCN3
 #include "rd_enhance_vk.inc" // FEAT-ENH1

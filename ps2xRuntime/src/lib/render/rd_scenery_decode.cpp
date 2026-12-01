@@ -1195,11 +1195,18 @@ bool rdSceneryDecode(const uint8_t *rdram, size_t size, RdScenery &out) {
                 }
             }
 
-            if (isWaterRec) { // FEAT-WATER1
+            if (isWaterRec) { // FEAT-WATER1 FEAT-WATER2
                 RdWaterPiece wp;
                 wp.piece = piece;
                 wp.name = recName;
                 wp.origFlag32 = flag32;
+                std::string low;
+                low.reserve(recName.size());
+                for (char ch : recName) {
+                    const unsigned char u = static_cast<unsigned char>(ch);
+                    low.push_back((u >= 'A' && u <= 'Z') ? static_cast<char>(u + ('a' - 'A')) : ch);
+                }
+                wp.isFoam = (low.find("nami") != std::string::npos);
                 out.water.push_back(std::move(wp));
             }
             if (keepPiece) {
