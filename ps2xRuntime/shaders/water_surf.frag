@@ -31,6 +31,7 @@ layout(std140, set = 0, binding = 0) uniform WaterSurfUniforms {
 
 layout(location = 0) in vec3 inWorldPos; // FEAT-T34: displaced clipmap mesh world position
 layout(location = 1) in vec2 inUndispXz; // FEAT-T46: undisplaced world XZ for map lookups
+layout(location = 2) in float inRipH; // FEAT-T67: applied ripple displacement for depth/shading guard
 
 layout(set = 0, binding = 1) uniform sampler2D uSceneColor;
 layout(set = 0, binding = 2) uniform sampler2D uSceneDepth;
@@ -685,13 +686,14 @@ void main()
     float waterDepth = 20.0; // FEAT-T39
     if (enRefract)
     {
+        float shadeWaterY = waterY - min(inRipH, 0.0); // FEAT-T67: shading depth/alpha must not see water as gone due to ripple dip
         bool inSbBounds = false;
         float sbY = sampleSeabedY(inUndispXz, inSbBounds); // FEAT-T46: undisplaced map lookup
         waterDepth = 500.0;
         if (inSbBounds)
-            waterDepth = mix(500.0, max(waterY - sbY, 0.0), mapEdgeBlend(inUndispXz));
+            waterDepth = mix(500.0, max(shadeWaterY - sbY, 0.0), mapEdgeBlend(inUndispXz));
         if (hasScene)
-            waterDepth = min(waterDepth, max(waterY - sceneWorld.y, 0.0));
+            waterDepth = min(waterDepth, max(shadeWaterY - sceneWorld.y, 0.0));
     }
 
     // FEAT-WATER4 FEAT-WATER4b FEAT-T21: near coast waves unchanged inside ~120 units; 3-cascade FFT ocean beyond
@@ -829,8 +831,9 @@ void main()
     vec2 waveGrad = (fineGrad * fineFootFade + medChop) * mix(1.0, 0.55, wildMask * farMix); // FEAT-T33 FEAT-T34 FEAT-T35
     float waveAmp = uWaterParam.z * 0.14 * calm;
 
-    // FEAT-T6 FEAT-T21: 1024x1024 ripple field (fine rings + clamped slope + breaking-spot bubbly foam)
+    // FEAT-T6 FEAT-T21 FEAT-T66: 1024x1024 ripple field (natural wake + splash normals + noise-broken foam)
     float reactFoamAmt = 0.0;
+    vec2 rippleNGrad = vec2(0.0);
     if (enRipple && uWaterParam4.z > 0.001) // FEAT-T39
     {
         vec2 rUv = (hitPos.xz - uWaterParam4.xy) / 256.0;
@@ -842,21 +845,22 @@ void main()
             float rR = texture(uRippleTex, rUv + vec2(rt, 0.0)).r;
             float rD = texture(uRippleTex, rUv - vec2(0.0, rt)).r;
             float rU = texture(uRippleTex, rUv + vec2(0.0, rt)).r;
-            vec2 rGrad = vec2(rR - rL, rU - rD) * 0.5;
+            vec2 rGrad = vec2(rR - rL, rU - rD) * (2.0 * max(uWaterParam5.x, 0.25) * 1.35); // FEAT-T67: normals still react at reactdisp=0
             float rLen = length(rGrad);
-            if (rLen > 0.25)
-                rGrad *= (0.25 / rLen);
+            if (rLen > 0.85)
+                rGrad *= (0.85 / rLen);
             vec2 edge = min(rUv, 1.0 - rUv);
             float winFade = smoothstep(0.01, 0.08, min(edge.x, edge.y));
-            waveGrad += rGrad * (uWaterParam4.z * 4.5 * winFade);
+            rippleNGrad = rGrad * winFade;
             float bubbleNoise = texture(uSparkleNet, hitPos.xz * 0.09 + vec2(time * 0.012, -time * 0.01)).r;
-            float breakMask = smoothstep(0.16, 0.42, rC.b + min(rLen, 0.25) * 0.9);
-            reactFoamAmt = clamp(breakMask * smoothstep(0.32, 0.72, bubbleNoise) * uWaterParam4.w * uWaterParam4.z * winFade, 0.0, 0.85);
+            float breakMask = smoothstep(0.08, 0.45, rC.b);
+            reactFoamAmt = clamp(breakMask * smoothstep(0.30, 0.72, bubbleNoise) * uWaterParam4.w * max(uWaterParam4.z, 0.35) * winFade, 0.0, 0.90);
         }
     }
     vec3 nearN = normalize(vec3(waveGrad.x * waveAmp, 1.0, waveGrad.y * waveAmp));
     float nearFarMix = stillMode ? 0.25 : max(wildMask, guideWeight * smoothstep(0.2, 2.5, waterDepth)); // FEAT-T43
     vec3 N = normalize(mix(nearN, farN, nearFarMix));
+    N = normalize(vec3(N.x + rippleNGrad.x, N.y, N.z + rippleNGrad.y)); // FEAT-T66: apply ripple normals in all depths/modes
 
     // Clear shallows refraction (reject samples above water, e.g. characters)
     vec2 uvMin = vpMin * uTarget.zw + 0.5 * uTarget.zw;
@@ -1017,7 +1021,7 @@ void main()
             float seaPatch = smoothstep(0.52, 0.84, seaNoise);
             seaCover = clamp(wildMask * farMix * (crestFoam + crestGlow * 0.35) * seaPatch * clamp(uWaterParam6.z, 0.0, 2.0) * clamp(uWaterParam10.w, 0.0, 2.0), 0.0, 1.0);
         }
-        float foamDensity = clamp(simFoam + seaCover + reactFoamAmt * 0.55, 0.0, 1.0); // FEAT-T52: foamamount applied inside samplePorousFoam
+        float foamDensity = clamp(simFoam + seaCover + reactFoamAmt * 0.85, 0.0, 1.0); // FEAT-T52 FEAT-T66: foamamount applied inside samplePorousFoam
         totalFoam = samplePorousFoam(hitPos.xz, time, gDir, foamDensity, foot, foamStruct);
     }
     float hitBeach = enMaps ? obst.a : 1.0; // FEAT-T59

@@ -42,6 +42,7 @@ layout(set = 0, binding = 18) uniform sampler2D uReflectMap; // FEAT-T44
 
 layout(location = 0) out vec3 outWorldPos;
 layout(location = 1) out vec2 outUndispXz; // FEAT-T46: undisplaced world XZ for map lookups
+layout(location = 2) out float outRipH; // FEAT-T67: applied ripple displacement for depth/shading guard
 
 float sampleBilinearR32Lod(sampler2D tex, vec2 uv) // FEAT-T47
 {
@@ -299,7 +300,7 @@ void main()
     float meshFade14 = 1.0 - smoothstep(3.0, 6.0, effSpacing); // FEAT-T46: filter fine features by cell spacing
     float meshFadeRefl = 1.0 - smoothstep(6.0, 16.0, effSpacing);
     float meshFadeSw = 1.0 - smoothstep(4.0, 10.0, effSpacing);
-    float meshFadeRip = 1.0 - smoothstep(1.0, 3.0, effSpacing);
+    float meshFadeRip = 1.0 - smoothstep(3.5, 9.0, effSpacing); // FEAT-T66: keep full ripple disp at L0 for all quality levels
     if (!stillMode) // FEAT-T43 FEAT-T44: forward-moving guided waves + obstacle crash + reflected waves + beach swash
     {
         vec4 reflMap = enMaps ? textureLod(uReflectMap, arrUv, mapLod) : vec4(0.0, 120.0, 0.0, 0.0);
@@ -353,11 +354,18 @@ void main()
     }
     float finalWaveH = enWaveGeom ? mix(waveH, bayH, guideWeight) : 0.0;
     vec2 finalDispXz = enWaveGeom ? (waveDispXz * (1.0 - guideWeight)) : vec2(0.0);
-    float ripH = enRipple ? (sampleRippleHeightLod(xz) * uWaterParam5.x * 0.25 * meshFadeRip) : 0.0;
+    float ripH = enRipple ? (sampleRippleHeightLod(xz) * uWaterParam5.x * 1.35 * meshFadeRip) : 0.0; // FEAT-T66
+    // FEAT-T67: hard depth limit with soft knee (no flat-bottomed disc) + upward limit
+    float maxDown = min(0.35, 0.25 * depth);
+    if (ripH < 0.0)
+        ripH = (maxDown > 1e-5) ? (-maxDown * tanh((-ripH) / maxDown)) : 0.0;
+    else if (ripH > 0.0)
+        ripH = 0.9 * tanh(ripH / 0.9);
 
     vec3 worldPos = vec3(xz.x + finalDispXz.x, localLevel + swashH + ripH + finalWaveH - 0.02 * lvl, xz.y + finalDispXz.y); // FEAT-T48: finer level wins depth test without z-fighting
     outWorldPos = worldPos;
     outUndispXz = xz; // FEAT-T46
+    outRipH = ripH; // FEAT-T67
     vec4 clipPos = uClipFromWorld * vec4(worldPos, 1.0);
     if (clipPos.w > 0.0) // FEAT-T38: keep far vertices inside clip volume (no far-plane arc cut)
         clipPos.z = min(clipPos.z, clipPos.w * 0.99999);

@@ -233,6 +233,37 @@ struct RdWaterVkState
     bool hasRippleOrigin = false;
     std::chrono::steady_clock::time_point prevRippleTp{};
 
+    // FEAT-T66: multi-actor ripple tracking + UBO (up to 16 nearest actors in 256-unit window)
+    static constexpr uint32_t kMaxRippleActors = 16u;
+    struct RippleActorGpu {
+        float posRad[4] = {};
+        float velImm[4] = {};
+        float state[4] = {};
+    };
+    struct RippleActorsUbo {
+        float actorCount[4] = {};
+        RippleActorGpu actors[kMaxRippleActors]{};
+    };
+    struct TrackedRippleActor {
+        float x = 0.0f, y = 0.0f, z = 0.0f;
+        float radius = 4.0f;
+        float vx = 0.0f, vy = 0.0f, vz = 0.0f;
+        float prevVy = 0.0f;
+        float speed = 0.0f;
+        float immersion = 0.0f;
+        float idleTimer = 1.2f;
+        float idleSeed = 0.0f;
+        float idleDur = 0.0f;
+        float splashCooldown = 0.0f; // FEAT-T67: prevent multi-frame burst re-injection per event
+        bool isPlayer = false;
+        bool inWater = false;
+    };
+    std::vector<BufferCopy> rippleActorUbos;
+    std::vector<TrackedRippleActor> trackedActors;
+    bool hasPrevActors = false;
+    std::chrono::steady_clock::time_point lastActorLogTp{};
+    bool hasLastActorLogTp = false;
+
     // FEAT-T43: 512x512 Eikonal arrival-time + travel-dir + shelter map (RGBA16F)
     static constexpr uint32_t kArrivalSize = 512u;
     VkImage arrivalImg = VK_NULL_HANDLE;
@@ -1410,6 +1441,12 @@ void waterDestroySurfacePass()
     s_water.rippleWriteIdx = 0u;
     s_water.hasPrevChar = false;
     s_water.hasRippleOrigin = false;
+    for (BufferCopy &b : s_water.rippleActorUbos) // FEAT-T66
+        enhDestroyBuffer(b);
+    s_water.rippleActorUbos.clear();
+    s_water.trackedActors.clear();
+    s_water.hasPrevActors = false;
+    s_water.hasLastActorLogTp = false;
     enhDestroyBuffer(s_water.arrivalStaging); // FEAT-T43
     destroyImg(s_water.arrivalImg, s_water.arrivalMem, s_water.arrivalView);
     s_water.arrivalInit = false;
@@ -3260,20 +3297,30 @@ bool waterEnsureSurfacePass(bool useMsaa) // FEAT-WATER2
         s_water.rippleInit[ri] = false;
     }
     {
-        const VkDescriptorSetLayoutBinding rb[2] = {
+        const VkDescriptorSetLayoutBinding rb[3] = { // FEAT-T66: binding 2 = RippleActors UBO
             {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
-            {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
-        const VkDescriptorSetLayoutCreateInfo rdci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 2, rb};
+            {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            {2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
+        const VkDescriptorSetLayoutCreateInfo rdci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 3, rb};
         if (vkCreateDescriptorSetLayout(s_vk.device, &rdci, nullptr, &s_water.rippleSetLayout) != VK_SUCCESS)
             return failInit("ripple set layout");
         const VkPushConstantRange rpcr{VK_SHADER_STAGE_FRAGMENT_BIT, 0, 128u}; // FEAT-T6 FEAT-T19
         const VkPipelineLayoutCreateInfo rpci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &s_water.rippleSetLayout, 1, &rpcr};
         if (vkCreatePipelineLayout(s_vk.device, &rpci, nullptr, &s_water.ripplePipeLayout) != VK_SUCCESS)
             return failInit("ripple pipeline layout");
-        const VkDescriptorPoolSize rps{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4u * s_vk.framesInFlight};
-        const VkDescriptorPoolCreateInfo rdpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 2u * s_vk.framesInFlight, 1, &rps};
+        const VkDescriptorPoolSize rps[2] = {
+            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4u * s_vk.framesInFlight},
+            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2u * s_vk.framesInFlight}};
+        const VkDescriptorPoolCreateInfo rdpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 2u * s_vk.framesInFlight, 2, rps};
         if (vkCreateDescriptorPool(s_vk.device, &rdpci, nullptr, &s_water.rippleDescPool) != VK_SUCCESS)
             return failInit("ripple descriptor pool");
+        s_water.rippleActorUbos.assign(s_vk.framesInFlight, BufferCopy{});
+        for (uint32_t f = 0; f < s_vk.framesInFlight; ++f)
+        {
+            if (!createHostBuffer(sizeof(RdWaterVkState::RippleActorsUbo), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, s_water.rippleActorUbos[f]) ||
+                !s_water.rippleActorUbos[f].mapped || s_water.rippleActorUbos[f].buffer == VK_NULL_HANDLE)
+                return failInit("ripple actor ubo");
+        }
         s_water.rippleSets.assign(2u * s_vk.framesInFlight, VK_NULL_HANDLE);
         for (uint32_t f = 0; f < 2u * s_vk.framesInFlight; ++f)
         {
@@ -4753,12 +4800,13 @@ void waterDraw(const RdEnhanceFrame &frame, bool useMsaa) // FEAT-WATER2
             s_water.rippleInit[ri] = true;
         }
     }
-    if ((reactAmt > 0.001f || rainAmt > 0.001f) && s_water.ripplePipeline != VK_NULL_HANDLE) // FEAT-T6 FEAT-T12
+    if ((reactAmt > 0.001f || rainAmt > 0.001f) && s_water.ripplePipeline != VK_NULL_HANDLE) // FEAT-T6 FEAT-T12 FEAT-T66
     {
         const auto nowTp = std::chrono::steady_clock::now();
         float rDt = s_water.hasPrevChar ? std::chrono::duration<float>(nowTp - s_water.prevRippleTp).count() : (1.0f / 60.0f);
         rDt = std::clamp(rDt, 1e-4f, 0.1f);
         s_water.prevRippleTp = nowTp;
+        s_water.hasPrevChar = true;
 
         RdGrassPusher pushers[64];
         const size_t np = ps2xSceneryGrassPushers(pushers, 64);
@@ -4769,74 +4817,253 @@ void waterDraw(const RdEnhanceFrame &frame, bool useMsaa) // FEAT-WATER2
         }
         if (charIdx < 0 && np > 0u) charIdx = 0;
 
-        bool nearWater = false;
         float cx = 0.0f, cy = 0.0f, cz = 0.0f;
-        float prevCx = 0.0f, prevCy = 0.0f, prevCz = 0.0f;
-        bool hadPrev = s_water.hasPrevChar;
-        float vx = 0.0f, vz = 0.0f, speed = 0.0f, impulse = 0.0f, wetDepth = 1.0f;
         if (charIdx >= 0)
         {
             cx = pushers[charIdx].x;
             cy = pushers[charIdx].y;
             cz = pushers[charIdx].z;
+        }
+
+        constexpr float kRipWin = 256.0f;
+        constexpr float kRipTexel = kRipWin / static_cast<float>(RdWaterVkState::kRippleSize); // 0.25
+        if (!s_water.hasRippleOrigin && charIdx >= 0)
+        {
+            s_water.rippleOriginX = std::floor((cx - kRipWin * 0.5f) / kRipTexel) * kRipTexel;
+            s_water.rippleOriginZ = std::floor((cz - kRipWin * 0.5f) / kRipTexel) * kRipTexel;
+            s_water.hasRippleOrigin = true;
+        }
+        float shiftX = 0.0f, shiftZ = 0.0f;
+        if (charIdx >= 0)
+        {
+            const float newOX = std::floor((cx - kRipWin * 0.5f) / kRipTexel) * kRipTexel;
+            const float newOZ = std::floor((cz - kRipWin * 0.5f) / kRipTexel) * kRipTexel;
+            shiftX = std::round((newOX - s_water.rippleOriginX) / kRipTexel);
+            shiftZ = std::round((newOZ - s_water.rippleOriginZ) / kRipTexel);
+            s_water.rippleOriginX = newOX;
+            s_water.rippleOriginZ = newOZ;
+        }
+
+        auto nextRand = [&]() -> float {
+            s_water.splashRng ^= s_water.splashRng << 13;
+            s_water.splashRng ^= s_water.splashRng >> 17;
+            s_water.splashRng ^= s_water.splashRng << 5;
+            return static_cast<float>(s_water.splashRng & 0x00FFFFFFu) / 16777216.0f;
+        };
+
+        // Select actors inside the 256-unit window, nearest 16 to the player
+        struct CandActor { size_t idx; float dist2; };
+        std::vector<CandActor> cands;
+        cands.reserve(np);
+        const float winMinX = s_water.rippleOriginX;
+        const float winMaxX = s_water.rippleOriginX + kRipWin;
+        const float winMinZ = s_water.rippleOriginZ;
+        const float winMaxZ = s_water.rippleOriginZ + kRipWin;
+        for (size_t pi = 0; pi < np; ++pi)
+        {
+            const RdGrassPusher &p = pushers[pi];
+            const float pad = std::clamp(p.radius, 2.0f, 18.0f);
+            if (p.x < winMinX - pad || p.x > winMaxX + pad || p.z < winMinZ - pad || p.z > winMaxZ + pad)
+                continue;
+            const float dx = p.x - cx;
+            const float dz = p.z - cz;
+            cands.push_back(CandActor{pi, dx * dx + dz * dz});
+        }
+        std::sort(cands.begin(), cands.end(), [](const CandActor &a, const CandActor &b) {
+            return a.dist2 < b.dist2;
+        });
+        if (cands.size() > RdWaterVkState::kMaxRippleActors)
+            cands.resize(RdWaterVkState::kMaxRippleActors);
+
+        const float velAlpha = 1.0f - std::exp(-rDt * 14.0f);
+        const float splashAmt = std::clamp(settings.water.splash, 0.0f, 2.0f);
+        std::vector<uint8_t> usedPrev(s_water.trackedActors.size(), 0u);
+        std::vector<RdWaterVkState::TrackedRippleActor> newTracked;
+        newTracked.reserve(cands.size());
+
+        RdWaterVkState::RippleActorsUbo actorsUbo{};
+        uint32_t uboCount = 0u;
+        size_t inWaterCount = 0u;
+        float playerDy = 0.0f;
+        float playerSpeed = 0.0f;
+
+        for (const CandActor &cand : cands)
+        {
+            const RdGrassPusher &p = pushers[cand.idx];
             const float localWy = sampleWaterHeightGrid(s_water.cpuWh, s_water.seabedMinX, s_water.seabedMinZ,
                                                         s_water.seabedMinX + s_water.seabedSpanX,
                                                         s_water.seabedMinZ + s_water.seabedSpanZ,
-                                                        s_water.baseWaterY, cx, cz) + settings.water.offset;
-            nearWater = (std::fabs(cy - localWy) <= 8.0f);
-            wetDepth = std::clamp(1.0f - (cy - localWy) / 8.0f, 0.25f, 1.5f);
-            if (hadPrev)
-            {
-                prevCx = s_water.prevCharPos[0];
-                prevCy = s_water.prevCharPos[1];
-                prevCz = s_water.prevCharPos[2];
-                vx = (cx - prevCx) / rDt;
-                vz = (cz - prevCz) / rDt;
-                speed = std::sqrt(vx * vx + vz * vz);
-                if (nearWater && (!s_water.wasNearWater || std::fabs(speed - s_water.prevCharSpeed) > 80.0f))
-                    impulse = 1.0f;
-            }
-            // FEAT-T19 FEAT-T21: spawn small translucent splash droplets only on real impacts / fast movement (never standing still)
-            const float splashAmt = std::clamp(settings.water.splash, 0.0f, 2.0f);
-            if (splashAmt > 0.01f && (nearWater || s_water.wasNearWater))
-            {
-                int toSpawn = 0;
-                const float spdScale = std::clamp(speed / 120.0f, 0.5f, 1.5f);
-                if (nearWater != s_water.wasNearWater || impulse > 0.5f)
-                    toSpawn = static_cast<int>(std::clamp(32.0f * splashAmt * spdScale, 20.0f * splashAmt, 60.0f * splashAmt));
-                else if (nearWater && speed > 75.0f)
-                    toSpawn = static_cast<int>(4.0f * splashAmt * spdScale);
+                                                        s_water.baseWaterY, p.x, p.z) + settings.water.offset;
+            const float shoreD = sampleWaterHeightGrid(s_water.cpuShoreDist, s_water.seabedMinX, s_water.seabedMinZ,
+                                                       s_water.seabedMinX + s_water.seabedSpanX,
+                                                       s_water.seabedMinZ + s_water.seabedSpanZ,
+                                                       1000.0f, p.x, p.z);
+            const float sbY = sampleWaterHeightGrid(s_water.cpuSb, s_water.seabedMinX, s_water.seabedMinZ,
+                                                    s_water.seabedMinX + s_water.seabedSpanX,
+                                                    s_water.seabedMinZ + s_water.seabedSpanZ,
+                                                    localWy - 20.0f, p.x, p.z);
 
-                auto nextRand = [&]() -> float {
-                    s_water.splashRng ^= s_water.splashRng << 13;
-                    s_water.splashRng ^= s_water.splashRng >> 17;
-                    s_water.splashRng ^= s_water.splashRng << 5;
-                    return static_cast<float>(s_water.splashRng & 0x00FFFFFFu) / 16777216.0f;
-                };
-                const float moveAng = (speed > 10.0f) ? std::atan2(vz, vx) : 0.0f;
-                for (int sp = 0; sp < toSpawn && s_water.splashPool.size() < RdWaterVkState::kMaxSplash; ++sp)
+            const float bodyR = std::clamp(p.radius, 2.5f, 18.0f);
+            const float submerge = localWy - p.y;
+            const float maxAbove = std::max(bodyR * 0.55f, 2.5f);
+            const bool horizIn = (shoreD >= -bodyR * 0.5f) && (sbY < localWy + 0.5f);
+            const float vertRamp = std::clamp((submerge + maxAbove) / maxAbove, 0.0f, 1.0f);
+            const float deepFade = 1.0f - std::clamp((submerge - std::max(bodyR * 2.2f, 14.0f)) / std::max(bodyR * 1.8f, 12.0f), 0.0f, 1.0f);
+            const float horizFade = std::clamp((shoreD + bodyR * 0.5f) / (bodyR * 0.5f + 1.0f), 0.0f, 1.0f);
+            const float immersion = horizIn ? (vertRamp * deepFade * horizFade) : 0.0f;
+            const bool inWater = (immersion > 0.02f);
+
+            int bestPrev = -1;
+            float bestDist2 = 40.0f * 40.0f;
+            if (s_water.hasPrevActors)
+            {
+                for (size_t j = 0; j < s_water.trackedActors.size(); ++j)
                 {
-                    RdWaterVkState::SplashParticle p{};
-                    const float fanSpread = (speed > 20.0f) ? (moveAng + (nextRand() - 0.5f) * 1.6f) : (nextRand() * 6.2831853f);
-                    const float rad = nextRand() * 2.5f;
-                    p.pos[0] = cx + std::cos(fanSpread) * rad;
-                    p.pos[1] = localWy + 0.5f;
-                    p.pos[2] = cz + std::sin(fanSpread) * rad;
-                    const float outSpd = (14.0f + nextRand() * 32.0f) * (impulse > 0.5f ? 1.3f : 1.0f);
-                    p.vel[0] = std::cos(fanSpread) * outSpd + vx * 0.2f;
-                    p.vel[1] = (48.0f + nextRand() * 75.0f) * (impulse > 0.5f ? 1.25f : 0.9f);
-                    p.vel[2] = std::sin(fanSpread) * outSpd + vz * 0.2f;
-                    p.age = 0.0f;
-                    p.maxAge = 0.40f + nextRand() * 0.40f; // 0.4 - 0.8 s
-                    p.size = 0.40f + nextRand() * 1.10f;  // 0.4 - 1.5 units radius
-                    s_water.splashPool.push_back(p);
+                    if (usedPrev[j]) continue;
+                    const auto &pa = s_water.trackedActors[j];
+                    const float dx = p.x - pa.x, dy = p.y - pa.y, dz = p.z - pa.z;
+                    const float d2 = dx * dx + dy * dy + dz * dz;
+                    if (d2 <= bestDist2)
+                    {
+                        bestDist2 = d2;
+                        bestPrev = static_cast<int>(j);
+                    }
                 }
             }
-            s_water.prevCharPos[0] = cx; s_water.prevCharPos[1] = cy; s_water.prevCharPos[2] = cz;
-            s_water.prevCharSpeed = speed;
-            s_water.wasNearWater = nearWater;
-            s_water.hasPrevChar = true;
+
+            RdWaterVkState::TrackedRippleActor cur{};
+            cur.x = p.x; cur.y = p.y; cur.z = p.z;
+            cur.radius = bodyR;
+            cur.immersion = immersion;
+            cur.isPlayer = p.isPlayer;
+            cur.inWater = inWater;
+
+            float splashBurst = 0.0f;
+            float idlePulse = 0.0f;
+            if (bestPrev >= 0)
+            {
+                usedPrev[static_cast<size_t>(bestPrev)] = 1u;
+                const auto &pa = s_water.trackedActors[static_cast<size_t>(bestPrev)];
+                const float rawVx = (p.x - pa.x) / rDt;
+                const float rawVy = (p.y - pa.y) / rDt;
+                const float rawVz = (p.z - pa.z) / rDt;
+                cur.vx = pa.vx + (rawVx - pa.vx) * velAlpha;
+                cur.vy = pa.vy + (rawVy - pa.vy) * velAlpha;
+                cur.vz = pa.vz + (rawVz - pa.vz) * velAlpha;
+                cur.prevVy = pa.vy;
+                cur.speed = std::sqrt(cur.vx * cur.vx + cur.vz * cur.vz);
+                cur.idleTimer = pa.idleTimer;
+                cur.idleSeed = pa.idleSeed;
+                cur.idleDur = pa.idleDur;
+                cur.splashCooldown = std::max(0.0f, pa.splashCooldown - rDt); // FEAT-T67
+
+                const bool entered = (!pa.inWater && inWater);
+                const bool exited = (pa.inWater && !inWater && cur.vy > 20.0f);
+                const bool landedInWater = (inWater && pa.vy < -28.0f && (cur.vy - pa.vy) > 30.0f);
+                if ((entered || exited || landedInWater) && cur.splashCooldown <= 0.0f) // FEAT-T67
+                {
+                    const float vMag = std::max(std::fabs(cur.vy), std::fabs(pa.vy));
+                    splashBurst = std::clamp(vMag / 135.0f, 0.35f, 1.5f);
+                    cur.splashCooldown = 0.25f;
+                }
+            }
+            else
+            {
+                cur.idleTimer = 0.8f + nextRand() * 1.7f;
+            }
+
+            if (inWater && cur.speed < 14.0f && std::fabs(cur.vy) < 12.0f)
+            {
+                if (cur.idleDur > 0.0f)
+                {
+                    cur.idleDur -= rDt;
+                    idlePulse = std::clamp(cur.idleDur / 0.16f, 0.0f, 1.0f);
+                }
+                else
+                {
+                    cur.idleTimer -= rDt;
+                    if (cur.idleTimer <= 0.0f)
+                    {
+                        cur.idleTimer = 0.8f + nextRand() * 1.7f;
+                        cur.idleDur = 0.12f + nextRand() * 0.10f;
+                        cur.idleSeed = nextRand();
+                        idlePulse = 1.0f;
+                    }
+                }
+            }
+            else
+            {
+                cur.idleDur = 0.0f;
+            }
+
+            // Spawn splash droplets for all actors (shared pool cap)
+            if (splashAmt > 0.01f && (inWater || splashBurst > 0.0f))
+            {
+                int toSpawn = 0;
+                const float spdScale = std::clamp(cur.speed / 120.0f, 0.45f, 1.5f);
+                if (splashBurst > 0.05f)
+                    toSpawn = static_cast<int>(std::clamp(28.0f * splashAmt * splashBurst, 10.0f * splashAmt, 48.0f * splashAmt));
+                else if (inWater && cur.speed > 75.0f)
+                    toSpawn = static_cast<int>(std::max(1.0f, 3.0f * splashAmt * spdScale));
+
+                const float moveAng = (cur.speed > 12.0f) ? std::atan2(cur.vz, cur.vx) : 0.0f;
+                for (int sp = 0; sp < toSpawn && s_water.splashPool.size() < RdWaterVkState::kMaxSplash; ++sp)
+                {
+                    RdWaterVkState::SplashParticle pt{};
+                    const float fanSpread = (cur.speed > 20.0f) ? (moveAng + (nextRand() - 0.5f) * 1.8f) : (nextRand() * 6.2831853f);
+                    const float rad = nextRand() * bodyR * 0.55f;
+                    pt.pos[0] = cur.x + std::cos(fanSpread) * rad;
+                    pt.pos[1] = localWy + 0.5f;
+                    pt.pos[2] = cur.z + std::sin(fanSpread) * rad;
+                    const float outSpd = (14.0f + nextRand() * 32.0f) * (splashBurst > 0.1f ? (0.9f + 0.4f * splashBurst) : 1.0f);
+                    pt.vel[0] = std::cos(fanSpread) * outSpd + cur.vx * 0.2f;
+                    pt.vel[1] = (42.0f + nextRand() * 70.0f) * (splashBurst > 0.1f ? (0.85f + 0.45f * splashBurst) : 0.85f);
+                    pt.vel[2] = std::sin(fanSpread) * outSpd + cur.vz * 0.2f;
+                    pt.age = 0.0f;
+                    pt.maxAge = 0.38f + nextRand() * 0.38f;
+                    pt.size = 0.38f + nextRand() * 0.95f;
+                    s_water.splashPool.push_back(pt);
+                }
+            }
+
+            if (inWater) ++inWaterCount;
+            if (p.isPlayer || (charIdx >= 0 && cand.idx == static_cast<size_t>(charIdx)))
+            {
+                playerDy = p.y - localWy;
+                playerSpeed = cur.speed;
+            }
+
+            if (uboCount < RdWaterVkState::kMaxRippleActors)
+            {
+                auto &ga = actorsUbo.actors[uboCount++];
+                ga.posRad[0] = cur.x; ga.posRad[1] = cur.y; ga.posRad[2] = cur.z; ga.posRad[3] = cur.radius;
+                ga.velImm[0] = cur.vx; ga.velImm[1] = cur.vy; ga.velImm[2] = cur.vz; ga.velImm[3] = cur.immersion;
+                ga.state[0] = cur.speed; ga.state[1] = splashBurst; ga.state[2] = idlePulse; ga.state[3] = cur.idleSeed;
+            }
+            newTracked.push_back(cur);
         }
+
+        actorsUbo.actorCount[0] = static_cast<float>(uboCount);
+        s_water.trackedActors = std::move(newTracked);
+        s_water.hasPrevActors = true;
+
+        if (s_vk.curFrame < s_water.rippleActorUbos.size() && s_water.rippleActorUbos[s_vk.curFrame].mapped)
+            std::memcpy(s_water.rippleActorUbos[s_vk.curFrame].mapped, &actorsUbo, sizeof(actorsUbo));
+
+        if (np > 0u)
+        {
+            const float logElapsed = s_water.hasLastActorLogTp
+                                         ? std::chrono::duration<float>(nowTp - s_water.lastActorLogTp).count()
+                                         : 10.0f;
+            if (logElapsed >= 3.0f)
+            {
+                s_water.lastActorLogTp = nowTp;
+                s_water.hasLastActorLogTp = true;
+                ps2xSafeLog("[water] actors seen=%zu inwater=%zu playerDy=%.2f playerSpeed=%.1f\n",
+                            np, inWaterCount, playerDy, playerSpeed);
+            }
+        }
+
         const float crashAmt = std::clamp(settings.water.crash, 0.0f, 2.0f); // FEAT-T45: crash spray at facing obstacle edges
         if (settings.water.on && settings.water.mode == 0 && crashAmt > 0.01f && !s_water.impactPts.empty())
         {
@@ -4865,14 +5092,6 @@ void waterDraw(const RdEnhanceFrame &frame, bool useMsaa) // FEAT-WATER2
                 const bool crossed = (prevU < 0.68f && u >= 0.68f) || (u < prevU && (u >= 0.68f || prevU < 0.68f));
                 if (!crossed)
                     continue;
-                if (charIdx < 0 && s_water.hasRippleOrigin &&
-                    pt.x > s_water.rippleOriginX + 4.0f && pt.x < s_water.rippleOriginX + 252.0f &&
-                    pt.z > s_water.rippleOriginZ + 4.0f && pt.z < s_water.rippleOriginZ + 252.0f)
-                {
-                    cx = pt.x; cy = pt.y; cz = pt.z;
-                    nearWater = true;
-                    impulse = std::max(impulse, 0.85f * pt.impact * crashAmt);
-                }
                 const int count = 20 + static_cast<int>(40.0f * pt.impact * std::min(crashAmt, 1.5f) / 1.5f);
                 const float tx = -pt.nz, tz = pt.nx;
                 for (int sp = 0; sp < count && s_water.splashPool.size() < RdWaterVkState::kMaxSplash; ++sp)
@@ -4897,27 +5116,11 @@ void waterDraw(const RdEnhanceFrame &frame, bool useMsaa) // FEAT-WATER2
                 }
             }
         }
-        constexpr float kRipWin = 256.0f;
-        constexpr float kRipTexel = kRipWin / static_cast<float>(RdWaterVkState::kRippleSize); // 0.25
-        if (!s_water.hasRippleOrigin && charIdx >= 0)
-        {
-            s_water.rippleOriginX = std::floor((cx - kRipWin * 0.5f) / kRipTexel) * kRipTexel;
-            s_water.rippleOriginZ = std::floor((cz - kRipWin * 0.5f) / kRipTexel) * kRipTexel;
-            s_water.hasRippleOrigin = true;
-        }
-        float shiftX = 0.0f, shiftZ = 0.0f;
-        if (charIdx >= 0)
-        {
-            const float newOX = std::floor((cx - kRipWin * 0.5f) / kRipTexel) * kRipTexel;
-            const float newOZ = std::floor((cz - kRipWin * 0.5f) / kRipTexel) * kRipTexel;
-            shiftX = std::round((newOX - s_water.rippleOriginX) / kRipTexel);
-            shiftZ = std::round((newOZ - s_water.rippleOriginZ) / kRipTexel);
-            s_water.rippleOriginX = newOX;
-            s_water.rippleOriginZ = newOZ;
-        }
 
         const VkImageView shoreViewUse = (s_water.shoreView != VK_NULL_HANDLE) ? s_water.shoreView : s_water.seabedView;
         const bool rippleReady = (s_vk.curFrame * 2u + 1u) < s_water.rippleSets.size() &&
+                                 s_vk.curFrame < s_water.rippleActorUbos.size() &&
+                                 s_water.rippleActorUbos[s_vk.curFrame].buffer != VK_NULL_HANDLE &&
                                  s_water.rippleView[0] != VK_NULL_HANDLE && s_water.rippleView[1] != VK_NULL_HANDLE &&
                                  shoreViewUse != VK_NULL_HANDLE; // FEAT-T26
         for (int sub = 0; rippleReady && sub < 2; ++sub) // FEAT-T19: 2 simulation sub-steps per frame at fixed dt
@@ -4927,10 +5130,12 @@ void waterDraw(const RdEnhanceFrame &frame, bool useMsaa) // FEAT-WATER2
             const VkDescriptorSet rSet = s_water.rippleSets[s_vk.curFrame * 2u + static_cast<uint32_t>(sub)];
             const VkDescriptorImageInfo prevRipImg{linear, s_water.rippleView[rRead], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
             const VkDescriptorImageInfo shoreSimImg{linear, shoreViewUse, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-            const VkWriteDescriptorSet rw[2] = {
+            const VkDescriptorBufferInfo actorUboInfo{s_water.rippleActorUbos[s_vk.curFrame].buffer, 0, sizeof(RdWaterVkState::RippleActorsUbo)};
+            const VkWriteDescriptorSet rw[3] = {
                 {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, rSet, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &prevRipImg, nullptr, nullptr},
-                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, rSet, 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &shoreSimImg, nullptr, nullptr}};
-            vkUpdateDescriptorSets(s_vk.device, 2, rw, 0, nullptr);
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, rSet, 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &shoreSimImg, nullptr, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, rSet, 2, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &actorUboInfo, nullptr}};
+            vkUpdateDescriptorSets(s_vk.device, 3, rw, 0, nullptr);
 
             imageBarrier(s_vk.cmd, s_water.rippleImg[rWrite], VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
                          VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0,
@@ -4957,11 +5162,11 @@ void waterDraw(const RdEnhanceFrame &frame, bool useMsaa) // FEAT-WATER2
             const float curShiftZ = (sub == 0) ? shiftZ : 0.0f;
             const float rPush[32] = {
                 s_water.rippleOriginX, s_water.rippleOriginZ, curShiftX, curShiftZ,
-                prevCx, prevCy, prevCz, hadPrev ? 1.0f : 0.0f,
-                cx, cy, cz, nearWater ? 1.0f : 0.0f,
-                vx, impulse, vz, speed,
+                0.0f, 0.0f, 0.0f, 0.0f,
+                cx, cy, cz, static_cast<float>(uboCount),
+                0.0f, 0.0f, 0.0f, playerSpeed,
                 reactAmt, std::clamp(settings.water.reactsize, 0.3f, 2.5f), std::clamp(settings.water.reactfoam, 0.0f, 2.0f), 1.0f / 120.0f,
-                std::max(settings.water.reactwave, 0.1f), std::clamp(settings.water.reactdamp, 0.85f, 0.999f), wetDepth, static_cast<float>(sub),
+                std::max(settings.water.reactwave, 0.1f), std::clamp(settings.water.reactdamp, 0.85f, 0.999f), 1.0f, static_cast<float>(sub),
                 rainAmt, timeSec, 0.0f, 0.0f,
                 s_water.seabedMinX, s_water.seabedMinZ, s_water.seabedSpanX, s_water.seabedSpanZ};
             vkCmdPushConstants(s_vk.cmd, s_water.ripplePipeLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(rPush), rPush);
@@ -5832,4 +6037,17 @@ bool waterProjectWorld(const float worldXyz[3], float outNormXy[2])
 float waterGetBaseY()
 {
     return s_water.baseWaterY + ps2xEnhanceSettings().water.offset;
+}
+
+size_t waterGetTrackedActors(float (*outPosRad)[4], float (*outSpdImm)[2], uint8_t *outFlags, size_t max) // FEAT-T66
+{
+    const size_t n = std::min(max, s_water.trackedActors.size());
+    for (size_t i = 0u; i < n; ++i)
+    {
+        const auto &a = s_water.trackedActors[i];
+        if (outPosRad) { outPosRad[i][0] = a.x; outPosRad[i][1] = a.y; outPosRad[i][2] = a.z; outPosRad[i][3] = a.radius; }
+        if (outSpdImm) { outSpdImm[i][0] = a.speed; outSpdImm[i][1] = a.immersion; }
+        if (outFlags) { outFlags[i] = static_cast<uint8_t>((a.inWater ? 1u : 0u) | (a.isPlayer ? 2u : 0u)); }
+    }
+    return n;
 }

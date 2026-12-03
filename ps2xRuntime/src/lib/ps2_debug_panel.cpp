@@ -55,6 +55,7 @@ namespace rdgfx_vk
     int getRenderScalePercent();
     void setRenderScalePercent(int);
     bool active(); // FEAT-ENH1
+    size_t waterGetTrackedActors(float (*outPosRad)[4], float (*outSpdImm)[2], uint8_t *outFlags, size_t max); // FEAT-T66
 }
 namespace rdgfx
 {
@@ -2883,13 +2884,43 @@ namespace
             slider("Caustics##waterCaustics", s.water.caustics, 0.0f, 2.0f); // FEAT-WATER4
             slider("Reflections##waterReflect", s.water.reflect, 0.0f, 1.0f); // FEAT-WATER4
             slider("Open sea##waterWild", s.water.wild, 0.0f, 2.0f); // FEAT-WATER4c
-            slider("Char react##waterReact", s.water.react, 0.0f, 1.0f); // FEAT-T6
-            slider("React size##waterReactSize", s.water.reactsize, 0.3f, 2.5f); // FEAT-T6
-            slider("React foam##waterReactFoam", s.water.reactfoam, 0.0f, 2.0f); // FEAT-T6
-            slider("React wave spd##waterReactWave", s.water.reactwave, 0.2f, 2.5f); // FEAT-T19
-            slider("React damp##waterReactDamp", s.water.reactdamp, 0.90f, 0.999f); // FEAT-T19
-            slider("React disp##waterReactDisp", s.water.reactdisp, 0.0f, 2.5f); // FEAT-T19
-            slider("Splash droplets##waterSplash", s.water.splash, 0.0f, 2.0f); // FEAT-T19
+            static bool s_showRippleActors = false; // FEAT-T66
+            if (ImGui::TreeNode("Character reaction##waterCharReact")) // FEAT-T6 FEAT-T19 FEAT-T66
+            {
+                slider("React strength##waterReact", s.water.react, 0.0f, 1.0f);
+                slider("Wake foam##waterReactFoam", s.water.reactfoam, 0.0f, 2.0f);
+                slider("React size##waterReactSize", s.water.reactsize, 0.3f, 2.5f);
+                slider("React wave spd##waterReactWave", s.water.reactwave, 0.2f, 2.5f);
+                slider("React damp##waterReactDamp", s.water.reactdamp, 0.90f, 0.999f);
+                slider("React disp##waterReactDisp", s.water.reactdisp, 0.0f, 2.5f);
+                slider("Splash droplets##waterSplash", s.water.splash, 0.0f, 2.0f);
+                ImGui::Checkbox("Show actors##waterShowActors", &s_showRippleActors);
+                ImGui::TreePop();
+            }
+            if (s_showRippleActors && rdgfx_vk::active())
+            {
+                float posRad[16][4]{};
+                float spdImm[16][2]{};
+                uint8_t flags[16]{};
+                const size_t nAct = rdgfx_vk::waterGetTrackedActors(posRad, spdImm, flags, 16u);
+                const ImGuiIO &ioAct = ImGui::GetIO();
+                ImDrawList *dlAct = ImGui::GetBackgroundDrawList();
+                for (size_t ai = 0u; ai < nAct; ++ai)
+                {
+                    float nxy[2]{};
+                    if (!ps2xWaterProjectWorld(posRad[ai], nxy))
+                        continue;
+                    const ImVec2 pt(nxy[0] * ioAct.DisplaySize.x, nxy[1] * ioAct.DisplaySize.y);
+                    const bool inW = (flags[ai] & 1u) != 0u;
+                    const bool isPl = (flags[ai] & 2u) != 0u;
+                    const ImU32 col = inW ? IM_COL32(60, 255, 90, 240) : IM_COL32(255, 65, 65, 240);
+                    dlAct->AddCircleFilled(pt, isPl ? 7.0f : 5.5f, col);
+                    dlAct->AddCircle(pt, isPl ? 11.0f : 9.0f, col, 0, 2.0f);
+                    char lbl[48];
+                    std::snprintf(lbl, sizeof(lbl), "%s v=%.0f i=%.2f", isPl ? "P" : "A", spdImm[ai][0], spdImm[ai][1]);
+                    dlAct->AddText(ImVec2(pt.x + 12.0f, pt.y - 7.0f), col, lbl);
+                }
+            }
             slider("Ocean wind##waterWind", s.water.wind, 1.0f, 35.0f); // FEAT-T21
             if (s.water.winddir < 0.0f) s.water.winddir = std::fmod(s.water.winddir + 360.0f, 360.0f); // FEAT-T30
             slider("Wave direction##waterWindDir", s.water.winddir, 0.0f, 360.0f); // FEAT-T21 FEAT-T30
