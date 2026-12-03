@@ -15,6 +15,8 @@
 #include <vulkan/vulkan.h>
 
 #include "../render/rd_enhance.h" // FEAT-FSR2
+#include "../render/rd_lamps.h" // FEAT-LAMP
+#include "../dev/free_cam.h" // FEAT-FREECAM
 
 #if defined(PS2X_HAS_IMGUI) // DBG1
 #include "imgui.h"
@@ -54,6 +56,7 @@ void ps2xSdlImGuiNewFrame();
 void ps2xSdlImGuiEndFrame();
 void ps2xSdlImGuiShutdown();
 bool ps2xSdlImGuiWantsKeyboard();
+bool ps2xSdlImGuiWantsMouse(); // FEAT-FREECAM
 bool ps2xSdlKeyPressedEdge(int sdlScancode);
 #if defined(PS2X_HAS_IMGUI) // DBG1
 bool ps2xSdlImGuiRecord(VkCommandBuffer cb, VkImage swapImage, VkImageView swapView, uint32_t w, uint32_t h);
@@ -96,6 +99,9 @@ namespace
         bool active = false;
         bool shouldClose = false;
         bool framebufferResized = false;
+        std::atomic<int32_t> presentDstX{0}, presentDstY{0}, presentDstW{0}, presentDstH{0}; // FEAT-PICK
+        std::atomic<uint32_t> presentSwapW{0}, presentSwapH{0}; // FEAT-PICK
+        std::atomic<bool> rdPresenting{false}; // FIX-PICKMAP
 
         SDL_Window *window = nullptr;
         SDL_Gamepad *gamepad = nullptr;
@@ -154,6 +160,7 @@ namespace
         bool fsrSwapchain = false; // FEAT-FSR2: swapchain belongs to the frame generation context
         bool fsrLogged = false;    // FEAT-FSR2
         RdFsrQueues fsrQueues;     // FEAT-FSR2
+        bool samplerAnisotropy = false; // FEAT-WATER4c
 
         uint32_t rdImageIndex = 0; // RDG2
         bool rdSuboptimal = false; // RDG2
@@ -907,6 +914,7 @@ namespace
         on.features.shaderStorageImageWriteWithoutFormat = have.features.shaderStorageImageWriteWithoutFormat;
         on.features.fragmentStoresAndAtomics = have.features.fragmentStoresAndAtomics;
         on.features.independentBlend = have.features.independentBlend;
+        on.features.samplerAnisotropy = have.features.samplerAnisotropy; // FEAT-WATER4c
 
         const float priorities[4] = {1.0f, 1.0f, 1.0f, 1.0f};
         std::vector<VkDeviceQueueCreateInfo> queueInfos;
@@ -959,6 +967,7 @@ namespace
             why = "vkCreateDevice with the extra queues failed";
             return false;
         }
+        g_sdl.samplerAnisotropy = (on.features.samplerAnisotropy == VK_TRUE); // FEAT-WATER4c
         for (int i = 0; i < 4; ++i)
         {
             VkQueue q = VK_NULL_HANDLE;
@@ -1157,12 +1166,18 @@ namespace
         v13.dynamicRendering = VK_TRUE;
         v13.synchronization2 = VK_TRUE;
 
+        VkPhysicalDeviceFeatures pdFeats{}; // FEAT-WATER4c
+        vkGetPhysicalDeviceFeatures(g_sdl.physicalDevice, &pdFeats);
+        VkPhysicalDeviceFeatures enabledFeats{};
+        enabledFeats.samplerAnisotropy = pdFeats.samplerAnisotropy;
+
         const char *deviceExts[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
         dci.pNext = &v13;
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
+        dci.pEnabledFeatures = &enabledFeats;
         dci.enabledExtensionCount = 1;
         dci.ppEnabledExtensionNames = deviceExts;
 
@@ -1185,6 +1200,8 @@ namespace
             err = "vkCreateDevice failed";
             return false;
         }
+        if (!g_sdl.fsrDevice)
+            g_sdl.samplerAnisotropy = (enabledFeats.samplerAnisotropy == VK_TRUE); // FEAT-WATER4c
         vkGetDeviceQueue(g_sdl.device, g_sdl.queueFamily, 0, &g_sdl.queue);
 
         VkCommandPoolCreateInfo cpci{};
@@ -1469,6 +1486,11 @@ namespace // FIX-RDG4Q
                 ps2xAn1Poll(f9, f10);
             }
         } an1Guard{an1F9, an1F10}; // PROBE-AN1b
+        enum { kBrushModalNone = 0, kBrushModalSize = 1, kBrushModalDensity = 2 }; // FEAT-GRASS3
+        static int s_brushModal = kBrushModalNone;
+        static bool s_modalIsGrass = false;
+        static float s_modalStartX = 0.0f;
+        static float s_modalSavedVal = 0.0f;
         while (SDL_PollEvent(&ev))
         {
 #if defined(PS2X_HAS_IMGUI) // DBG1
@@ -1505,11 +1527,279 @@ namespace // FIX-RDG4Q
                 {
                     g_ps2xF1Pressed = true;
                 }
+                if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat && ev.key.scancode == SDL_SCANCODE_F2 && !ps2xSdlImGuiWantsKeyboard()) // FEAT-FREECAM
+                {
+                    ps2xFreeCamToggle();
+                    if (!ps2xFreeCamActive()) // FEAT-BEAMDRAFT
+                        ps2xBeamDraftCancel();
+                }
+                if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat && ev.key.scancode == SDL_SCANCODE_F3 && !ps2xSdlImGuiWantsKeyboard()) // FEAT-PERFHUD
+                {
+                    ps2xPerfHudToggle();
+                }
+                if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat && ev.key.scancode == SDL_SCANCODE_L &&
+                    !ps2xSdlImGuiWantsKeyboard() && ps2xFreeCamActive()) // FEAT-LAMP
+                {
+                    const Ps2FreeCamInfo fc = ps2xFreeCamGetInfo();
+                    if (fc.active)
+                        ps2xLampsAddAt(fc.pos);
+                }
+                if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat &&
+                    !ps2xSdlImGuiWantsKeyboard() && ps2xFreeCamActive() &&
+                    ev.key.scancode == SDL_SCANCODE_B) // FEAT-BEAMDRAFT
+                {
+                    const Ps2FreeCamInfo fc = ps2xFreeCamGetInfo();
+                    if (fc.active)
+                        ps2xBeamDraftStartFromCamera(fc.pos, fc.fwd);
+                }
+                if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat &&
+                    !ps2xSdlImGuiWantsKeyboard() && ps2xFreeCamActive() && ps2xBeamDraftActive()) // FEAT-BEAMDRAFT FEAT-BEAMSUN
+                {
+                    if (ev.key.scancode == SDL_SCANCODE_RETURN || ev.key.scancode == SDL_SCANCODE_KP_ENTER)
+                        ps2xBeamDraftConfirm();
+                    else if (ev.key.scancode == SDL_SCANCODE_ESCAPE)
+                        ps2xBeamDraftCancel();
+                    else if (ev.key.scancode == SDL_SCANCODE_U) // FEAT-BEAMSUN
+                        ps2xBeamDraftToggleFromSun();
+                }
+                if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat && ev.key.scancode == SDL_SCANCODE_G &&
+                    !ps2xSdlImGuiWantsKeyboard() && ps2xFreeCamActive()) // FEAT-MIST
+                {
+                    ps2xMistBrushToggle();
+                }
+                if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat && ev.key.scancode == SDL_SCANCODE_H &&
+                    !ps2xSdlImGuiWantsKeyboard() && ps2xFreeCamActive()) // FEAT-GRASS
+                {
+                    ps2xGrassBrushToggle();
+                }
+                if (ev.type == SDL_EVENT_KEY_DOWN && !ps2xSdlImGuiWantsKeyboard() &&
+                    ps2xFreeCamActive() && (ps2xMistBrushActive() || ps2xGrassBrushActive())) // FEAT-MIST FEAT-GRASS FEAT-GRASS3
+                {
+                    const bool shift = (ev.key.mod & SDL_KMOD_SHIFT) != 0;
+                    if (ev.key.scancode == SDL_SCANCODE_LEFTBRACKET)
+                    {
+                        if (ps2xGrassBrushActive() && shift) ps2xGrassAdjustSoftEdge(-0.05f);
+                        else if (ps2xGrassBrushActive()) ps2xGrassBrushScaleRadius(1.0f / 1.25f);
+                        else ps2xMistBrushScaleRadius(1.0f / 1.25f);
+                    }
+                    else if (ev.key.scancode == SDL_SCANCODE_RIGHTBRACKET)
+                    {
+                        if (ps2xGrassBrushActive() && shift) ps2xGrassAdjustSoftEdge(0.05f);
+                        else if (ps2xGrassBrushActive()) ps2xGrassBrushScaleRadius(1.25f);
+                        else ps2xMistBrushScaleRadius(1.25f);
+                    }
+                }
+                if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat &&
+                    !ps2xSdlImGuiWantsKeyboard() && ps2xFreeCamActive() &&
+                    (ps2xGrassBrushActive() || (ps2xMistBrushActive() && ps2xAreaMode()))) // FEAT-GRASS2 FEAT-GRASS3 FEAT-AREA2
+                {
+                    if (ps2xGrassBrushActive() && ev.key.scancode >= SDL_SCANCODE_1 && ev.key.scancode <= SDL_SCANCODE_7)
+                        ps2xGrassSetTool(1 + static_cast<int>(ev.key.scancode - SDL_SCANCODE_1));
+                    else if (ps2xGrassBrushActive() && ev.key.scancode == SDL_SCANCODE_T)
+                        ps2xGrassTogglePlaceOnce();
+                    else if (ev.key.scancode == SDL_SCANCODE_V)
+                        ps2xGrassToggleStayLevel();
+                    else if (ps2xGrassBrushActive() && ev.key.scancode == SDL_SCANCODE_C) // FEAT-COLOR
+                        ps2xGrassToggleMatchGround();
+                    else if (ps2xGrassBrushActive() && ev.key.scancode == SDL_SCANCODE_J) // FEAT-GRASSPRESET
+                        ps2xGrassCyclePreset();
+                }
+                if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat &&
+                    !ps2xSdlImGuiWantsKeyboard() && ps2xFreeCamActive()) // FEAT-AIDS: N no-stack, M highlight fog
+                {
+                    if (ev.key.scancode == SDL_SCANCODE_N)
+                    {
+                        if (ps2xGrassBrushActive()) ps2xGrassToggleNoStack();
+                        else if (ps2xMistBrushActive()) ps2xMistToggleNoStack();
+                    }
+                    else if (ev.key.scancode == SDL_SCANCODE_M)
+                    {
+                        ps2xMistToggleHighlight();
+                    }
+                    else if (ev.key.scancode == SDL_SCANCODE_O) // FEAT-OURSUN
+                    {
+                        ps2xToggleShowOurSun();
+                    }
+                    else if (ev.key.scancode == SDL_SCANCODE_R && (ps2xMistBrushActive() || ps2xGrassBrushActive())) // FEAT-SHAPE
+                    {
+                        ps2xBrushCycleShape();
+                    }
+                }
+                if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat && !ps2xSdlImGuiWantsKeyboard()) // FEAT-GRASS3: F/Shift+F modal
+                {
+                    const bool brushAny = ps2xFreeCamActive() && (ps2xMistBrushActive() || ps2xGrassBrushActive());
+                    if (!brushAny)
+                        s_brushModal = kBrushModalNone;
+                    if (brushAny && ev.key.scancode == SDL_SCANCODE_F)
+                    {
+                        if (s_brushModal != kBrushModalNone)
+                        {
+                            s_brushModal = kBrushModalNone;
+                        }
+                        else
+                        {
+                            const bool shift = (ev.key.mod & SDL_KMOD_SHIFT) != 0;
+                            float mx = 0.0f, my = 0.0f;
+                            SDL_GetMouseState(&mx, &my);
+                            s_modalStartX = mx;
+                            s_modalIsGrass = ps2xGrassBrushActive();
+                            const RdLampSnapshot snap = ps2xLampsSnapshot();
+                            s_brushModal = shift ? kBrushModalDensity : kBrushModalSize;
+                            if (s_modalIsGrass)
+                                s_modalSavedVal = shift ? snap.grassBrush.density : snap.grassBrush.radius;
+                            else
+                                s_modalSavedVal = shift ? snap.brush.density : snap.brush.radius;
+                        }
+                    }
+                    else if (ev.key.scancode == SDL_SCANCODE_ESCAPE && s_brushModal != kBrushModalNone)
+                    {
+                        RdLampSnapshot snap = ps2xLampsSnapshot();
+                        if (s_modalIsGrass)
+                        {
+                            if (s_brushModal == kBrushModalSize) snap.grassBrush.radius = s_modalSavedVal;
+                            else snap.grassBrush.density = s_modalSavedVal;
+                            ps2xGrassBrushSet(snap.grassBrush);
+                        }
+                        else
+                        {
+                            if (s_brushModal == kBrushModalSize) snap.brush.radius = s_modalSavedVal;
+                            else snap.brush.density = s_modalSavedVal;
+                            ps2xMistBrushSet(snap.brush);
+                        }
+                        s_brushModal = kBrushModalNone;
+                    }
+                    else if (brushAny && ev.key.scancode == SDL_SCANCODE_P) // FEAT-AREA
+                    {
+                        ps2xAreaToggleMode();
+                    }
+                    else if (brushAny && ps2xAreaMode()) // FEAT-AREA
+                    {
+                        if (ev.key.scancode == SDL_SCANCODE_BACKSPACE)
+                            ps2xAreaPopPoint();
+                        else if (ev.key.scancode == SDL_SCANCODE_RETURN || ev.key.scancode == SDL_SCANCODE_KP_ENTER)
+                            ps2xAreaRequestFill();
+                        else if (ev.key.scancode == SDL_SCANCODE_ESCAPE && s_brushModal == kBrushModalNone)
+                            ps2xAreaClearPoints();
+                    }
+                }
+                if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat &&
+                    !ps2xSdlImGuiWantsKeyboard() && ps2xFreeCamActive() &&
+                    (ev.key.mod & SDL_KMOD_CTRL) != 0) // FEAT-UNDO
+                {
+                    if (ev.key.scancode == SDL_SCANCODE_Z)
+                        ps2xLampsUndo();
+                    else if (ev.key.scancode == SDL_SCANCODE_Y)
+                        ps2xLampsRedo();
+                }
                 if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat) // PROBE-AN1b
                 {
                     an1F9 = an1F9 || ev.key.scancode == SDL_SCANCODE_F9;
                     an1F10 = an1F10 || ev.key.scancode == SDL_SCANCODE_F10;
                 } // PROBE-AN1b
+                break;
+            case SDL_EVENT_MOUSE_BUTTON_DOWN: // FEAT-FREECAM
+            case SDL_EVENT_MOUSE_BUTTON_UP:
+                if (ev.button.button == SDL_BUTTON_RIGHT)
+                {
+                    const bool down = (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN);
+                    if (!down || !ps2xSdlImGuiWantsMouse())
+                        ps2xFreeCamSetRmb(down);
+                }
+                else if (ev.button.button == SDL_BUTTON_LEFT) // FEAT-PICK
+                {
+                    const bool down = (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN);
+                    if (down && s_brushModal != kBrushModalNone) // FEAT-GRASS3: confirm modal without painting
+                    {
+                        s_brushModal = kBrushModalNone;
+                    }
+                    else if (!down)
+                        ps2xLampsPushMouseButton(false);
+                    else if (ps2xFreeCamActive() && !ps2xFreeCamWantsRelativeMouse() && !ps2xSdlImGuiWantsMouse())
+                        ps2xLampsPushMouseButton(true);
+                }
+                break;
+            case SDL_EVENT_MOUSE_MOTION: // FEAT-FREECAM FEAT-GRASS3
+                if (s_brushModal != kBrushModalNone)
+                {
+                    const bool brushAny = ps2xFreeCamActive() && (ps2xMistBrushActive() || ps2xGrassBrushActive());
+                    if (!brushAny)
+                    {
+                        s_brushModal = kBrushModalNone;
+                    }
+                    else
+                    {
+                        float mx = 0.0f, my = 0.0f;
+                        SDL_GetMouseState(&mx, &my);
+                        const float dx = mx - s_modalStartX;
+                        RdLampSnapshot snap = ps2xLampsSnapshot();
+                        if (s_modalIsGrass)
+                        {
+                            if (s_brushModal == kBrushModalSize)
+                                snap.grassBrush.radius = std::clamp(s_modalSavedVal * std::exp(dx * 0.006f), 3.0f, 1500.0f);
+                            else
+                                snap.grassBrush.density = std::clamp(s_modalSavedVal * std::exp(dx * 0.006f), 10.0f, 4000.0f); // FEAT-GRASSSOFT
+                            ps2xGrassBrushSet(snap.grassBrush);
+                        }
+                        else
+                        {
+                            if (s_brushModal == kBrushModalSize)
+                                snap.brush.radius = std::clamp(s_modalSavedVal * std::exp(dx * 0.006f), 30.0f, 1500.0f);
+                            else
+                                snap.brush.density = std::clamp(s_modalSavedVal + dx * 0.003f, 0.0f, 1.0f);
+                            ps2xMistBrushSet(snap.brush);
+                        }
+                    }
+                }
+                if (ps2xFreeCamActive() && !ps2xSdlImGuiWantsMouse())
+                    ps2xFreeCamAddMouseDelta(ev.motion.xrel, ev.motion.yrel);
+                break;
+            case SDL_EVENT_MOUSE_WHEEL: // FEAT-FREECAM FEAT-GRASS3 FEAT-BEAMDRAFT
+                if (ps2xFreeCamActive() && !ps2xSdlImGuiWantsMouse())
+                {
+                    const SDL_Keymod mods = SDL_GetModState();
+                    const bool draftActive = ps2xBeamDraftActive(); // FEAT-BEAMDRAFT
+                    const bool brushAny = !draftActive && (ps2xMistBrushActive() || ps2xGrassBrushActive());
+                    if (draftActive && (mods & SDL_KMOD_ALT) != 0) // FEAT-BEAMDRAFT
+                    {
+                        ps2xBeamDraftAdjustHeight(ev.wheel.y * 10.0f);
+                    }
+                    else if (draftActive && (mods & SDL_KMOD_CTRL) != 0) // FEAT-BEAMDRAFT
+                    {
+                        ps2xBeamDraftAdjustWidth((ev.wheel.y > 0.0f) ? 1.15f : (1.0f / 1.15f));
+                    }
+                    else if (draftActive && (mods & SDL_KMOD_SHIFT) != 0) // FEAT-BEAMDRAFT
+                    {
+                        ps2xBeamDraftAdjustSpread(ev.wheel.y * 0.1f);
+                    }
+                    else if (brushAny && (mods & SDL_KMOD_CTRL) != 0)
+                    {
+                        const float mul = (ev.wheel.y > 0.0f) ? 1.15f : (1.0f / 1.15f);
+                        if (ps2xGrassBrushActive()) ps2xGrassBrushScaleRadius(mul);
+                        else ps2xMistBrushScaleRadius(mul);
+                    }
+                    else if (brushAny && (mods & SDL_KMOD_ALT) != 0)
+                    {
+                        RdLampSnapshot snap = ps2xLampsSnapshot();
+                        if (ps2xGrassBrushActive())
+                        {
+                            snap.grassBrush.height = std::clamp(snap.grassBrush.height + ev.wheel.y * 5.0f, 5.0f, 200.0f);
+                            ps2xGrassBrushSet(snap.grassBrush);
+                        }
+                        else
+                        {
+                            snap.brush.height = std::clamp(snap.brush.height + ev.wheel.y * 10.0f, 10.0f, 800.0f);
+                            ps2xMistBrushSet(snap.brush);
+                        }
+                    }
+                    else if (brushAny && (mods & SDL_KMOD_SHIFT) != 0) // FEAT-SHAPE
+                    {
+                        ps2xBrushRotate(ev.wheel.y * 15.0f);
+                    }
+                    else
+                    {
+                        ps2xFreeCamAddWheel(ev.wheel.y);
+                    }
+                }
                 break;
             case SDL_EVENT_GAMEPAD_ADDED:
                 if (!g_sdl.gamepad)
@@ -1539,6 +1829,85 @@ namespace // FIX-RDG4Q
         g_sdlLastPoll = std::chrono::steady_clock::now();
         g_sdlHasPolled = true;
         checkF11FullscreenToggle(); // FIX-R1
+        if (ps2xFreeCamEnabled()) // FEAT-FREECAM
+        {
+            if (ps2xFreeCamActive() && !ps2xSdlImGuiWantsKeyboard())
+            {
+                const bool w = g_sdl.keys[SDL_SCANCODE_W].load(std::memory_order_relaxed);
+                const bool s = g_sdl.keys[SDL_SCANCODE_S].load(std::memory_order_relaxed);
+                const bool a = g_sdl.keys[SDL_SCANCODE_A].load(std::memory_order_relaxed);
+                const bool d = g_sdl.keys[SDL_SCANCODE_D].load(std::memory_order_relaxed);
+                const bool q = g_sdl.keys[SDL_SCANCODE_Q].load(std::memory_order_relaxed);
+                const bool e = g_sdl.keys[SDL_SCANCODE_E].load(std::memory_order_relaxed);
+                const bool sh = g_sdl.keys[SDL_SCANCODE_LSHIFT].load(std::memory_order_relaxed) ||
+                                g_sdl.keys[SDL_SCANCODE_RSHIFT].load(std::memory_order_relaxed);
+                ps2xFreeCamSetKeys(w, s, a, d, q, e, sh);
+            }
+            else
+            {
+                ps2xFreeCamSetKeys(false, false, false, false, false, false, false);
+            }
+            static bool s_fcRelMouse = false;
+            const bool wantRel = ps2xFreeCamWantsRelativeMouse() && !ps2xSdlImGuiWantsMouse();
+            if (wantRel != s_fcRelMouse && g_sdl.window)
+            {
+                SDL_SetWindowRelativeMouseMode(g_sdl.window, wantRel);
+                s_fcRelMouse = wantRel;
+                if (!wantRel)
+                    SDL_ShowCursor(); // FEAT-PICK
+            }
+            if (ps2xFreeCamActive() && !wantRel && !ps2xSdlImGuiWantsMouse() && g_sdl.window) // FEAT-PICK
+            {
+                const bool ctrl = (g_sdl.keys[SDL_SCANCODE_LCTRL].load(std::memory_order_relaxed) ||
+                                   g_sdl.keys[SDL_SCANCODE_RCTRL].load(std::memory_order_relaxed)) &&
+                                  !ps2xSdlImGuiWantsKeyboard(); // FEAT-MIST
+                ps2xMistSetCtrl(ctrl); // FEAT-MIST
+                const bool alt = (g_sdl.keys[SDL_SCANCODE_LALT].load(std::memory_order_relaxed) ||
+                                  g_sdl.keys[SDL_SCANCODE_RALT].load(std::memory_order_relaxed)) &&
+                                 !ps2xSdlImGuiWantsKeyboard(); // FEAT-COLOR
+                ps2xMistSetAlt(alt); // FEAT-COLOR
+                SDL_ShowCursor();
+                const int32_t dstW = g_sdl.presentDstW.load(std::memory_order_relaxed);
+                const int32_t dstH = g_sdl.presentDstH.load(std::memory_order_relaxed);
+                const uint32_t swapW = g_sdl.presentSwapW.load(std::memory_order_relaxed);
+                const uint32_t swapH = g_sdl.presentSwapH.load(std::memory_order_relaxed);
+                int winW = 0, winH = 0;
+                SDL_GetWindowSize(g_sdl.window, &winW, &winH);
+                if (g_sdl.rdPresenting.load(std::memory_order_relaxed)) // FIX-PICKMAP
+                {
+                    if (winW > 0 && winH > 0)
+                    {
+                        float mx = 0.0f, my = 0.0f;
+                        SDL_GetMouseState(&mx, &my);
+                        const float u = mx / static_cast<float>(winW);
+                        const float v = my / static_cast<float>(winH);
+                        ps2xLampsSetPointer(u >= 0.0f && u <= 1.0f && v >= 0.0f && v <= 1.0f, u, v);
+                    }
+                    else
+                    {
+                        ps2xLampsSetPointer(false, 0.0f, 0.0f);
+                    }
+                }
+                else if (dstW > 0 && dstH > 0 && winW > 0 && winH > 0 && swapW > 0 && swapH > 0)
+                {
+                    float mx = 0.0f, my = 0.0f;
+                    SDL_GetMouseState(&mx, &my);
+                    const float px = mx * (static_cast<float>(swapW) / static_cast<float>(winW));
+                    const float py = my * (static_cast<float>(swapH) / static_cast<float>(winH));
+                    const float u = (px - static_cast<float>(g_sdl.presentDstX.load(std::memory_order_relaxed))) / static_cast<float>(dstW);
+                    const float v = (py - static_cast<float>(g_sdl.presentDstY.load(std::memory_order_relaxed))) / static_cast<float>(dstH);
+                    ps2xLampsSetPointer(u >= 0.0f && u <= 1.0f && v >= 0.0f && v <= 1.0f, u, v);
+                }
+                else
+                {
+                    ps2xLampsSetPointer(false, 0.0f, 0.0f);
+                }
+            }
+            else
+            {
+                ps2xLampsSetPointer(false, 0.0f, 0.0f);
+            }
+        }
     }
 
     // FIX-R1: toggle borderless fullscreen on F11 key edge
@@ -1652,6 +2021,7 @@ void ps2xSdlPresent()
     {
         return;
     }
+    g_sdl.rdPresenting.store(false, std::memory_order_relaxed); // FIX-PICKMAP
 
     if (g_sdl.framebufferResized || g_sdl.swapchainExtent.width == 0 || g_sdl.swapchainExtent.height == 0)
     {
@@ -1809,6 +2179,12 @@ void ps2xSdlPresent()
         const int32_t dstH = static_cast<int32_t>(dstHeight); // FIX-P2
         const int32_t dstX = (static_cast<int32_t>(screenWidth) - dstW) / 2; // FIX-P2
         const int32_t dstY = (static_cast<int32_t>(screenHeight) - dstH) / 2; // FIX-P2
+        g_sdl.presentDstX.store(dstX, std::memory_order_relaxed); // FEAT-PICK
+        g_sdl.presentDstY.store(dstY, std::memory_order_relaxed); // FEAT-PICK
+        g_sdl.presentDstW.store(dstW, std::memory_order_relaxed); // FEAT-PICK
+        g_sdl.presentDstH.store(dstH, std::memory_order_relaxed); // FEAT-PICK
+        g_sdl.presentSwapW.store(g_sdl.swapchainExtent.width, std::memory_order_relaxed); // FEAT-PICK
+        g_sdl.presentSwapH.store(g_sdl.swapchainExtent.height, std::memory_order_relaxed); // FEAT-PICK
 
         VkImageBlit blit{};
         blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
@@ -2181,6 +2557,7 @@ void ps2xSdlAudioStop()
 VkInstance ps2xSdlVkInstance() { return g_sdl.instance; }
 VkPhysicalDevice ps2xSdlVkPhysicalDevice() { return g_sdl.physicalDevice; }
 VkDevice ps2xSdlVkDevice() { return g_sdl.device; }
+bool ps2xSdlVkSamplerAnisotropy() { return g_sdl.samplerAnisotropy; } // FEAT-WATER4c
 VkQueue ps2xSdlVkQueue() { return g_sdl.queue; }
 uint32_t ps2xSdlVkQueueFamily() { return g_sdl.queueFamily; }
 VkFormat ps2xSdlVkSwapFormat() { return g_sdl.swapchainFormat; }
@@ -2210,6 +2587,7 @@ bool ps2xSdlVkBeginRdFrame(VkCommandBuffer *cb, VkImage *swapImage, uint32_t *w,
     }
 
     const uint32_t curFrame = g_sdl.frameInFlight;
+    g_sdl.rdPresenting.store(true, std::memory_order_relaxed); // FIX-PICKMAP
     ps2xFsrVkMark("frame fence wait"); // FEAT-FSR2
     vkWaitForFences(g_sdl.device, 1, &g_sdl.inFlightFences[curFrame], VK_TRUE, UINT64_MAX);
     ps2xFsrVkMark(nullptr); // FEAT-FSR2
@@ -2496,12 +2874,19 @@ bool ps2xSdlImGuiWantsKeyboard()
         return false;
     return ImGui::GetIO().WantCaptureKeyboard;
 }
+bool ps2xSdlImGuiWantsMouse() // FEAT-FREECAM
+{
+    if (!g_sdl.imguiInitialized || !ImGui::GetCurrentContext())
+        return false;
+    return ImGui::GetIO().WantCaptureMouse;
+}
 #else // FIX-DBG1C
 bool ps2xSdlImGuiInit() { return false; }
 void ps2xSdlImGuiNewFrame() {}
 void ps2xSdlImGuiEndFrame() {}
 void ps2xSdlImGuiShutdown() {}
 bool ps2xSdlImGuiWantsKeyboard() { return false; }
+bool ps2xSdlImGuiWantsMouse() { return false; } // FEAT-FREECAM
 #endif // DBG1
 
 bool ps2xSdlKeyPressedEdge(int sdlScancode) // FIX-DBG1C

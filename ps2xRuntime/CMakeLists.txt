@@ -427,10 +427,17 @@ add_library(ps2_runtime STATIC
     src/lib/probe_prof.cpp
     src/lib/decomp/ee_gfx_decomp.cpp # DECOMP-BM
     src/lib/dev/dev_console.cpp # FEAT-DF
+    src/lib/dev/free_cam.cpp # FEAT-FREECAM
     src/lib/render/rd_view.cpp # FEAT-RD1
     src/lib/render/rd_enhance_profile.cpp # FEAT-ENH3
+    src/lib/render/rd_lamps.cpp # FEAT-LAMP
+    src/lib/render/rd_grass.cpp # FEAT-GRASS
+    src/lib/render/rd_bounce.cpp # FEAT-BOUNCE
+    src/lib/render/rd_scenery_decode.cpp # FEAT-SCN1
+    src/lib/render/rd_scenery.cpp # FEAT-SCN1
     src/lib/render/rd_gfx_gl.cpp # RDG1
     src/lib/config/ps2x_config.cpp # FEAT-CFG
+    src/lib/platform/ps2x_discord.cpp # FEAT-DRP
     src/lib/render/rd_texture.cpp # FEAT-RD3
 )
 
@@ -650,6 +657,62 @@ if(PS2X_ENABLE_SDL3 AND NOT PS2X_IS_ANDROID AND NOT PS2X_IS_VITA) # RDG2
             COMMENT "Compiling fx_effects.frag -> fx_effects_ms.frag.spv" # FEAT-ENH4
             VERBATIM # FEAT-ENH4
         ) # FEAT-ENH4
+        set(PS2X_FX_SHIST_FRAG_SPV "${CMAKE_BINARY_DIR}/shaders/fx_shist.frag.spv") # FIX-SCN22
+        add_custom_command( # FIX-SCN22
+            OUTPUT "${PS2X_FX_SHIST_FRAG_SPV}" # FIX-SCN22
+            COMMAND "${PS2X_RD_GLSLC}" -O --target-env=vulkan1.2 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/fx_shist.frag" -o "${PS2X_FX_SHIST_FRAG_SPV}" # FIX-SCN22
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/fx_shist.frag" # FIX-SCN22
+            COMMENT "Compiling fx_shist.frag -> fx_shist.frag.spv" # FIX-SCN22
+            VERBATIM # FIX-SCN22
+        ) # FIX-SCN22
+        set(PS2X_FX_SHIST_MS_FRAG_SPV "${CMAKE_BINARY_DIR}/shaders/fx_shist_ms.frag.spv") # FIX-SCN22
+        add_custom_command( # FIX-SCN22
+            OUTPUT "${PS2X_FX_SHIST_MS_FRAG_SPV}" # FIX-SCN22
+            COMMAND "${PS2X_RD_GLSLC}" -O --target-env=vulkan1.2 -DENH_MSAA "${CMAKE_CURRENT_SOURCE_DIR}/shaders/fx_shist.frag" -o "${PS2X_FX_SHIST_MS_FRAG_SPV}" # FIX-SCN22
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/fx_shist.frag" # FIX-SCN22
+            COMMENT "Compiling fx_shist.frag -> fx_shist_ms.frag.spv" # FIX-SCN22
+            VERBATIM # FIX-SCN22
+        ) # FIX-SCN22
+        set(PS2X_FOG_LIGHT_FRAG_SPV "${CMAKE_BINARY_DIR}/shaders/fog_light.frag.spv") # FEAT-VOLFOG
+        add_custom_command( # FEAT-VOLFOG
+            OUTPUT "${PS2X_FOG_LIGHT_FRAG_SPV}" # FEAT-VOLFOG
+            COMMAND "${PS2X_RD_GLSLC}" -O --target-env=vulkan1.2 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/fog_light.frag" -o "${PS2X_FOG_LIGHT_FRAG_SPV}" # FEAT-VOLFOG
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/fog_light.frag" # FEAT-VOLFOG
+            COMMENT "Compiling fog_light.frag -> fog_light.frag.spv" # FEAT-VOLFOG
+            VERBATIM # FEAT-VOLFOG
+        ) # FEAT-VOLFOG
+        set(PS2X_FOG_INTEGRATE_FRAG_SPV "${CMAKE_BINARY_DIR}/shaders/fog_integrate.frag.spv") # FEAT-VOLFOG
+        add_custom_command( # FEAT-VOLFOG
+            OUTPUT "${PS2X_FOG_INTEGRATE_FRAG_SPV}" # FEAT-VOLFOG
+            COMMAND "${PS2X_RD_GLSLC}" -O --target-env=vulkan1.2 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/fog_integrate.frag" -o "${PS2X_FOG_INTEGRATE_FRAG_SPV}" # FEAT-VOLFOG
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/fog_integrate.frag" # FEAT-VOLFOG
+            COMMENT "Compiling fog_integrate.frag -> fog_integrate.frag.spv" # FEAT-VOLFOG
+            VERBATIM # FEAT-VOLFOG
+        ) # FEAT-VOLFOG
+        set(PS2X_FX_BLOOM_FRAG_SPV "${CMAKE_BINARY_DIR}/shaders/fx_bloom.frag.spv") # FIX-ATMO2
+        add_custom_command( # FIX-ATMO2
+            OUTPUT "${PS2X_FX_BLOOM_FRAG_SPV}" # FIX-ATMO2
+            COMMAND "${PS2X_RD_GLSLC}" -O --target-env=vulkan1.2 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/fx_bloom.frag" -o "${PS2X_FX_BLOOM_FRAG_SPV}" # FIX-ATMO2
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/fx_bloom.frag" # FIX-ATMO2
+            COMMENT "Compiling fx_bloom.frag -> fx_bloom.frag.spv" # FIX-ATMO2
+            VERBATIM # FIX-ATMO2
+        ) # FIX-ATMO2
+        set(PS2X_FX_SUN_VIS_FRAG_SPV "${CMAKE_BINARY_DIR}/shaders/fx_sun_vis.frag.spv") # FIX-SUN1
+        add_custom_command( # FIX-SUN1
+            OUTPUT "${PS2X_FX_SUN_VIS_FRAG_SPV}" # FIX-SUN1
+            COMMAND "${PS2X_RD_GLSLC}" -O --target-env=vulkan1.2 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/fx_sun_vis.frag" -o "${PS2X_FX_SUN_VIS_FRAG_SPV}" # FIX-SUN1
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/fx_sun_vis.frag" # FIX-SUN1
+            COMMENT "Compiling fx_sun_vis.frag -> fx_sun_vis.frag.spv" # FIX-SUN1
+            VERBATIM # FIX-SUN1
+        ) # FIX-SUN1
+        set(PS2X_FX_SUN_APPLY_FRAG_SPV "${CMAKE_BINARY_DIR}/shaders/fx_sun_apply.frag.spv") # FIX-SUN1
+        add_custom_command( # FIX-SUN1
+            OUTPUT "${PS2X_FX_SUN_APPLY_FRAG_SPV}" # FIX-SUN1
+            COMMAND "${PS2X_RD_GLSLC}" -O --target-env=vulkan1.2 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/fx_sun_apply.frag" -o "${PS2X_FX_SUN_APPLY_FRAG_SPV}" # FIX-SUN1
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/fx_sun_apply.frag" # FIX-SUN1
+            COMMENT "Compiling fx_sun_apply.frag -> fx_sun_apply.frag.spv" # FIX-SUN1
+            VERBATIM # FIX-SUN1
+        ) # FIX-SUN1
         set(PS2X_FX_MOTION_FRAG_SPV "${CMAKE_BINARY_DIR}/shaders/fx_motion.frag.spv") # FEAT-FSR1
         add_custom_command( # FEAT-FSR1
             OUTPUT "${PS2X_FX_MOTION_FRAG_SPV}" # FEAT-FSR1
@@ -666,12 +729,308 @@ if(PS2X_ENABLE_SDL3 AND NOT PS2X_IS_ANDROID AND NOT PS2X_IS_VITA) # RDG2
             COMMENT "Compiling fx_motion.frag -> fx_motion_ms.frag.spv" # FEAT-FSR1
             VERBATIM # FEAT-FSR1
         ) # FEAT-FSR1
-        add_custom_target(ps2x_rd_shaders DEPENDS "${PS2X_RD_VERT_SPV}" "${PS2X_RD_FRAG_SPV}" "${PS2X_FX_FULL_VERT_SPV}" "${PS2X_FX_COMPOSITE_FRAG_SPV}" "${PS2X_FX_DEBUG_FRAG_SPV}" "${PS2X_FX_DEBUG_MS_FRAG_SPV}" "${PS2X_FX_EFFECTS_FRAG_SPV}" "${PS2X_FX_EFFECTS_MS_FRAG_SPV}" "${PS2X_FX_MOTION_FRAG_SPV}" "${PS2X_FX_MOTION_MS_FRAG_SPV}") # RDG2 FEAT-ENH1
+        set(PS2X_SCENERY_LINES_VERT_SPV "${CMAKE_BINARY_DIR}/shaders/scenery_lines.vert.spv") # FEAT-SCN2
+        add_custom_command( # FEAT-SCN2
+            OUTPUT "${PS2X_SCENERY_LINES_VERT_SPV}" # FEAT-SCN2
+            COMMAND "${PS2X_RD_GLSLC}" -O --target-env=vulkan1.2 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/scenery_lines.vert" -o "${PS2X_SCENERY_LINES_VERT_SPV}" # FEAT-SCN2
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/scenery_lines.vert" # FEAT-SCN2
+            COMMENT "Compiling scenery_lines.vert -> scenery_lines.vert.spv" # FEAT-SCN2
+            VERBATIM # FEAT-SCN2
+        ) # FEAT-SCN2
+        set(PS2X_SCENERY_LINES_FRAG_SPV "${CMAKE_BINARY_DIR}/shaders/scenery_lines.frag.spv") # FEAT-SCN2
+        add_custom_command( # FEAT-SCN2
+            OUTPUT "${PS2X_SCENERY_LINES_FRAG_SPV}" # FEAT-SCN2
+            COMMAND "${PS2X_RD_GLSLC}" -O --target-env=vulkan1.2 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/scenery_lines.frag" -o "${PS2X_SCENERY_LINES_FRAG_SPV}" # FEAT-SCN2
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/scenery_lines.frag" # FEAT-SCN2
+            COMMENT "Compiling scenery_lines.frag -> scenery_lines.frag.spv" # FEAT-SCN2
+            VERBATIM # FEAT-SCN2
+        ) # FEAT-SCN2
+        set(PS2X_SCENERY_SUN_VERT_SPV "${CMAKE_BINARY_DIR}/shaders/scenery_sun.vert.spv") # FEAT-SCN4
+        add_custom_command( # FEAT-SCN4
+            OUTPUT "${PS2X_SCENERY_SUN_VERT_SPV}" # FEAT-SCN4
+            COMMAND "${PS2X_RD_GLSLC}" -O --target-env=vulkan1.2 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/scenery_sun.vert" -o "${PS2X_SCENERY_SUN_VERT_SPV}" # FEAT-SCN4
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/scenery_sun.vert" # FEAT-SCN4
+            COMMENT "Compiling scenery_sun.vert -> scenery_sun.vert.spv" # FEAT-SCN4
+            VERBATIM # FEAT-SCN4
+        ) # FEAT-SCN4
+        set(PS2X_SCENERY_CASTER_VERT_SPV "${CMAKE_BINARY_DIR}/shaders/scenery_caster.vert.spv") # FEAT-SCN7
+        add_custom_command( # FEAT-SCN7
+            OUTPUT "${PS2X_SCENERY_CASTER_VERT_SPV}" # FEAT-SCN7
+            COMMAND "${PS2X_RD_GLSLC}" -O --target-env=vulkan1.2 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/scenery_caster.vert" -o "${PS2X_SCENERY_CASTER_VERT_SPV}" # FEAT-SCN7
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/scenery_caster.vert" # FEAT-SCN7
+            COMMENT "Compiling scenery_caster.vert -> scenery_caster.vert.spv" # FEAT-SCN7
+            VERBATIM # FEAT-SCN7
+        ) # FEAT-SCN7
+        set(PS2X_SCENERY_CASTER_FRAG_SPV "${CMAKE_BINARY_DIR}/shaders/scenery_caster.frag.spv") # FEAT-SCN7
+        add_custom_command( # FEAT-SCN7
+            OUTPUT "${PS2X_SCENERY_CASTER_FRAG_SPV}" # FEAT-SCN7
+            COMMAND "${PS2X_RD_GLSLC}" -O --target-env=vulkan1.2 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/scenery_caster.frag" -o "${PS2X_SCENERY_CASTER_FRAG_SPV}" # FEAT-SCN7
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/scenery_caster.frag" # FEAT-SCN7
+            COMMENT "Compiling scenery_caster.frag -> scenery_caster.frag.spv" # FEAT-SCN7
+            VERBATIM # FEAT-SCN7
+        ) # FEAT-SCN7
+        set(PS2X_GRASS_VERT_SPV "${CMAKE_BINARY_DIR}/shaders/grass.vert.spv") # FEAT-GRASS
+        add_custom_command( # FEAT-GRASS
+            OUTPUT "${PS2X_GRASS_VERT_SPV}" # FEAT-GRASS
+            COMMAND "${PS2X_RD_GLSLC}" -O --target-env=vulkan1.2 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/grass.vert" -o "${PS2X_GRASS_VERT_SPV}" # FEAT-GRASS
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/grass.vert" # FEAT-GRASS
+            COMMENT "Compiling grass.vert -> grass.vert.spv" # FEAT-GRASS
+            VERBATIM # FEAT-GRASS
+        ) # FEAT-GRASS
+        set(PS2X_GRASS_MS_VERT_SPV "${CMAKE_BINARY_DIR}/shaders/grass_ms.vert.spv") # FEAT-GRASSSOFT
+        add_custom_command( # FEAT-GRASSSOFT
+            OUTPUT "${PS2X_GRASS_MS_VERT_SPV}" # FEAT-GRASSSOFT
+            COMMAND "${PS2X_RD_GLSLC}" -O --target-env=vulkan1.2 -DENH_MSAA "${CMAKE_CURRENT_SOURCE_DIR}/shaders/grass.vert" -o "${PS2X_GRASS_MS_VERT_SPV}" # FEAT-GRASSSOFT
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/grass.vert" # FEAT-GRASSSOFT
+            COMMENT "Compiling grass.vert -> grass_ms.vert.spv" # FEAT-GRASSSOFT
+            VERBATIM # FEAT-GRASSSOFT
+        ) # FEAT-GRASSSOFT
+        set(PS2X_GRASS_FRAG_SPV "${CMAKE_BINARY_DIR}/shaders/grass.frag.spv") # FEAT-GRASS
+        add_custom_command( # FEAT-GRASS
+            OUTPUT "${PS2X_GRASS_FRAG_SPV}" # FEAT-GRASS
+            COMMAND "${PS2X_RD_GLSLC}" -O --target-env=vulkan1.2 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/grass.frag" -o "${PS2X_GRASS_FRAG_SPV}" # FEAT-GRASS
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/grass.frag" # FEAT-GRASS
+            COMMENT "Compiling grass.frag -> grass.frag.spv" # FEAT-GRASS
+            VERBATIM # FEAT-GRASS
+        ) # FEAT-GRASS
+        set(PS2X_GRASS_MASK_FRAG_SPV "${CMAKE_BINARY_DIR}/shaders/grass_mask.frag.spv") # FEAT-GRASSMASK
+        add_custom_command( # FEAT-GRASSMASK
+            OUTPUT "${PS2X_GRASS_MASK_FRAG_SPV}" # FEAT-GRASSMASK
+            COMMAND "${PS2X_RD_GLSLC}" -O --target-env=vulkan1.2 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/grass_mask.frag" -o "${PS2X_GRASS_MASK_FRAG_SPV}" # FEAT-GRASSMASK
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/grass_mask.frag" # FEAT-GRASSMASK
+            COMMENT "Compiling grass_mask.frag -> grass_mask.frag.spv" # FEAT-GRASSMASK
+            VERBATIM # FEAT-GRASSMASK
+        ) # FEAT-GRASSMASK
+        set(PS2X_GRASS_MASK_MS_FRAG_SPV "${CMAKE_BINARY_DIR}/shaders/grass_mask_ms.frag.spv") # FEAT-GRASSMASK
+        add_custom_command( # FEAT-GRASSMASK
+            OUTPUT "${PS2X_GRASS_MASK_MS_FRAG_SPV}" # FEAT-GRASSMASK
+            COMMAND "${PS2X_RD_GLSLC}" -O --target-env=vulkan1.2 -DENH_MSAA "${CMAKE_CURRENT_SOURCE_DIR}/shaders/grass_mask.frag" -o "${PS2X_GRASS_MASK_MS_FRAG_SPV}" # FEAT-GRASSMASK
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/grass_mask.frag" # FEAT-GRASSMASK
+            COMMENT "Compiling grass_mask.frag -> grass_mask_ms.frag.spv" # FEAT-GRASSMASK
+            VERBATIM # FEAT-GRASSMASK
+        ) # FEAT-GRASSMASK
+        set(PS2X_RELIEF_VERT_SPV "${CMAKE_BINARY_DIR}/shaders/relief.vert.spv") # FEAT-RELIEF
+        add_custom_command( # FEAT-RELIEF
+            OUTPUT "${PS2X_RELIEF_VERT_SPV}" # FEAT-RELIEF
+            COMMAND "${PS2X_RD_GLSLC}" -O --target-env=vulkan1.2 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/relief.vert" -o "${PS2X_RELIEF_VERT_SPV}" # FEAT-RELIEF
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/relief.vert" # FEAT-RELIEF
+            COMMENT "Compiling relief.vert -> relief.vert.spv" # FEAT-RELIEF
+            VERBATIM # FEAT-RELIEF
+        ) # FEAT-RELIEF
+        set(PS2X_RELIEF_FRAG_SPV "${CMAKE_BINARY_DIR}/shaders/relief.frag.spv") # FEAT-RELIEF
+        add_custom_command( # FEAT-RELIEF
+            OUTPUT "${PS2X_RELIEF_FRAG_SPV}" # FEAT-RELIEF
+            COMMAND "${PS2X_RD_GLSLC}" -O --target-env=vulkan1.2 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/relief.frag" -o "${PS2X_RELIEF_FRAG_SPV}" # FEAT-RELIEF
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/relief.frag" # FEAT-RELIEF
+            COMMENT "Compiling relief.frag -> relief.frag.spv" # FEAT-RELIEF
+            VERBATIM # FEAT-RELIEF
+        ) # FEAT-RELIEF
+        set(PS2X_RELIEF_MS_FRAG_SPV "${CMAKE_BINARY_DIR}/shaders/relief_ms.frag.spv") # FEAT-RELIEF
+        add_custom_command( # FEAT-RELIEF
+            OUTPUT "${PS2X_RELIEF_MS_FRAG_SPV}" # FEAT-RELIEF
+            COMMAND "${PS2X_RD_GLSLC}" -O --target-env=vulkan1.2 -DENH_MSAA "${CMAKE_CURRENT_SOURCE_DIR}/shaders/relief.frag" -o "${PS2X_RELIEF_MS_FRAG_SPV}" # FEAT-RELIEF
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/relief.frag" # FEAT-RELIEF
+            COMMENT "Compiling relief.frag -> relief_ms.frag.spv" # FEAT-RELIEF
+            VERBATIM # FEAT-RELIEF
+        ) # FEAT-RELIEF
+        set(PS2X_DOF_FOCUS_FRAG_SPV "${CMAKE_BINARY_DIR}/shaders/dof_focus.frag.spv") # FEAT-DOF1
+        add_custom_command( # FEAT-DOF1
+            OUTPUT "${PS2X_DOF_FOCUS_FRAG_SPV}" # FEAT-DOF1
+            COMMAND "${PS2X_RD_GLSLC}" -O --target-env=vulkan1.2 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/dof_focus.frag" -o "${PS2X_DOF_FOCUS_FRAG_SPV}" # FEAT-DOF1
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/dof_focus.frag" # FEAT-DOF1
+            COMMENT "Compiling dof_focus.frag -> dof_focus.frag.spv" # FEAT-DOF1
+            VERBATIM # FEAT-DOF1
+        ) # FEAT-DOF1
+        set(PS2X_DOF_FOCUS_MS_FRAG_SPV "${CMAKE_BINARY_DIR}/shaders/dof_focus_ms.frag.spv") # FEAT-DOF1
+        add_custom_command( # FEAT-DOF1
+            OUTPUT "${PS2X_DOF_FOCUS_MS_FRAG_SPV}" # FEAT-DOF1
+            COMMAND "${PS2X_RD_GLSLC}" -O --target-env=vulkan1.2 -DENH_MSAA "${CMAKE_CURRENT_SOURCE_DIR}/shaders/dof_focus.frag" -o "${PS2X_DOF_FOCUS_MS_FRAG_SPV}" # FEAT-DOF1
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/dof_focus.frag" # FEAT-DOF1
+            COMMENT "Compiling dof_focus.frag -> dof_focus_ms.frag.spv" # FEAT-DOF1
+            VERBATIM # FEAT-DOF1
+        ) # FEAT-DOF1
+        set(PS2X_DOF_COC_FRAG_SPV "${CMAKE_BINARY_DIR}/shaders/dof_coc.frag.spv") # FEAT-DOF1
+        add_custom_command( # FEAT-DOF1
+            OUTPUT "${PS2X_DOF_COC_FRAG_SPV}" # FEAT-DOF1
+            COMMAND "${PS2X_RD_GLSLC}" -O --target-env=vulkan1.2 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/dof_coc.frag" -o "${PS2X_DOF_COC_FRAG_SPV}" # FEAT-DOF1
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/dof_coc.frag" # FEAT-DOF1
+            COMMENT "Compiling dof_coc.frag -> dof_coc.frag.spv" # FEAT-DOF1
+            VERBATIM # FEAT-DOF1
+        ) # FEAT-DOF1
+        set(PS2X_DOF_COC_MS_FRAG_SPV "${CMAKE_BINARY_DIR}/shaders/dof_coc_ms.frag.spv") # FEAT-DOF1
+        add_custom_command( # FEAT-DOF1
+            OUTPUT "${PS2X_DOF_COC_MS_FRAG_SPV}" # FEAT-DOF1
+            COMMAND "${PS2X_RD_GLSLC}" -O --target-env=vulkan1.2 -DENH_MSAA "${CMAKE_CURRENT_SOURCE_DIR}/shaders/dof_coc.frag" -o "${PS2X_DOF_COC_MS_FRAG_SPV}" # FEAT-DOF1
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/dof_coc.frag" # FEAT-DOF1
+            COMMENT "Compiling dof_coc.frag -> dof_coc_ms.frag.spv" # FEAT-DOF1
+            VERBATIM # FEAT-DOF1
+        ) # FEAT-DOF1
+        set(PS2X_DOF_GATHER_FRAG_SPV "${CMAKE_BINARY_DIR}/shaders/dof_gather.frag.spv") # FEAT-DOF1
+        add_custom_command( # FEAT-DOF1
+            OUTPUT "${PS2X_DOF_GATHER_FRAG_SPV}" # FEAT-DOF1
+            COMMAND "${PS2X_RD_GLSLC}" -O --target-env=vulkan1.2 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/dof_gather.frag" -o "${PS2X_DOF_GATHER_FRAG_SPV}" # FEAT-DOF1
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/dof_gather.frag" # FEAT-DOF1
+            COMMENT "Compiling dof_gather.frag -> dof_gather.frag.spv" # FEAT-DOF1
+            VERBATIM # FEAT-DOF1
+        ) # FEAT-DOF1
+        set(PS2X_DOF_SMOOTH_FRAG_SPV "${CMAKE_BINARY_DIR}/shaders/dof_smooth.frag.spv") # FEAT-DOF1
+        add_custom_command( # FEAT-DOF1
+            OUTPUT "${PS2X_DOF_SMOOTH_FRAG_SPV}" # FEAT-DOF1
+            COMMAND "${PS2X_RD_GLSLC}" -O --target-env=vulkan1.2 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/dof_smooth.frag" -o "${PS2X_DOF_SMOOTH_FRAG_SPV}" # FEAT-DOF1
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/dof_smooth.frag" # FEAT-DOF1
+            COMMENT "Compiling dof_smooth.frag -> dof_smooth.frag.spv" # FEAT-DOF1
+            VERBATIM # FEAT-DOF1
+        ) # FEAT-DOF1
+        set(PS2X_DOF_COMP_FRAG_SPV "${CMAKE_BINARY_DIR}/shaders/dof_comp.frag.spv") # FEAT-DOF1
+        add_custom_command( # FEAT-DOF1
+            OUTPUT "${PS2X_DOF_COMP_FRAG_SPV}" # FEAT-DOF1
+            COMMAND "${PS2X_RD_GLSLC}" -O --target-env=vulkan1.2 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/dof_comp.frag" -o "${PS2X_DOF_COMP_FRAG_SPV}" # FEAT-DOF1
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/dof_comp.frag" # FEAT-DOF1
+            COMMENT "Compiling dof_comp.frag -> dof_comp.frag.spv" # FEAT-DOF1
+            VERBATIM # FEAT-DOF1
+        ) # FEAT-DOF1
+        set(PS2X_DOF_COMP_MS_FRAG_SPV "${CMAKE_BINARY_DIR}/shaders/dof_comp_ms.frag.spv") # FEAT-DOF1
+        add_custom_command( # FEAT-DOF1
+            OUTPUT "${PS2X_DOF_COMP_MS_FRAG_SPV}" # FEAT-DOF1
+            COMMAND "${PS2X_RD_GLSLC}" -O --target-env=vulkan1.2 -DENH_MSAA "${CMAKE_CURRENT_SOURCE_DIR}/shaders/dof_comp.frag" -o "${PS2X_DOF_COMP_MS_FRAG_SPV}" # FEAT-DOF1
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/dof_comp.frag" # FEAT-DOF1
+            COMMENT "Compiling dof_comp.frag -> dof_comp_ms.frag.spv" # FEAT-DOF1
+            VERBATIM # FEAT-DOF1
+        ) # FEAT-DOF1
+        set(PS2X_WATER_VERT_SPV "${CMAKE_BINARY_DIR}/shaders/water.vert.spv") # FEAT-WATER1
+        add_custom_command( # FEAT-WATER1
+            OUTPUT "${PS2X_WATER_VERT_SPV}" # FEAT-WATER1
+            COMMAND "${PS2X_RD_GLSLC}" -O --target-env=vulkan1.2 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/water.vert" -o "${PS2X_WATER_VERT_SPV}" # FEAT-WATER1
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/water.vert" # FEAT-WATER1
+            COMMENT "Compiling water.vert -> water.vert.spv" # FEAT-WATER1
+            VERBATIM # FEAT-WATER1
+        ) # FEAT-WATER1
+        set(PS2X_WATER_FRAG_SPV "${CMAKE_BINARY_DIR}/shaders/water.frag.spv") # FEAT-WATER1
+        add_custom_command( # FEAT-WATER1
+            OUTPUT "${PS2X_WATER_FRAG_SPV}" # FEAT-WATER1
+            COMMAND "${PS2X_RD_GLSLC}" -O --target-env=vulkan1.2 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/water.frag" -o "${PS2X_WATER_FRAG_SPV}" # FEAT-WATER1
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/water.frag" # FEAT-WATER1
+            COMMENT "Compiling water.frag -> water.frag.spv" # FEAT-WATER1
+            VERBATIM # FEAT-WATER1
+        ) # FEAT-WATER1
+        set(PS2X_WATER_MS_FRAG_SPV "${CMAKE_BINARY_DIR}/shaders/water_ms.frag.spv") # FEAT-WATER1
+        add_custom_command( # FEAT-WATER1
+            OUTPUT "${PS2X_WATER_MS_FRAG_SPV}" # FEAT-WATER1
+            COMMAND "${PS2X_RD_GLSLC}" -O --target-env=vulkan1.2 -DENH_MSAA "${CMAKE_CURRENT_SOURCE_DIR}/shaders/water.frag" -o "${PS2X_WATER_MS_FRAG_SPV}" # FEAT-WATER1
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/water.frag" # FEAT-WATER1
+            COMMENT "Compiling water.frag -> water_ms.frag.spv" # FEAT-WATER1
+            VERBATIM # FEAT-WATER1
+        ) # FEAT-WATER1
+        set(PS2X_WATER_DCOPY_FRAG_SPV "${CMAKE_BINARY_DIR}/shaders/water_depth_copy.frag.spv") # FEAT-WATER2
+        add_custom_command( # FEAT-WATER2
+            OUTPUT "${PS2X_WATER_DCOPY_FRAG_SPV}" # FEAT-WATER2
+            COMMAND "${PS2X_RD_GLSLC}" -O --target-env=vulkan1.2 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/water_depth_copy.frag" -o "${PS2X_WATER_DCOPY_FRAG_SPV}" # FEAT-WATER2
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/water_depth_copy.frag" # FEAT-WATER2
+            COMMENT "Compiling water_depth_copy.frag -> water_depth_copy.frag.spv" # FEAT-WATER2
+            VERBATIM # FEAT-WATER2
+        ) # FEAT-WATER2
+        set(PS2X_WATER_DCOPY_MS_FRAG_SPV "${CMAKE_BINARY_DIR}/shaders/water_depth_copy_ms.frag.spv") # FEAT-WATER2
+        add_custom_command( # FEAT-WATER2
+            OUTPUT "${PS2X_WATER_DCOPY_MS_FRAG_SPV}" # FEAT-WATER2
+            COMMAND "${PS2X_RD_GLSLC}" -O --target-env=vulkan1.2 -DENH_MSAA "${CMAKE_CURRENT_SOURCE_DIR}/shaders/water_depth_copy.frag" -o "${PS2X_WATER_DCOPY_MS_FRAG_SPV}" # FEAT-WATER2
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/water_depth_copy.frag" # FEAT-WATER2
+            COMMENT "Compiling water_depth_copy.frag -> water_depth_copy_ms.frag.spv" # FEAT-WATER2
+            VERBATIM # FEAT-WATER2
+        ) # FEAT-WATER2
+        set(PS2X_WATER_FOAM_FRAG_SPV "${CMAKE_BINARY_DIR}/shaders/water_foam.frag.spv") # FEAT-WATER2
+        add_custom_command( # FEAT-WATER2
+            OUTPUT "${PS2X_WATER_FOAM_FRAG_SPV}" # FEAT-WATER2
+            COMMAND "${PS2X_RD_GLSLC}" -O --target-env=vulkan1.2 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/water_foam.frag" -o "${PS2X_WATER_FOAM_FRAG_SPV}" # FEAT-WATER2
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/water_foam.frag" # FEAT-WATER2
+            COMMENT "Compiling water_foam.frag -> water_foam.frag.spv" # FEAT-WATER2
+            VERBATIM # FEAT-WATER2
+        ) # FEAT-WATER2
+        set(PS2X_WATER_SURF_FRAG_SPV "${CMAKE_BINARY_DIR}/shaders/water_surf.frag.spv") # FEAT-WATER2
+        add_custom_command( # FEAT-WATER2
+            OUTPUT "${PS2X_WATER_SURF_FRAG_SPV}" # FEAT-WATER2
+            COMMAND "${PS2X_RD_GLSLC}" -O --target-env=vulkan1.2 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/water_surf.frag" -o "${PS2X_WATER_SURF_FRAG_SPV}" # FEAT-WATER2
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/water_surf.frag" # FEAT-WATER2
+            COMMENT "Compiling water_surf.frag -> water_surf.frag.spv" # FEAT-WATER2
+            VERBATIM # FEAT-WATER2
+        ) # FEAT-WATER2
+        set(PS2X_WATER_MESH_VERT_SPV "${CMAKE_BINARY_DIR}/shaders/water_mesh.vert.spv") # FEAT-T34
+        add_custom_command( # FEAT-T34
+            OUTPUT "${PS2X_WATER_MESH_VERT_SPV}" # FEAT-T34
+            COMMAND "${PS2X_RD_GLSLC}" -O --target-env=vulkan1.2 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/water_mesh.vert" -o "${PS2X_WATER_MESH_VERT_SPV}" # FEAT-T34
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/water_mesh.vert" # FEAT-T34
+            COMMENT "Compiling water_mesh.vert -> water_mesh.vert.spv" # FEAT-T34
+            VERBATIM # FEAT-T34
+        ) # FEAT-T34
+        set(PS2X_CLONE_VERT_SPV "${CMAKE_BINARY_DIR}/shaders/clone.vert.spv") # FEAT-T5
+        add_custom_command( # FEAT-T5
+            OUTPUT "${PS2X_CLONE_VERT_SPV}" # FEAT-T5
+            COMMAND "${PS2X_RD_GLSLC}" -O --target-env=vulkan1.2 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/clone.vert" -o "${PS2X_CLONE_VERT_SPV}" # FEAT-T5
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/clone.vert" # FEAT-T5
+            COMMENT "Compiling clone.vert -> clone.vert.spv" # FEAT-T5
+            VERBATIM # FEAT-T5
+        ) # FEAT-T5
+        set(PS2X_CLONE_FRAG_SPV "${CMAKE_BINARY_DIR}/shaders/clone.frag.spv") # FEAT-T5
+        add_custom_command( # FEAT-T5
+            OUTPUT "${PS2X_CLONE_FRAG_SPV}" # FEAT-T5
+            COMMAND "${PS2X_RD_GLSLC}" -O --target-env=vulkan1.2 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/clone.frag" -o "${PS2X_CLONE_FRAG_SPV}" # FEAT-T5
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/clone.frag" # FEAT-T5
+            COMMENT "Compiling clone.frag -> clone.frag.spv" # FEAT-T5
+            VERBATIM # FEAT-T5
+        ) # FEAT-T5
+        set(PS2X_WATER_RIPPLE_FRAG_SPV "${CMAKE_BINARY_DIR}/shaders/water_ripple.frag.spv") # FEAT-T6
+        add_custom_command( # FEAT-T6
+            OUTPUT "${PS2X_WATER_RIPPLE_FRAG_SPV}" # FEAT-T6
+            COMMAND "${PS2X_RD_GLSLC}" -O --target-env=vulkan1.2 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/water_ripple.frag" -o "${PS2X_WATER_RIPPLE_FRAG_SPV}" # FEAT-T6
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/water_ripple.frag" # FEAT-T6
+            COMMENT "Compiling water_ripple.frag -> water_ripple.frag.spv" # FEAT-T6
+            VERBATIM # FEAT-T6
+        ) # FEAT-T6
+        set(PS2X_CLOUDS_FRAG_SPV "${CMAKE_BINARY_DIR}/shaders/clouds.frag.spv") # FEAT-T9
+        add_custom_command( # FEAT-T9
+            OUTPUT "${PS2X_CLOUDS_FRAG_SPV}" # FEAT-T9
+            COMMAND "${PS2X_RD_GLSLC}" -O --target-env=vulkan1.2 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/clouds.frag" -o "${PS2X_CLOUDS_FRAG_SPV}" # FEAT-T9
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/clouds.frag" # FEAT-T9
+            COMMENT "Compiling clouds.frag -> clouds.frag.spv" # FEAT-T9
+            VERBATIM # FEAT-T9
+        ) # FEAT-T9
+        set(PS2X_CLOUDS_MS_FRAG_SPV "${CMAKE_BINARY_DIR}/shaders/clouds_ms.frag.spv") # FEAT-T9
+        add_custom_command( # FEAT-T9
+            OUTPUT "${PS2X_CLOUDS_MS_FRAG_SPV}" # FEAT-T9
+            COMMAND "${PS2X_RD_GLSLC}" -O --target-env=vulkan1.2 -DENH_MSAA "${CMAKE_CURRENT_SOURCE_DIR}/shaders/clouds.frag" -o "${PS2X_CLOUDS_MS_FRAG_SPV}" # FEAT-T9
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/clouds.frag" # FEAT-T9
+            COMMENT "Compiling clouds.frag (MSAA) -> clouds_ms.frag.spv" # FEAT-T9
+            VERBATIM # FEAT-T9
+        ) # FEAT-T9
+        set(PS2X_GROUND_TRAIL_FRAG_SPV "${CMAKE_BINARY_DIR}/shaders/ground_trail.frag.spv") # FEAT-T13
+        add_custom_command( # FEAT-T13
+            OUTPUT "${PS2X_GROUND_TRAIL_FRAG_SPV}" # FEAT-T13
+            COMMAND "${PS2X_RD_GLSLC}" -O --target-env=vulkan1.2 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/ground_trail.frag" -o "${PS2X_GROUND_TRAIL_FRAG_SPV}" # FEAT-T13
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/ground_trail.frag" # FEAT-T13
+            COMMENT "Compiling ground_trail.frag -> ground_trail.frag.spv" # FEAT-T13
+            VERBATIM # FEAT-T13
+        ) # FEAT-T13
+        set(PS2X_WATER_SPLASH_VERT_SPV "${CMAKE_BINARY_DIR}/shaders/water_splash.vert.spv") # FEAT-T19
+        add_custom_command( # FEAT-T19
+            OUTPUT "${PS2X_WATER_SPLASH_VERT_SPV}" # FEAT-T19
+            COMMAND "${PS2X_RD_GLSLC}" -O --target-env=vulkan1.2 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/water_splash.vert" -o "${PS2X_WATER_SPLASH_VERT_SPV}" # FEAT-T19
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/water_splash.vert" # FEAT-T19
+            COMMENT "Compiling water_splash.vert -> water_splash.vert.spv" # FEAT-T19
+            VERBATIM # FEAT-T19
+        ) # FEAT-T19
+        set(PS2X_WATER_SPLASH_FRAG_SPV "${CMAKE_BINARY_DIR}/shaders/water_splash.frag.spv") # FEAT-T19
+        add_custom_command( # FEAT-T19
+            OUTPUT "${PS2X_WATER_SPLASH_FRAG_SPV}" # FEAT-T19
+            COMMAND "${PS2X_RD_GLSLC}" -O --target-env=vulkan1.2 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/water_splash.frag" -o "${PS2X_WATER_SPLASH_FRAG_SPV}" # FEAT-T19
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/water_splash.frag" # FEAT-T19
+            COMMENT "Compiling water_splash.frag -> water_splash.frag.spv" # FEAT-T19
+            VERBATIM # FEAT-T19
+        ) # FEAT-T19
+        add_custom_target(ps2x_rd_shaders DEPENDS "${PS2X_RD_VERT_SPV}" "${PS2X_RD_FRAG_SPV}" "${PS2X_FX_FULL_VERT_SPV}" "${PS2X_FX_COMPOSITE_FRAG_SPV}" "${PS2X_FX_DEBUG_FRAG_SPV}" "${PS2X_FX_DEBUG_MS_FRAG_SPV}" "${PS2X_FX_EFFECTS_FRAG_SPV}" "${PS2X_FX_EFFECTS_MS_FRAG_SPV}" "${PS2X_FX_SHIST_FRAG_SPV}" "${PS2X_FX_SHIST_MS_FRAG_SPV}" "${PS2X_FOG_LIGHT_FRAG_SPV}" "${PS2X_FOG_INTEGRATE_FRAG_SPV}" "${PS2X_FX_BLOOM_FRAG_SPV}" "${PS2X_FX_SUN_VIS_FRAG_SPV}" "${PS2X_FX_SUN_APPLY_FRAG_SPV}" "${PS2X_FX_MOTION_FRAG_SPV}" "${PS2X_FX_MOTION_MS_FRAG_SPV}" "${PS2X_SCENERY_LINES_VERT_SPV}" "${PS2X_SCENERY_LINES_FRAG_SPV}" "${PS2X_SCENERY_SUN_VERT_SPV}" "${PS2X_SCENERY_CASTER_VERT_SPV}" "${PS2X_SCENERY_CASTER_FRAG_SPV}" "${PS2X_GRASS_VERT_SPV}" "${PS2X_GRASS_MS_VERT_SPV}" "${PS2X_GRASS_FRAG_SPV}" "${PS2X_GRASS_MASK_FRAG_SPV}" "${PS2X_GRASS_MASK_MS_FRAG_SPV}" "${PS2X_RELIEF_VERT_SPV}" "${PS2X_RELIEF_FRAG_SPV}" "${PS2X_RELIEF_MS_FRAG_SPV}" "${PS2X_DOF_FOCUS_FRAG_SPV}" "${PS2X_DOF_FOCUS_MS_FRAG_SPV}" "${PS2X_DOF_COC_FRAG_SPV}" "${PS2X_DOF_COC_MS_FRAG_SPV}" "${PS2X_DOF_GATHER_FRAG_SPV}" "${PS2X_DOF_SMOOTH_FRAG_SPV}" "${PS2X_DOF_COMP_FRAG_SPV}" "${PS2X_DOF_COMP_MS_FRAG_SPV}" "${PS2X_WATER_VERT_SPV}" "${PS2X_WATER_FRAG_SPV}" "${PS2X_WATER_MS_FRAG_SPV}" "${PS2X_WATER_DCOPY_FRAG_SPV}" "${PS2X_WATER_DCOPY_MS_FRAG_SPV}" "${PS2X_WATER_FOAM_FRAG_SPV}" "${PS2X_WATER_SURF_FRAG_SPV}" "${PS2X_WATER_MESH_VERT_SPV}" "${PS2X_CLONE_VERT_SPV}" "${PS2X_CLONE_FRAG_SPV}" "${PS2X_WATER_RIPPLE_FRAG_SPV}" "${PS2X_CLOUDS_FRAG_SPV}" "${PS2X_CLOUDS_MS_FRAG_SPV}" "${PS2X_GROUND_TRAIL_FRAG_SPV}" "${PS2X_WATER_SPLASH_VERT_SPV}" "${PS2X_WATER_SPLASH_FRAG_SPV}") # RDG2 FEAT-ENH1 FEAT-SCN2 FEAT-SCN4 FEAT-SCN7 FIX-SCN22 FIX-SUN1 FIX-ATMO2 FEAT-GRASS FEAT-GRASSMASK FEAT-GRASSSOFT FEAT-VOLFOG FEAT-RELIEF FEAT-DOF1 FEAT-WATER1 FEAT-WATER2 FEAT-T5 FEAT-T6 FEAT-T9 FEAT-T13 FEAT-T19
         add_dependencies(ps2_runtime ps2x_rd_shaders) # RDG2
         add_custom_command( # RDG2
             TARGET ps2EntryRunner POST_BUILD # RDG2
             COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:ps2EntryRunner>/shaders" # RDG2
-            COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${PS2X_RD_VERT_SPV}" "${PS2X_RD_FRAG_SPV}" "${PS2X_FX_FULL_VERT_SPV}" "${PS2X_FX_COMPOSITE_FRAG_SPV}" "${PS2X_FX_DEBUG_FRAG_SPV}" "${PS2X_FX_DEBUG_MS_FRAG_SPV}" "${PS2X_FX_EFFECTS_FRAG_SPV}" "${PS2X_FX_EFFECTS_MS_FRAG_SPV}" "${PS2X_FX_MOTION_FRAG_SPV}" "${PS2X_FX_MOTION_MS_FRAG_SPV}" "$<TARGET_FILE_DIR:ps2EntryRunner>/shaders/" # RDG2 FEAT-ENH1
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${PS2X_RD_VERT_SPV}" "${PS2X_RD_FRAG_SPV}" "${PS2X_FX_FULL_VERT_SPV}" "${PS2X_FX_COMPOSITE_FRAG_SPV}" "${PS2X_FX_DEBUG_FRAG_SPV}" "${PS2X_FX_DEBUG_MS_FRAG_SPV}" "${PS2X_FX_EFFECTS_FRAG_SPV}" "${PS2X_FX_EFFECTS_MS_FRAG_SPV}" "${PS2X_FX_SHIST_FRAG_SPV}" "${PS2X_FX_SHIST_MS_FRAG_SPV}" "${PS2X_FOG_LIGHT_FRAG_SPV}" "${PS2X_FOG_INTEGRATE_FRAG_SPV}" "${PS2X_FX_BLOOM_FRAG_SPV}" "${PS2X_FX_SUN_VIS_FRAG_SPV}" "${PS2X_FX_SUN_APPLY_FRAG_SPV}" "${PS2X_FX_MOTION_FRAG_SPV}" "${PS2X_FX_MOTION_MS_FRAG_SPV}" "${PS2X_SCENERY_LINES_VERT_SPV}" "${PS2X_SCENERY_LINES_FRAG_SPV}" "${PS2X_SCENERY_SUN_VERT_SPV}" "${PS2X_SCENERY_CASTER_VERT_SPV}" "${PS2X_SCENERY_CASTER_FRAG_SPV}" "${PS2X_GRASS_VERT_SPV}" "${PS2X_GRASS_MS_VERT_SPV}" "${PS2X_GRASS_FRAG_SPV}" "${PS2X_GRASS_MASK_FRAG_SPV}" "${PS2X_GRASS_MASK_MS_FRAG_SPV}" "${PS2X_RELIEF_VERT_SPV}" "${PS2X_RELIEF_FRAG_SPV}" "${PS2X_RELIEF_MS_FRAG_SPV}" "${PS2X_DOF_FOCUS_FRAG_SPV}" "${PS2X_DOF_FOCUS_MS_FRAG_SPV}" "${PS2X_DOF_COC_FRAG_SPV}" "${PS2X_DOF_COC_MS_FRAG_SPV}" "${PS2X_DOF_GATHER_FRAG_SPV}" "${PS2X_DOF_SMOOTH_FRAG_SPV}" "${PS2X_DOF_COMP_FRAG_SPV}" "${PS2X_DOF_COMP_MS_FRAG_SPV}" "${PS2X_WATER_VERT_SPV}" "${PS2X_WATER_FRAG_SPV}" "${PS2X_WATER_MS_FRAG_SPV}" "${PS2X_WATER_DCOPY_FRAG_SPV}" "${PS2X_WATER_DCOPY_MS_FRAG_SPV}" "${PS2X_WATER_FOAM_FRAG_SPV}" "${PS2X_WATER_SURF_FRAG_SPV}" "${PS2X_WATER_MESH_VERT_SPV}" "${PS2X_CLONE_VERT_SPV}" "${PS2X_CLONE_FRAG_SPV}" "${PS2X_WATER_RIPPLE_FRAG_SPV}" "${PS2X_CLOUDS_FRAG_SPV}" "${PS2X_CLOUDS_MS_FRAG_SPV}" "${PS2X_GROUND_TRAIL_FRAG_SPV}" "${PS2X_WATER_SPLASH_VERT_SPV}" "${PS2X_WATER_SPLASH_FRAG_SPV}" "$<TARGET_FILE_DIR:ps2EntryRunner>/shaders/" # RDG2 FEAT-ENH1 FEAT-SCN2 FEAT-SCN4 FEAT-SCN7 FIX-SCN22 FIX-SUN1 FIX-ATMO2 FEAT-GRASS FEAT-GRASSMASK FEAT-GRASSSOFT FEAT-VOLFOG FEAT-RELIEF FEAT-DOF1 FEAT-WATER1 FEAT-WATER2 FEAT-T5 FEAT-T6 FEAT-T9 FEAT-T13 FEAT-T19
             VERBATIM # RDG2
         ) # RDG2
     else() # RDG2

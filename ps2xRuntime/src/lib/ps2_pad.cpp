@@ -1,5 +1,6 @@
 #include "runtime/ps2_pad.h"
 #include "ps2_host_backend.h"
+#include "dev/free_cam.h" // FEAT-FREECAM
 #include <cstring>
 
 extern void ps2xSafeLog(const char *fmt, ...);
@@ -46,6 +47,9 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
     data[2] = 0xFF;
     data[3] = 0xFF;
     data[4] = data[5] = data[6] = data[7] = kPadStickCenter;
+
+    if (ps2xFreeCamActive()) // FEAT-FREECAM: neutral pad from keyboard and gamepad while free camera is on
+        return true;
 
     if (ps2xSdlActive()) // SDL-FE
     {

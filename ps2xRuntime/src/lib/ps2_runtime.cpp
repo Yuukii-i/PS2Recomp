@@ -6,6 +6,10 @@ extern bool g_ps2Ft2On; extern "C" void ps2_ft2_ev(uint32_t type, uint64_t arg);
 #include <io.h>
 #endif
 #include "render/rd_enhance.h" // FEAT-ENH3
+#include "render/rd_scenery.h" // FEAT-SCN1
+#include "render/rd_bounce.h" // FEAT-BOUNCE
+#include "dev/free_cam.h" // FEAT-FREECAM
+#include "platform/ps2x_discord.h" // FEAT-DRP
 #include "ps2_runtime.h"
 void ps2xAn1DumpAll(); // PROBE-AN1c
 extern void ps2xEeGfxDecompInstall(PS2Runtime &); // DECOMP-BM
@@ -2025,6 +2029,7 @@ PS2Runtime::~PS2Runtime()
         }
 
         m_loadedModules.clear();
+        ps2xDiscordStop(); // FEAT-DRP
     }
     catch (const std::exception &e)
     {
@@ -2924,6 +2929,45 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
     }
 
     ps2xEeGfxDecompInstall(*this); // DECOMP-BM
+    ps2xFreeCamInstall(*this); // FEAT-FREECAM
+
+    // FEAT-SCN5: skip game's drawn shadow overlays while our scenery shadows are active
+    {
+        static RecompiledFunction s_modelDrawOrig = nullptr;
+        s_modelDrawOrig = lookupFunction(0x003B45E8u);
+        if (s_modelDrawOrig)
+        {
+            registerFunction(0x003B45E8u, [](uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime) {
+                if (ctx->pc == 0x003B45E8u && ps2xSceneryIsShadowModel(GPR_U32(ctx, 5)))
+                {
+                    if (ps2xEnhanceOn() && !ps2xSceneryKeepGameShadows())
+                    {
+                        const RdEnhanceSettings enh = ps2xEnhanceSettings();
+                        const float sunLen2 = enh.sunDir[0] * enh.sunDir[0] +
+                                              enh.sunDir[1] * enh.sunDir[1] +
+                                              enh.sunDir[2] * enh.sunDir[2];
+                        if (enh.shadows.on && enh.shadows.strength > 0.0f && sunLen2 > 1e-8f)
+                        {
+                            static std::atomic<uint32_t> s_skipCount{0};
+                            static std::atomic<int64_t> s_lastLogMs{0};
+                            const uint32_t n = s_skipCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
+                            const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                      std::chrono::steady_clock::now().time_since_epoch())
+                                                      .count();
+                            int64_t prevMs = s_lastLogMs.load(std::memory_order_relaxed);
+                            if (nowMs - prevMs >= 1000 && s_lastLogMs.compare_exchange_strong(prevMs, nowMs))
+                            {
+                                ps2xSafeLog("[scenery] overlay skipped n=%u\n", n);
+                            }
+                            ctx->pc = GPR_U32(ctx, 31);
+                            return;
+                        }
+                    }
+                }
+                s_modelDrawOrig(rdram, ctx, runtime);
+            });
+        }
+    }
 
     // FIX-UI5: tag game UI quads with their layer in PRIM's unused upper bits
     if (const char *uiEnv = std::getenv("PS2X_UI_TAG"); !(uiEnv && uiEnv[0] == '0'))
@@ -8415,6 +8459,7 @@ void PS2Runtime::run()
         std::quick_exit(0);
     } // PROBE-FR1
     m_stopRequested.store(false, std::memory_order_relaxed);
+    ps2xDiscordStart(); // FEAT-DRP
     ps2_stubs::resetSifState();
     resetIop();
     ps2_stubs::resetAudioStubState();
@@ -8944,6 +8989,7 @@ void PS2Runtime::run()
             if (ps2xEnhanceOn() || ps2xFramegenWanted()) // FEAT-ENH3 FEAT-FSR2
             {
                 ps2xEnhanceProfileTick(m_memory.getRDRAM()); // FEAT-ENH3
+                ps2xSceneryTick(m_memory.getRDRAM()); // FEAT-SCN1
             }
             // PERF-MB: delivered-frame cadence ([ft] line every 5 s). A locked 60 means p99 well under 16.7 ms and no interval over 20 ms.
             if (currentPresentSeq != s_lastPresentedSeq)
@@ -10118,6 +10164,9 @@ void PS2Runtime::run()
         CloseWindow();
     }
 
+    ps2xSceneryShutdown(); // FEAT-SCN1
+    ps2xBounceShutdown(); // FEAT-BOUNCE
+    ps2xDiscordStop(); // FEAT-DRP
     RUNTIME_LOG("[run] exiting loop");
 }
 

@@ -4,6 +4,7 @@
 #include "raylib.h"
 #include "rd_gfx.h" // RDG1
 #include "rd_enhance.h" // FEAT-ENH1
+#include "rd_scenery.h" // FEAT-SCN7
 #ifdef _WIN32
 extern "C" __declspec(dllimport) int __stdcall QueryPerformanceCounter(long long *lpPerformanceCount); // FIX-RD90
 extern "C" __declspec(dllimport) int __stdcall QueryPerformanceFrequency(long long *lpFrequency); // FIX-RD90
@@ -36,6 +37,7 @@ void setFog(float, float, float, float);
 // FEAT-ENH1: no-op fallback for non-Vulkan builds
 void ps2xEnhanceApply(const RdEnhanceFrame &frame) { (void)frame; }
 bool ps2xEnhanceFgImages(RdEnhanceFgImages &out) { out = RdEnhanceFgImages{}; return false; } // FEAT-FSR1
+bool ps2xRdSunLastDir(float outDir[3], float outCam[3]) { (void)outDir; (void)outCam; return false; } // FEAT-LIGHT1
 #endif
 
 // PROBE-PACE2
@@ -319,6 +321,9 @@ extern bool ps2xRdLookupXyoff(uint32_t serial, uint64_t &xyoff); // FEAT-RD21
 extern bool ps2xRdLookupScissor(uint32_t serial, uint64_t &scis); // FEAT-RD22
 extern bool ps2xRdIsMainPass(uint32_t fbp, uint64_t xyoffset); // FEAT-RD23
 extern uint64_t ps2xRdMainXyoff(); // FEAT-RD23
+extern void ps2xRdSunSampleRect(float x0, float y0, float x1, float y1, float fbW, float fbH); // FIX-SUN1
+extern void ps2xRdSunApplyAlpha(); // FIX-SUN1
+extern void ps2xRdSunApplyAlphaForce(); // PROBE-SUN
 extern bool ps2xRdIsFbFeedback(uint32_t serial); // FEAT-RD28b
 extern uint32_t ps2xRdFbPageRanges(uint32_t *first, uint32_t *last); // FIX-RD79
 extern bool ps2xRdGetClutRgba256(uint64_t tex0, uint64_t texa, uint32_t out[256]); // FIX-RD82B
@@ -620,6 +625,8 @@ struct RdBatch // FEAT-RD2 // FEAT-RD14
     float vpO[2]; // FEAT-RD21
     uint32_t camHash; // PROBE-RD26
     uint32_t fogcol; // FIX-E1c
+    uint32_t caster; // FEAT-SCN7
+    float casterBbox; // FIX-SCN19
 };
 
 struct Rd2DBatch // FEAT-RD8
@@ -2576,6 +2583,8 @@ static inline void rdDrawElems(uint32_t first, uint32_t count) // FIX-RD90
 {
     rdgfx::drawIndexed(rdgfx::PrimitiveTopology::Triangles, first, count, rdIdx32On()); // RDG1
 }
+static const float g_rdZBias = []{ const char *e = std::getenv("PS2X_RD_ZBIAS"); return (e && *e) ? static_cast<float>(std::atof(e)) : 0.0f; }(); // PROBE-RD59
+
 static const bool g_rd2dReasonOn = []{ const char *e = std::getenv("PS2X_RD_2DREASON"); return e && e[0] == '1'; }(); // PROBE-RD62
 static const bool g_rd2dReasonBig = []{ const char *e = std::getenv("PS2X_RD_2DREASON_BIG"); return e && e[0] == '1'; }(); // PROBE-RD62B
 static const int g_rd2dMax = []{ const char *e = std::getenv("PS2X_RD_2DMAX"); return (e && *e) ? std::atoi(e) : 0; }(); // PROBE-RD83
@@ -2587,7 +2596,6 @@ static inline bool g_rd2dLateOn() // FIX-CFG2
 }
 static const bool g_rdDimLateOn = []{ const char *e = std::getenv("PS2X_RD_DIMLATE"); return !(e && e[0] == '0'); }(); // FIX-RD66
 static const bool g_rdNoZTest = []{ const char *e = std::getenv("PS2X_RD_NOZTEST"); return e && e[0] == '1'; }(); // PROBE-RD59
-static const float g_rdZBias = []{ const char *e = std::getenv("PS2X_RD_ZBIAS"); return (e && *e) ? static_cast<float>(std::atof(e)) : 0.0f; }(); // PROBE-RD59
 // PROBE-E3a: ABE debug filter configuration and counters
 struct AbeFilterConfig
 {
@@ -4192,6 +4200,8 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                 s_snowLogged = true;
                 ps2xSafeLog("[snow] tag=%u quads=%u\n", flakeTag, flakeCount);
             }
+            bool layoutSunStep1 = false, layoutSunStep2 = false; // FIX-SUN4
+            float layoutSunRect[4]{}; // FIX-SUN4
             for (Rd2DBatch &b : g_rdGpu.local2dBatches)
             {
                 float minX, maxX, minY, maxY;
@@ -4201,6 +4211,40 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                 const float bh = maxY - minY; // FIX-RD64
                 const float cx = 0.5f * (minX + maxX);
                 const float dc = cx - 0.5f * fbW; // FIX-RD64
+                const bool sunTextured = ((b.prim >> 4) & 1ull) != 0ull; // FIX-SUN4
+                const bool sunAbe = ((b.prim >> 6) & 1ull) != 0ull; // FIX-SUN4
+                bool isSunItem = false; // FIX-SUN4
+                if (!sunTextured) // FIX-SUN4: detect sun mask steps 1 & 2
+                {
+                    if ((b.test & 0x7300Full) == 0x31001ull && bw <= 96.0f && bh <= 96.0f &&
+                        g_rdGpu.local2dScratch[b.first].rgba[3] == 0u)
+                    {
+                        layoutSunStep1 = true;
+                        layoutSunStep2 = false;
+                        layoutSunRect[0] = minX; layoutSunRect[1] = minY;
+                        layoutSunRect[2] = maxX; layoutSunRect[3] = maxY;
+                        isSunItem = true;
+                    }
+                    else if (layoutSunStep1 && (b.test & 0x7300Full) == 0x51001ull &&
+                             std::fabs(minX - layoutSunRect[0]) < 2.0f && std::fabs(minY - layoutSunRect[1]) < 2.0f &&
+                             std::fabs(maxX - layoutSunRect[2]) < 2.0f && std::fabs(maxY - layoutSunRect[3]) < 2.0f &&
+                             g_rdGpu.local2dScratch[b.first].rgba[3] >= 128u)
+                    {
+                        layoutSunStep2 = true;
+                        isSunItem = true;
+                    }
+                    else if (layoutSunStep2 && sunAbe && (b.alpha & 0xFFull) == 0x01ull && b.test == 0x31001ull &&
+                             minX <= 1.0f && maxX >= fbW - 1.0f && bh >= 0.9f * fbH) // FIX-SUN5: closing full-screen sprite ends sun state
+                    {
+                        layoutSunStep1 = false;
+                        layoutSunStep2 = false;
+                    }
+                }
+                else if (layoutSunStep2 && sunAbe && (b.alpha & 0xFFull) == 0x58ull &&
+                         ((b.alpha >> 32) & 0xFFull) == 128ull && b.test == 0x33001ull) // FIX-SUN5: flare sprites only when TEST == 0x33001
+                {
+                    isSunItem = true;
+                }
                 static const bool s_uiLayout = []{ const char *e = std::getenv("PS2X_UI_LAYOUT"); return !(e && e[0] == '0'); }(); // FIX-UI5
                 const uint32_t uiTag = static_cast<uint32_t>((b.prim >> 48) & 0xFFull);
                 if (snowFrame && b.count % 6u == 0u && isFlakeBatch(b)) // FIX-SNOW1: any uiTag; before the full-screen test and the anchoring below
@@ -4237,14 +4281,17 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                     const uint32_t q = uiTag - 1u;
                     const float c = 0.5f * fbW;
                     int anchor = 0; // 0 centre (menus, text, everything else), 1 left, 2 right
-                    if (q == 11u) anchor = 1;                     // health cookies
-                    else if (q == 10u) anchor = 2;                // gadget ring
-                    else if (q == 5u && !(bw >= 0.8f * fbW) && !(dc >= -0.1f * fbW && dc <= 0.1f * fbW))
-                        anchor = (cx < c) ? 1 : 2;                // mixed HUD layer
+                    if (!isSunItem) // FIX-SUN4: world-positioned sun/flare/mask keep centre scaling, never edge-anchored
+                    {
+                        if (q == 11u) anchor = 1;                     // health cookies
+                        else if (q == 10u) anchor = 2;                // gadget ring
+                        else if (q == 5u && !(bw >= 0.8f * fbW) && !(dc >= -0.1f * fbW && dc <= 0.1f * fbW))
+                            anchor = (cx < c) ? 1 : 2;                // mixed HUD layer
+                    }
                     static const bool s_lselWide = []{ const char *e = std::getenv("PS2X_LSEL_WIDE"); return !(e && e[0] == '0'); }(); // FIX-LSEL1
                     float lselOffset = 0.0f; // FIX-LSEL3
                     bool isLselBand = false; // FIX-LSEL3
-                    if (s_lselWide && uiTag == 17u) // FIX-LSEL3
+                    if (s_lselWide && uiTag == 17u && !isSunItem) // FIX-LSEL3 // FIX-SUN4
                     {
                         const float areaPx = std::min(w, h * 16.0f / 9.0f);
                         const float halfFb = 0.5f * fbW * areaPx / w;
@@ -4280,7 +4327,12 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                         float &vx2 = g_rdGpu.local2dScratch[b.first + k].pos[0];
                         vx2 = mapX(vx2 + lselOffset); // FIX-LSEL3
                     }
-                    if (anchor == 0 && b.scissor != 0ull) // keep off-frame items hidden
+                    if (isSunItem && b.scissor != 0ull) // FIX-SUN5: sun/flare scissor spans whole widened view (x: 0..fbW-1, y unchanged)
+                    {
+                        const float n1 = std::max(0.0f, std::min(2047.0f, fbW - 1.0f));
+                        b.scissor = (b.scissor & ~(0x7FFull | (0x7FFull << 16))) | (static_cast<uint64_t>(n1) << 16);
+                    }
+                    else if (anchor == 0 && b.scissor != 0ull) // keep off-frame items hidden
                     {
                         const float sx0 = static_cast<float>(b.scissor & 0x7FFull);
                         const float sx1 = static_cast<float>((b.scissor >> 16) & 0x7FFull);
@@ -4317,16 +4369,21 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                     continue;
                 }
                 static const bool s_fxStretch = []{ const char *e = std::getenv("PS2X_FX_STRETCH"); return !(e && e[0] == '0'); }(); // FIX-TR3
-                if (s_fxStretch && uiTag == 0u && ((b.prim >> 4) & 1ull) == 0ull) continue; // FIX-TR3 untextured effects stretch
+                if (!isSunItem && s_fxStretch && uiTag == 0u && ((b.prim >> 4) & 1ull) == 0ull) continue; // FIX-TR3 untextured effects stretch // FIX-SUN4
                 const bool isWide = (bw >= 0.8f * fbW); // FIX-RD64
-                if (isWide && (bh >= 0.9f * fbH || (!menuFrame && !s_hudCenter))) // FIX-RD64 / FIX-RD65
+                if (!isSunItem && isWide && (bh >= 0.9f * fbH || (!menuFrame && !s_hudCenter))) // FIX-RD64 / FIX-RD65 // FIX-SUN4
                     continue; // full-width draw stretches to full window
-                if (menuFrame || (s_hudCenter && (isWide || (dc >= -0.1f * fbW && dc <= 0.1f * fbW)))) // FIX-RD64 / FIX-RD65
+                if (isSunItem || menuFrame || (s_hudCenter && (isWide || (dc >= -0.1f * fbW && dc <= 0.1f * fbW)))) // FIX-RD64 / FIX-RD65 // FIX-SUN4
                 {
                     for (uint32_t k = 0u; k < b.count; ++k)
                     {
                         float &vx2 = g_rdGpu.local2dScratch[b.first + k].pos[0];
                         vx2 = 0.5f * fbW + (vx2 - 0.5f * fbW) * scaleToShader;
+                    }
+                    if (isSunItem && b.scissor != 0ull) // FIX-SUN5: sun/flare scissor spans whole widened view (x: 0..fbW-1, y unchanged)
+                    {
+                        const float n1 = std::max(0.0f, std::min(2047.0f, fbW - 1.0f));
+                        b.scissor = (b.scissor & ~(0x7FFull | (0x7FFull << 16))) | (static_cast<uint64_t>(n1) << 16);
                     }
                 }
                 else if (cx < 0.5f * fbW)
@@ -4882,6 +4939,30 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
         uint32_t min3dSerial = 0xFFFFFFFFu, max3dSerial = 0u;
         std::vector<size_t> deferred2d; // FIX-RD63
         std::vector<size_t> swirlMask2d; // FEAT-E4a
+        static const bool s_sunFlareOn = []() { // FIX-SUN1
+            const char *e = std::getenv("PS2X_RD_SUNFLARE");
+            return !(e && e[0] == '0');
+        }();
+        static const bool s_sunFlareForce = []() { // PROBE-SUN
+            const char *e = std::getenv("PS2X_RD_SUNFLARE");
+            return e && std::strcmp(e, "force") == 0;
+        }();
+        const float sunFbW = (fbSize[0] > 0.0f) ? fbSize[0] : 512.0f; // FIX-SUN2
+        const float sunFbH = (fbSize[1] > 0.0f) ? fbSize[1] : 448.0f; // FIX-SUN2
+        bool sunStep1Valid = false, sunStep2Valid = false, sunApplied = false; // FIX-SUN1
+        float sunStep1Rect[4]{}, sunStep2Rect[4]{}; // FIX-SUN1
+        auto get2dBbox = [&](const Rd2DBatch &b, float &x0, float &y0, float &x1, float &y1) -> bool { // FIX-SUN1
+            if (b.count == 0u || static_cast<size_t>(b.first) + b.count > g_rdGpu.local2dScratch.size())
+                return false;
+            x0 = 1e30f; y0 = 1e30f; x1 = -1e30f; y1 = -1e30f;
+            for (uint32_t k = 0; k < b.count; ++k)
+            {
+                const RdVert &v = g_rdGpu.local2dScratch[b.first + k];
+                x0 = std::min(x0, v.pos[0]); y0 = std::min(y0, v.pos[1]);
+                x1 = std::max(x1, v.pos[0]); y1 = std::max(y1, v.pos[1]);
+            }
+            return x1 > x0 && y1 > y0;
+        };
         if (g_rd2dReasonOn)
         {
             static int s_rd2dReasonPrints = 0;
@@ -5230,10 +5311,20 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
             }
 #endif
             applyRdFbmsk(b0.frame, true, partialMask); // FEAT-RD9
+            const bool alphaOnlyFix0 = (((b0.prim >> 6) & 1ull) != 0ull) &&
+                                       ((b0.alpha & 0xFFull) == 0x68ull) &&
+                                       (((b0.alpha >> 32) & 0xFFull) == 0ull); // FIX-SUN3
+            const int savedMaskFix0 = g_rdMaskCur; // FIX-SUN3
             float fixAlpha = -1.0f;
             int blendState = computeRdBlend(b0.prim, b0.alpha, unsupBlend, approxAd, fixAlpha);
             blendState = applyRdDate(b0.test, b0.prim, blendState); // FEAT-RD25
-            if (blendState >= 1 + 6 * 128 && g_rdMaskCur != (g_rdMaskCur & 7)) // FEAT-RD25: no alpha write
+            if (alphaOnlyFix0) // FIX-SUN3: colour provably unchanged (Cd + (Cs - 0)*0); write As/128 to alpha only
+            {
+                rdSetMaskPacked(savedMaskFix0 & 8);
+                fixAlpha = -1.0f;
+                blendState = 0;
+            }
+            else if (blendState >= 1 + 6 * 128 && g_rdMaskCur != (g_rdMaskCur & 7)) // FEAT-RD25: no alpha write
             {
                 g_rdMaskCur &= 7;
                 rdgfx::setColorMask((g_rdMaskCur & 1) != 0, (g_rdMaskCur & 2) != 0, (g_rdMaskCur & 4) != 0, false); // RDG1
@@ -5434,6 +5525,11 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
             }
             else
                 rdgfx::drawArrays(rdgfx::PrimitiveTopology::Triangles, static_cast<int>(b0.first), static_cast<int>(totalCount)); // RDG1
+            if (alphaOnlyFix0) // FIX-SUN3
+            {
+                rdSetMaskPacked(savedMaskFix0);
+                prevBlend = -1;
+            }
             if (palMode != 0) // FIX-RD82B // FIX-RD82G // FIX-RD82I
             {
                 if (rdgfx::hasUniform(rdgfx::Uniform::PalMode)) // RDG1
@@ -5560,6 +5656,47 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                     ++i2d;
                     continue;
                 }
+                if (s_sunFlareOn && sunStep2Valid && !sunApplied && allow2dIdx(i2d)) // FIX-SUN1: Step 5 alpha-only writeback
+                {
+                    const bool tme = ((b0.prim >> 4) & 1ull) != 0ull;
+                    const bool abe = ((b0.prim >> 6) & 1ull) != 0ull;
+                    const uint32_t fix = static_cast<uint32_t>((b0.alpha >> 32) & 0xFFull);
+                    float bx0 = 0.0f, by0 = 0.0f, bx1 = 0.0f, by1 = 0.0f;
+                    if (tme && abe && (b0.alpha & 0xFFull) == 0x64ull && fix == 0u &&
+                        get2dBbox(b0, bx0, by0, bx1, by1) && (bx1 - bx0) >= 0.75f * sunFbW && (by1 - by0) >= 0.75f * sunFbH) // FIX-SUN2
+                    {
+                        if (s_sunFlareForce) // PROBE-SUN
+                            ps2xRdSunApplyAlphaForce();
+                        else
+                            ps2xRdSunApplyAlpha();
+                        sunApplied = true;
+                        static uint32_t s_sunSeen = 0u, s_sunApplied = 0u;
+                        static auto s_sunLast = std::chrono::steady_clock::now();
+                        static bool s_sunHasLog = false;
+                        s_sunSeen++;
+                        s_sunApplied++;
+                        const auto nowS = std::chrono::steady_clock::now();
+                        if (!s_sunHasLog || std::chrono::duration_cast<std::chrono::seconds>(nowS - s_sunLast).count() >= 1)
+                        {
+                            s_sunHasLog = true;
+                            s_sunLast = nowS;
+                            float dir[3]{}, cam[3]{}; // FEAT-LIGHT1
+                            if (ps2xRdSunLastDir(dir, cam))
+                            {
+                                ps2xSafeLog("[sun] seen=%u applied=%u rect=%.0f,%.0f-%.0f,%.0f dir=%.3f,%.3f,%.3f cam=%.1f,%.1f,%.1f\n",
+                                            s_sunSeen, s_sunApplied, sunStep2Rect[0], sunStep2Rect[1], sunStep2Rect[2], sunStep2Rect[3],
+                                            dir[0], dir[1], dir[2], cam[0], cam[1], cam[2]);
+                            }
+                            else
+                            {
+                                ps2xSafeLog("[sun] seen=%u applied=%u rect=%.0f,%.0f-%.0f,%.0f dir=none cam=none\n",
+                                            s_sunSeen, s_sunApplied, sunStep2Rect[0], sunStep2Rect[1], sunStep2Rect[2], sunStep2Rect[3]);
+                            }
+                        }
+                        ++i2d;
+                        continue;
+                    }
+                }
                 if (((b0.prim >> 4) & 1ull) && ps2xRdIsFbFeedback(b0.texSerial) && !isRdFbTexDisplayBatch(b0)) // FEAT-RD28b // FIX-RD79
                 {
                     if (rdbDump) rdb2d(b0, 1, b0.count); // PROBE-RD29
@@ -5651,6 +5788,28 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                     ++j;
                 }
                 emit2dBatch(i2d, b0, totalCount, j, false, true);
+                if (s_sunFlareOn && ((b0.prim >> 4) & 1ull) == 0ull && allow2dIdx(i2d)) // FIX-SUN1: detect Step 1 & Step 2
+                {
+                    float bx0 = 0.0f, by0 = 0.0f, bx1 = 0.0f, by1 = 0.0f;
+                    if ((b0.test & 0x7300Full) == 0x31001ull && get2dBbox(b0, bx0, by0, bx1, by1) &&
+                        (bx1 - bx0) <= 96.0f && (by1 - by0) <= 96.0f &&
+                        g_rdGpu.local2dScratch[b0.first].rgba[3] == 0u)
+                    {
+                        sunStep1Valid = true;
+                        sunStep2Valid = false;
+                        sunApplied = false;
+                        sunStep1Rect[0] = bx0; sunStep1Rect[1] = by0; sunStep1Rect[2] = bx1; sunStep1Rect[3] = by1;
+                    }
+                    else if (sunStep1Valid && (b0.test & 0x7300Full) == 0x51001ull && get2dBbox(b0, bx0, by0, bx1, by1) &&
+                             std::fabs(bx0 - sunStep1Rect[0]) < 2.0f && std::fabs(by0 - sunStep1Rect[1]) < 2.0f &&
+                             std::fabs(bx1 - sunStep1Rect[2]) < 2.0f && std::fabs(by1 - sunStep1Rect[3]) < 2.0f &&
+                             g_rdGpu.local2dScratch[b0.first].rgba[3] >= 128u)
+                    {
+                        sunStep2Valid = true;
+                        sunStep2Rect[0] = bx0; sunStep2Rect[1] = by0; sunStep2Rect[2] = bx1; sunStep2Rect[3] = by1;
+                        ps2xRdSunSampleRect(bx0, by0, bx1, by1, sunFbW, sunFbH); // FIX-SUN2
+                    }
+                }
                 i2d = j;
             }
 #ifdef _WIN32
@@ -7621,7 +7780,202 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                 rdSetUniformInt(rdgfx::Uniform::Mode2d, mode2d);
             curVao = 0u;
         }
-        if ((ps2xEnhanceOn() || ps2xEnhanceFgInputsOn()) && !g_rdGpu.drawBatches.empty()) { RdEnhanceFrame f; f.vpScaleZ = g_rdGpu.vpScaleZ; f.vpOffsetZ = g_rdGpu.vpOffsetZ; std::memcpy(f.camera, g_rdGpu.camera, sizeof(f.camera)); f.cameraValid = g_rdGpu.cameraValid; f.newComposition = usedNewComposition; ps2xEnhanceApply(f); } // FEAT-ENH1 FEAT-FSR1 FEAT-FSR2
+        struct CamVote { uint32_t hash = 0; uint64_t sum = 0; size_t lastIdx = 0; }; // FIX-SCN21
+        static std::vector<CamVote> s_camVotes; // FIX-SCN13 FIX-SCN21
+        uint32_t chosenCamHash = 0u; // FIX-SCN21
+        bool hasChosenCam = false; // FIX-SCN21
+        uint64_t camMaxSum = 0u; // FIX-SCN21
+        uint32_t flashDistinctCams = 0u; // FIX-SCN19
+        uint64_t flashTop1Sum = 0u; // FIX-SCN19
+        uint64_t flashTop2Sum = 0u; // FIX-SCN19
+        if ((ps2xEnhanceOn() || ps2xEnhanceFgInputsOn()) && !g_rdGpu.drawBatches.empty()) // FIX-SCN21
+        {
+            s_camVotes.clear();
+            for (size_t bi = 0; bi < g_rdGpu.drawBatches.size(); ++bi)
+            {
+                const RdDrawBatch &db = g_rdGpu.drawBatches[bi];
+                if (db.batch.count == 0u)
+                    continue;
+                bool found = false;
+                for (CamVote &v : s_camVotes)
+                {
+                    if (v.hash == db.batch.camHash)
+                    {
+                        v.sum += db.batch.count;
+                        v.lastIdx = bi;
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found)
+                    s_camVotes.push_back(CamVote{db.batch.camHash, db.batch.count, bi});
+            }
+            flashDistinctCams = static_cast<uint32_t>(s_camVotes.size());
+            if (!s_camVotes.empty())
+            {
+                uint32_t oldBestHash = s_camVotes[0].hash;
+                uint64_t oldBestSum = s_camVotes[0].sum;
+                for (size_t i = 1; i < s_camVotes.size(); ++i)
+                {
+                    if (s_camVotes[i].sum > oldBestSum)
+                    {
+                        flashTop2Sum = oldBestSum;
+                        oldBestSum = s_camVotes[i].sum;
+                        oldBestHash = s_camVotes[i].hash;
+                    }
+                    else if (s_camVotes[i].sum > flashTop2Sum)
+                    {
+                        flashTop2Sum = s_camVotes[i].sum;
+                    }
+                }
+                flashTop1Sum = oldBestSum;
+                camMaxSum = oldBestSum;
+
+                // Major cameras = sum >= 50% of largest; pick the one whose LAST batch is latest in draw order.
+                size_t bestLastIdx = 0;
+                uint32_t majorCount = 0u;
+                for (const CamVote &v : s_camVotes)
+                {
+                    if (v.sum * 2ull >= camMaxSum)
+                    {
+                        if (majorCount == 0u || v.lastIdx > bestLastIdx)
+                        {
+                            bestLastIdx = v.lastIdx;
+                            chosenCamHash = v.hash;
+                            hasChosenCam = true;
+                        }
+                        majorCount++;
+                    }
+                }
+                if (ps2xEnhanceOn())
+                {
+                    static uint32_t s_tfComps = 0u, s_tfTwo = 0u, s_tfNotLast = 0u;
+                    static auto s_tfLastLog = std::chrono::steady_clock::now();
+                    static bool s_tfHasLog = false;
+                    s_tfComps++;
+                    if (majorCount >= 2u) s_tfTwo++;
+                    if (hasChosenCam && chosenCamHash != oldBestHash) s_tfNotLast++;
+                    const auto now = std::chrono::steady_clock::now();
+                    if (!s_tfHasLog || std::chrono::duration_cast<std::chrono::seconds>(now - s_tfLastLog).count() >= 1)
+                    {
+                        s_tfHasLog = true;
+                        s_tfLastLog = now;
+                        ps2xSafeLog("[twoframe] comps=%u two=%u notlast=%u\n", s_tfComps, s_tfTwo, s_tfNotLast);
+                    }
+                }
+            }
+        }
+        uint32_t flashTotalCasterTris = 0u; // FIX-SCN19
+        uint32_t flashLargestCasterTris = 0u; // FIX-SCN19
+        float flashLargestCasterBbox = 0.0f; // FIX-SCN19
+        if (ps2xEnhanceOn() && !g_rdGpu.drawBatches.empty()) // FEAT-SCN7 FIX-SCN12
+        {
+            static std::vector<RdCasterRange> s_casterScratch;
+            s_casterScratch.clear();
+            const bool idx32 = rdIdx32On();
+            uint32_t cachedCamHash = 0u;
+            bool hasCachedCam = false;
+            bool cachedCamOk = false;
+            float cachedWorldFromClip[16]{};
+            bool anyFlagged = false; // FIX-SCN14
+            bool anyKnownCam = false; // FIX-SCN14
+            for (const RdDrawBatch &db : g_rdGpu.drawBatches)
+            {
+                if (db.batch.caster != 1u || db.batch.count == 0u)
+                    continue;
+                if (hasChosenCam && db.batch.camHash != chosenCamHash) // FIX-SCN21: drop stale major-camera casters
+                {
+                    bool staleMajor = false;
+                    for (const CamVote &v : s_camVotes)
+                    {
+                        if (v.hash == db.batch.camHash)
+                        {
+                            staleMajor = (v.sum * 2ull >= camMaxSum);
+                            break;
+                        }
+                    }
+                    if (staleMajor)
+                        continue;
+                }
+                const uint32_t bTris = db.batch.count / 3u; // FIX-SCN19
+                flashTotalCasterTris += bTris;
+                if (bTris > flashLargestCasterTris ||
+                    (bTris == flashLargestCasterTris && db.batch.casterBbox > flashLargestCasterBbox))
+                {
+                    flashLargestCasterTris = bTris;
+                    flashLargestCasterBbox = db.batch.casterBbox;
+                }
+                anyFlagged = true; // FIX-SCN14
+                const RdGpuSlot &slot = g_rdGpu.slots[db.slotIdx];
+                if (slot.vbo == 0u || slot.ebo == 0u)
+                    continue;
+                if (!hasCachedCam || db.batch.camHash != cachedCamHash)
+                {
+                    cachedCamHash = db.batch.camHash;
+                    hasCachedCam = true;
+                    cachedCamOk = ps2xSceneryLookupCamera(cachedCamHash, cachedWorldFromClip);
+                }
+                if (!cachedCamOk)
+                    continue;
+                anyKnownCam = true; // FIX-SCN14
+                if (!s_casterScratch.empty())
+                {
+                    RdCasterRange &prev = s_casterScratch.back();
+                    if (prev.vbo == slot.vbo && prev.ebo == slot.ebo &&
+                        prev.baseVertex == db.batch.baseVertex && prev.idx32 == idx32 &&
+                        prev.camHash == db.batch.camHash &&
+                        std::memcmp(prev.worldFromClip, cachedWorldFromClip, 64u) == 0 &&
+                        prev.first + prev.count == db.batch.first)
+                    {
+                        prev.count += db.batch.count;
+                        continue;
+                    }
+                }
+                RdCasterRange r{};
+                r.vbo = slot.vbo;
+                r.ebo = slot.ebo;
+                r.first = db.batch.first;
+                r.count = db.batch.count;
+                r.baseVertex = db.batch.baseVertex;
+                r.idx32 = idx32;
+                r.camHash = db.batch.camHash;
+                std::memcpy(r.worldFromClip, cachedWorldFromClip, 64u);
+                s_casterScratch.push_back(r);
+            }
+            ps2xScenerySetCasters(s_casterScratch.data(), s_casterScratch.size(), !anyFlagged, anyFlagged && !anyKnownCam); // FIX-SCN14
+        }
+        else
+        {
+            ps2xScenerySetCasters(nullptr, 0u, true, false); // FIX-SCN14
+        }
+        if ((ps2xEnhanceOn() || ps2xEnhanceFgInputsOn()) && !g_rdGpu.drawBatches.empty()) // FEAT-ENH1 FEAT-FSR1 FEAT-FSR2 FIX-SCN13
+        {
+            RdEnhanceFrame f;
+            f.vpScaleZ = g_rdGpu.vpScaleZ;
+            f.vpOffsetZ = g_rdGpu.vpOffsetZ;
+            std::memcpy(f.camera, g_rdGpu.camera, sizeof(f.camera));
+            f.cameraValid = g_rdGpu.cameraValid;
+            f.newComposition = usedNewComposition;
+
+            if (hasChosenCam) // FIX-SCN21
+            {
+                float bestCam[16]{};
+                if (ps2xSceneryLookupLeanCamera(chosenCamHash, bestCam))
+                {
+                    const bool mismatched = !g_rdGpu.cameraValid || (std::memcmp(bestCam, g_rdGpu.camera, sizeof(bestCam)) != 0);
+                    std::memcpy(f.camera, bestCam, sizeof(f.camera));
+                    f.cameraValid = true;
+                    ps2xSceneryNoteCamFix(mismatched, false);
+                }
+                else
+                {
+                    ps2xSceneryNoteCamFix(false, true);
+                }
+            }
+            ps2xScenerySetFlashInputs(flashTotalCasterTris, flashLargestCasterTris, flashLargestCasterBbox,
+                                      flashDistinctCams, flashTop1Sum, flashTop2Sum); // FIX-SCN19
+            ps2xEnhanceApply(f);
+        }
         draw2dUntil(0u, true); // FEAT-RD8
         if (drawProfOn) // PROBE-FG5
             g_fg5Prof.other2DTicks += (fg5QpcNow() - fg5Tail2dT0);
