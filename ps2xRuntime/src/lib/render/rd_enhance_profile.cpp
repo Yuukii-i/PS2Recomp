@@ -285,6 +285,7 @@ static const FieldAccessor kFields[] = {
     SETTING_FIELD("water.cauheight", ValueType::Float, water.cauheight), // FEAT-T7
     SETTING_FIELD("water.caureach", ValueType::Float, water.caureach), // FEAT-T7
     SETTING_FIELD("water.causcale", ValueType::Float, water.causcale), // FEAT-T7
+    SETTING_FIELD("water.seethrough", ValueType::Bool, water.seethrough), // FEAT-T60
 
     // FEAT-T57: live-tunable foam parameters (saved per zone)
     SETTING_FIELD("foam.sandamount", ValueType::Float, foam.sandamount),

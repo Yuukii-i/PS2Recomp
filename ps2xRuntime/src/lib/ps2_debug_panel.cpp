@@ -78,6 +78,13 @@ namespace rdgfx
 #include <string>
 #include <vector>
 
+extern void ps2xProbeRequestDrawOrderDump(); // PROBE-T63
+extern int ps2xProbeGetDrawLimit(); // PROBE-T63
+extern void ps2xProbeSetDrawLimit(int limit); // PROBE-T63
+extern uint32_t ps2xProbeGetLast3dDrawCount(); // PROBE-T63
+extern int ps2xWaterCutoutDepthThreshold(); // FEAT-T65
+extern void ps2xWaterSetCutoutDepthThreshold(int v); // FEAT-T65
+
 namespace
 {
 #if defined(PS2X_ENABLE_DEBUG_UI) && !defined(PLATFORM_VITA)
@@ -2938,6 +2945,27 @@ namespace
                 changed = true;
             }
             changed |= ImGui::Checkbox("Auto rocks##waterAutoRocks", &s.water.autorocks); // FEAT-T30
+            changed |= ImGui::Checkbox("Draw behind see-through objects##waterSeeThrough", &s.water.seethrough); // FEAT-T60
+            { // FEAT-T65
+                int cutoutThresh = ::ps2xWaterCutoutDepthThreshold();
+                if (ImGui::SliderInt("Cutout depth threshold##waterCutoutThresh", &cutoutThresh, 0, 96))
+                    ::ps2xWaterSetCutoutDepthThreshold(cutoutThresh);
+            }
+            { // PROBE-T63: 3D draw order dump & draw limit probe
+                if (ImGui::Button("Dump draw order (1 frame)##probeDrawOrder"))
+                    ::ps2xProbeRequestDrawOrderDump();
+                int drawLimit = ::ps2xProbeGetDrawLimit();
+                if (ImGui::SliderInt("Draw limit (probe)##probeDrawLimit", &drawLimit, 0, 4000))
+                    ::ps2xProbeSetDrawLimit(drawLimit);
+                ImGui::SameLine();
+                if (ImGui::SmallButton("-1##probeDrawLimDec"))
+                    ::ps2xProbeSetDrawLimit(std::max(0, drawLimit - 1));
+                ImGui::SameLine();
+                if (ImGui::SmallButton("+1##probeDrawLimInc"))
+                    ::ps2xProbeSetDrawLimit(std::min(4000, drawLimit + 1));
+                ImGui::SameLine();
+                ImGui::Text("(%u 3D)", ::ps2xProbeGetLast3dDrawCount());
+            }
             static bool s_waveDirArrow = true; // FEAT-T30
             ImGui::SameLine();
             ImGui::Checkbox("Wave dir arrow##waterDirArrow", &s_waveDirArrow);
@@ -2950,10 +2978,10 @@ namespace
                     "Final", "Normal (RGB)", "Water depth (grey)", "Reflection only",
                     "Floor only", "Shore distance (grey)", "Level height (grey)",
                     "Arrival time", "Shelter", "Reflected arrival", "Impact points",
-                    "Foam density", "Beach mask"
-                }; // FEAT-T43 FEAT-T44 FEAT-T45 FEAT-T49 FEAT-T59
+                    "Foam density", "Beach mask", "See-through mask"
+                }; // FEAT-T43 FEAT-T44 FEAT-T45 FEAT-T49 FEAT-T59 FEAT-T60
                 int showMode = ps2xWaterDebugShowMode();
-                if (ImGui::Combo("Water show##waterShowMode", &showMode, kWaterShowModes, 13))
+                if (ImGui::Combo("Water show##waterShowMode", &showMode, kWaterShowModes, 14))
                     ps2xWaterDebugSetShowMode(showMode);
 
                 if (ImGui::TreeNode("Water layers (debug)##waterDbgLayers"))

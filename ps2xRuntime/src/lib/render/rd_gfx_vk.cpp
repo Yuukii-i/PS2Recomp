@@ -108,6 +108,7 @@ namespace probe_v3b
 
 namespace rdgfx_vk
 {
+static std::atomic<int> s_cutoutDepthThresh{8}; // FEAT-T65: 0..96, default 8, 0 = off
 namespace
 {
 
@@ -456,6 +457,8 @@ struct RdVkState
     bool lastPcValid = false;
     PushConstants lastPc{};
     int32_t curAtInvert = 0; // FIX-FG8
+    bool curDrawCutoutOverride = false; // FEAT-T65
+    bool lastPcHadCutoutOverride = false; // FEAT-T65
     bool lastVpValid = false;
     VkViewport lastVp{};
     bool lastScValid = false;
@@ -522,6 +525,61 @@ struct RdVkState
     float enhZBias = 0.0f;
     VkViewport enh3dViewport{};
     uint64_t enhHostFrame = 0; // FEAT-FSR1
+
+    struct SeeThroughDraw // FEAT-T60: blended / non-depth-writing 3D draws replayed for water occlusion
+    {
+        PushConstants pc{};
+        VkDescriptorSet descSet = VK_NULL_HANDLE;
+        VkBuffer vb = VK_NULL_HANDLE;
+        VkDeviceSize vbOffset = 0;
+        VkBuffer ib = VK_NULL_HANDLE;
+        VkIndexType idxType = VK_INDEX_TYPE_UINT16;
+        VkViewport vp{};
+        VkRect2D sc{};
+        rdgfx::DepthFunc depthFunc = rdgfx::DepthFunc::Lequal;
+        rdgfx::BlendFactor srcRgb = rdgfx::BlendFactor::SrcAlpha; // FEAT-T62
+        rdgfx::BlendEq eqRgb = rdgfx::BlendEq::Add; // FEAT-T62
+        bool cull = false;
+        bool indexed = false;
+        uint32_t first = 0;
+        uint32_t count = 0;
+        uint32_t firstInst = 0;
+    };
+    bool enhRecordSeeThrough = false; // FEAT-T60
+    int enhCutoutThresh = 0; // FEAT-T65
+    std::vector<SeeThroughDraw> seeThroughDraws; // FEAT-T60
+    std::vector<SeeThroughDraw> additiveDraws; // FEAT-T62
+    uint32_t stStatIncluded = 0; // FEAT-T62
+    uint32_t stStatAdditive = 0;
+    uint32_t stStatLowAlpha = 0;
+    uint32_t stStatScreen = 0;
+    uint32_t stStatZWrite = 0; // FEAT-T65
+
+    struct DrawOrderEntry // PROBE-T63: 1-frame 3D draw order dump entry
+    {
+        uint32_t idx = 0;
+        uint32_t verts = 0;
+        bool blendEnable = false;
+        rdgfx::BlendEq eqRgb = rdgfx::BlendEq::Add;
+        rdgfx::BlendFactor srcRgb = rdgfx::BlendFactor::One;
+        rdgfx::BlendFactor dstRgb = rdgfx::BlendFactor::Zero;
+        bool depthTest = false;
+        bool depthMask = true;
+        rdgfx::DepthFunc depthFunc = rdgfx::DepthFunc::Lequal;
+        int32_t uAtst = 1;
+        int32_t uAref = 0;
+        int32_t uAtInvert = 0;
+        int32_t uTex = 0;
+        int32_t uTcc = 0;
+        float uFixAlpha = -1.0f;
+        bool persp = false;
+        int32_t cutoutThresh = 0; // FEAT-T65
+        const char *t62Class = "opaque";
+    };
+    uint32_t probe3dDrawIdx = 0; // PROBE-T63
+    bool probeDumpingThisFrame = false; // PROBE-T63
+    int probeEnhanceMarkerIdx = -1; // PROBE-T63
+    std::vector<DrawOrderEntry> probeDrawOrder; // PROBE-T63
 
     // PROBE-RDG4P
     int probeDrawDepth = 0;
@@ -1412,6 +1470,7 @@ void invalidateCommandBufferState()
     s_vk.dirtyTextures = true;
     s_vk.dirtyPushConstants = true;
     s_vk.curAtInvert = 0; // FIX-FG8
+    s_vk.lastPcHadCutoutOverride = false; // FEAT-T65
     s_vk.dirtyVertexBuffer = true;
     s_vk.dirtyIndexBuffer = true;
 }
@@ -2290,9 +2349,33 @@ bool prepareDraw()
     }
     if (fg5On) fg9BindDescT += (probeQpcNow() - fg9DescT0); // PROBE-FG9
 
-    // PERF-RDG4R / FIX-FG7: only push the changed 4-byte-aligned push-constant span.
-    if (s_vk.dirtyPushConstants || !s_vk.lastPcValid)
+    // FEAT-T65: discard sub-threshold alpha on depth-writing blended 3D draws (e.g. monkey nets) while water see-through is active
+    const bool cutoutOverride =
+        (s_vk.enhCutoutThresh > 0) &&
+        (s_vk.pc.uMode2d == 0) &&
+        (s_vk.pc.uTex != 0) &&
+        (s_vk.pc.uTcc == 1) &&
+        (s_vk.pc.uFixAlpha < 0.0f) &&
+        (s_vk.pc.uVpB[3] > 0.5f) &&
+        s_vk.pipeKey.blendEnable &&
+        (s_vk.pipeKey.eqRgb == rdgfx::BlendEq::Add) &&
+        (s_vk.pipeKey.srcRgb == rdgfx::BlendFactor::SrcAlpha) &&
+        (s_vk.pipeKey.dstRgb == rdgfx::BlendFactor::OneMinusSrcAlpha) &&
+        s_vk.pipeKey.depthTest &&
+        s_vk.pipeKey.depthMask &&
+        (s_vk.pc.uAtst == 1);
+    s_vk.curDrawCutoutOverride = cutoutOverride;
+
+    // PERF-RDG4R / FIX-FG7 / FEAT-T65: only push the changed 4-byte-aligned push-constant span.
+    if (s_vk.dirtyPushConstants || !s_vk.lastPcValid || cutoutOverride || s_vk.lastPcHadCutoutOverride)
     {
+        PushConstants effectivePc = s_vk.pc; // FEAT-T65: do not mutate saved GS state
+        if (cutoutOverride)
+        {
+            effectivePc.uAtst = 5; // GEQUAL
+            effectivePc.uAref = s_vk.enhCutoutThresh;
+            effectivePc.uAtInvert = 0;
+        }
         uint32_t byteOff = 0u;
         uint32_t byteSize = 0u;
         if (!s_vk.lastPcValid)
@@ -2302,7 +2385,7 @@ bool prepareDraw()
         }
         else
         {
-            const uint32_t *curW = reinterpret_cast<const uint32_t *>(&s_vk.pc);
+            const uint32_t *curW = reinterpret_cast<const uint32_t *>(&effectivePc);
             const uint32_t *oldW = reinterpret_cast<const uint32_t *>(&s_vk.lastPc);
             constexpr uint32_t kWords = static_cast<uint32_t>(sizeof(PushConstants) / 4u);
             uint32_t firstW = kWords;
@@ -2327,16 +2410,17 @@ bool prepareDraw()
             const int64_t fg5UT0 = fg5On ? probeQpcNow() : 0; // PROBE-FG5
             vkCmdPushConstants(s_vk.cmd, s_vk.pipelineLayout,
                                VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-                               byteOff, byteSize, reinterpret_cast<const uint8_t *>(&s_vk.pc) + byteOff);
+                               byteOff, byteSize, reinterpret_cast<const uint8_t *>(&effectivePc) + byteOff);
             if (fg5On) // PROBE-FG5 / PROBE-FG7
             {
                 fg5UniformTicks += (probeQpcNow() - fg5UT0);
                 ++fg5UniformUpdates;
                 ps2xRdDrawProfAddFg7Pc(1, byteSize);
             }
-            s_vk.lastPc = s_vk.pc;
+            s_vk.lastPc = effectivePc;
             s_vk.lastPcValid = true;
         }
+        s_vk.lastPcHadCutoutOverride = cutoutOverride;
         s_vk.dirtyPushConstants = false;
     }
 
@@ -2546,6 +2630,10 @@ void setRenderScalePercent(int percent)
     s_renderScalePercent = percent;
 }
 
+static std::atomic<int> s_probeDrawLimit{0}; // PROBE-T63
+static std::atomic<bool> s_probeDumpReq{false}; // PROBE-T63
+static std::atomic<uint32_t> s_probeLast3dCount{0}; // PROBE-T63
+
 void beginFrame()
 {
     if (!s_vk.initialized)
@@ -2583,6 +2671,23 @@ void beginFrame()
     s_vk.inRenderPass = false;
     s_vk.firstPassInFrame = true;
     s_vk.enhTrack = ps2xEnhanceOn() || ps2xEnhanceFgInputsOn(); // FEAT-ENH2 FEAT-ENH4 FEAT-FSR1: need the 3D mapping
+    s_vk.seeThroughDraws.clear(); // FEAT-T60
+    s_vk.additiveDraws.clear(); // FEAT-T62
+    s_vk.stStatIncluded = 0;
+    s_vk.stStatAdditive = 0;
+    s_vk.stStatLowAlpha = 0;
+    s_vk.stStatScreen = 0;
+    s_vk.stStatZWrite = 0; // FEAT-T65
+    s_vk.probe3dDrawIdx = 0; // PROBE-T63
+    s_vk.probeEnhanceMarkerIdx = -1;
+    s_vk.probeDrawOrder.clear();
+    s_vk.probeDumpingThisFrame = s_probeDumpReq.exchange(false, std::memory_order_relaxed);
+    {
+        const RdEnhanceSettings stEnh = ps2xEnhanceSettings();
+        s_vk.enhRecordSeeThrough = s_vk.enhTrack && stEnh.water.on && stEnh.water.seethrough;
+        const int thresh = s_cutoutDepthThresh.load(std::memory_order_relaxed); // FEAT-T65
+        s_vk.enhCutoutThresh = s_vk.enhRecordSeeThrough ? std::clamp(thresh, 0, 96) : 0; // FEAT-T65
+    }
     ++s_vk.enhHostFrame; // FEAT-FSR1
     s_vk.enh3dCount = 0; // FEAT-ENH2
     invalidateCommandBufferState(); // PERF-RDG4R
@@ -2668,6 +2773,84 @@ void endFrame()
 {
     if (!s_vk.initialized || !s_vk.frameActive)
         return;
+    s_probeLast3dCount.store(s_vk.probe3dDrawIdx, std::memory_order_relaxed); // PROBE-T63
+    if (s_vk.probeDumpingThisFrame)
+    {
+        s_vk.probeDumpingThisFrame = false;
+        std::error_code ec;
+        std::filesystem::create_directories("logs", ec);
+        std::ofstream f("logs/draw_order.txt", std::ios::trunc);
+        uint32_t runs = 0;
+        if (f.is_open())
+        {
+            auto sameState = [](const RdVkState::DrawOrderEntry &a, const RdVkState::DrawOrderEntry &b) {
+                return a.blendEnable == b.blendEnable && a.eqRgb == b.eqRgb &&
+                       a.srcRgb == b.srcRgb && a.dstRgb == b.dstRgb &&
+                       a.depthTest == b.depthTest && a.depthMask == b.depthMask &&
+                       a.depthFunc == b.depthFunc && a.uAtst == b.uAtst &&
+                       a.uAref == b.uAref && a.uAtInvert == b.uAtInvert &&
+                       a.uTex == b.uTex && a.uTcc == b.uTcc &&
+                       a.uFixAlpha == b.uFixAlpha && a.persp == b.persp &&
+                       a.cutoutThresh == b.cutoutThresh &&
+                       std::strcmp(a.t62Class, b.t62Class) == 0;
+            };
+            bool markerWritten = false;
+            const size_t n = s_vk.probeDrawOrder.size();
+            size_t i = 0;
+            while (i < n)
+            {
+                const auto &e0 = s_vk.probeDrawOrder[i];
+                size_t j = i + 1;
+                uint64_t sumVerts = e0.verts;
+                while (j < n && sameState(e0, s_vk.probeDrawOrder[j]))
+                {
+                    sumVerts += s_vk.probeDrawOrder[j].verts;
+                    ++j;
+                }
+                const uint32_t firstIdx = e0.idx;
+                const uint32_t lastIdx = s_vk.probeDrawOrder[j - 1].idx;
+                const uint32_t drawCount = static_cast<uint32_t>(j - i);
+                if (!markerWritten && s_vk.probeEnhanceMarkerIdx >= 0 &&
+                    static_cast<int>(firstIdx) > s_vk.probeEnhanceMarkerIdx)
+                {
+                    f << "--- ENHANCE / waterDraw after 3D draw " << s_vk.probeEnhanceMarkerIdx << " ---\n";
+                    markerWritten = true;
+                }
+                f << firstIdx << "-" << lastIdx
+                  << " draws=" << drawCount
+                  << " verts=" << sumVerts
+                  << " class=" << e0.t62Class
+                  << " blend=" << (e0.blendEnable ? 1 : 0)
+                  << " eq=" << static_cast<int>(e0.eqRgb)
+                  << " src=" << static_cast<int>(e0.srcRgb)
+                  << " dst=" << static_cast<int>(e0.dstRgb)
+                  << " zTest=" << (e0.depthTest ? 1 : 0)
+                  << " zMask=" << (e0.depthMask ? 1 : 0)
+                  << " zFunc=" << static_cast<int>(e0.depthFunc)
+                  << " atst=" << e0.uAtst
+                  << " aref=" << e0.uAref
+                  << " atInv=" << e0.uAtInvert
+                  << " tex=" << e0.uTex
+                  << " tcc=" << e0.uTcc
+                  << " fixA=" << e0.uFixAlpha
+                  << " persp=" << (e0.persp ? 1 : 0)
+                  << " cutout=" << e0.cutoutThresh
+                  << "\n";
+                ++runs;
+                if (!markerWritten && s_vk.probeEnhanceMarkerIdx >= 0 &&
+                    static_cast<int>(lastIdx) >= s_vk.probeEnhanceMarkerIdx)
+                {
+                    f << "--- ENHANCE / waterDraw after 3D draw " << s_vk.probeEnhanceMarkerIdx << " ---\n";
+                    markerWritten = true;
+                }
+                i = j;
+            }
+            if (!markerWritten && s_vk.probeEnhanceMarkerIdx >= 0)
+                f << "--- ENHANCE / waterDraw after 3D draw " << s_vk.probeEnhanceMarkerIdx << " ---\n";
+        }
+        ps2xSafeLog("[probe] draw order written: %u draws, %u runs\n",
+                    static_cast<unsigned>(s_vk.probeDrawOrder.size()), runs);
+    }
 
     // FIX-V3G: submit batched upload commands before main frame command buffer
     if (s_vk.curFrame < s_vk.frameUploadCmd.size() && s_vk.frameUploadCmd[s_vk.curFrame] != VK_NULL_HANDLE)
@@ -2885,7 +3068,8 @@ void setUniformInt(rdgfx::Uniform u, int v)
     }
     ++s_vk.statUniformSets; // PROBE-RDG3B
     s_vk.dirtyPushConstants = true;
-    s_vk.curAtInvert = 0; // FIX-FG8 // PERF-RDG4R
+    s_vk.curAtInvert = 0; // FIX-FG8
+    s_vk.lastPcHadCutoutOverride = false; // FEAT-T65 // PERF-RDG4R
     switch (u)
     {
     case rdgfx::Uniform::Mode2d: s_vk.pc.uMode2d = v; break;
@@ -2920,7 +3104,8 @@ void setUniformFloat(rdgfx::Uniform u, float v)
     }
     ++s_vk.statUniformSets; // PROBE-RDG3B
     s_vk.dirtyPushConstants = true;
-    s_vk.curAtInvert = 0; // FIX-FG8 // PERF-RDG4R
+    s_vk.curAtInvert = 0; // FIX-FG8
+    s_vk.lastPcHadCutoutOverride = false; // FEAT-T65 // PERF-RDG4R
     switch (u)
     {
     case rdgfx::Uniform::ZBias: s_vk.pc.uZBias = v; break;
@@ -2947,7 +3132,8 @@ void setUniformVec2(rdgfx::Uniform u, const float *v)
     }
     ++s_vk.statUniformSets; // PROBE-RDG3B
     s_vk.dirtyPushConstants = true;
-    s_vk.curAtInvert = 0; // FIX-FG8 // PERF-RDG4R
+    s_vk.curAtInvert = 0; // FIX-FG8
+    s_vk.lastPcHadCutoutOverride = false; // FEAT-T65 // PERF-RDG4R
     if (u == rdgfx::Uniform::FbSize)
     {
         s_vk.pc.uFbSize[0] = v[0];
@@ -2973,7 +3159,8 @@ void setUniformVec3Immediate(rdgfx::Uniform u, const float *v)
     }
     ++s_vk.statUniformSets; // PROBE-RDG3B
     s_vk.dirtyPushConstants = true;
-    s_vk.curAtInvert = 0; // FIX-FG8 // PERF-RDG4R
+    s_vk.curAtInvert = 0; // FIX-FG8
+    s_vk.lastPcHadCutoutOverride = false; // FEAT-T65 // PERF-RDG4R
     if (u == rdgfx::Uniform::Flip)
     {
         s_vk.pc.uFlip[0] = v[0];
@@ -3001,7 +3188,8 @@ void setUniformVec4(rdgfx::Uniform u, const float *v)
     }
     ++s_vk.statUniformSets; // PROBE-RDG3B
     s_vk.dirtyPushConstants = true;
-    s_vk.curAtInvert = 0; // FIX-FG8 // PERF-RDG4R
+    s_vk.curAtInvert = 0; // FIX-FG8
+    s_vk.lastPcHadCutoutOverride = false; // FEAT-T65 // PERF-RDG4R
     if (u == rdgfx::Uniform::VpA)
         std::memcpy(s_vk.pc.uVpA, v, 4 * sizeof(float));
     else if (u == rdgfx::Uniform::VpB)
@@ -3018,6 +3206,7 @@ void setFog(float r, float g, float b, float enable) // FIX-E1c
     s_vk.pc.uFog[3] = enable;
     s_vk.dirtyPushConstants = true;
     s_vk.curAtInvert = 0; // FIX-FG8
+    s_vk.lastPcHadCutoutOverride = false; // FEAT-T65
 }
 
 void flushBatch() {}
@@ -3326,6 +3515,127 @@ void enableVertexAttribute(uint32_t)
                     first, count);
     };
 
+bool probeHandle3dDraw(uint32_t vertCount) // PROBE-T63: count, optionally dump, and enforce 3D draw limit
+{
+    const bool is3d = (s_vk.pc.uMode2d == 0) && (((s_vk.pipeKey.colorMask & 0x07u) != 0u) || s_vk.pipeKey.depthMask);
+    if (!is3d)
+        return true;
+    const uint32_t drawIdx = ++s_vk.probe3dDrawIdx;
+    if (s_vk.probeDumpingThisFrame)
+    {
+        RdVkState::DrawOrderEntry e{};
+        e.idx = drawIdx;
+        e.verts = vertCount;
+        e.blendEnable = s_vk.pipeKey.blendEnable;
+        e.eqRgb = s_vk.pipeKey.eqRgb;
+        e.srcRgb = s_vk.pipeKey.srcRgb;
+        e.dstRgb = s_vk.pipeKey.dstRgb;
+        e.depthTest = s_vk.pipeKey.depthTest;
+        e.depthMask = s_vk.pipeKey.depthMask;
+        e.depthFunc = s_vk.pipeKey.depthFunc;
+        e.uAtst = s_vk.pc.uAtst;
+        e.uAref = s_vk.pc.uAref;
+        e.uAtInvert = s_vk.pc.uAtInvert;
+        e.uTex = s_vk.pc.uTex;
+        e.uTcc = s_vk.pc.uTcc;
+        e.uFixAlpha = s_vk.pc.uFixAlpha;
+        e.persp = (s_vk.pc.uVpB[3] > 0.5f);
+        e.cutoutThresh = s_vk.curDrawCutoutOverride ? s_vk.enhCutoutThresh : 0; // FEAT-T65
+        if (!e.blendEnable && e.depthMask)
+            e.t62Class = "opaque";
+        else if (!e.depthTest || e.depthFunc == rdgfx::DepthFunc::Always || !e.persp || e.uTex == 0)
+            e.t62Class = "screen";
+        else if (e.blendEnable && (e.eqRgb != rdgfx::BlendEq::Add || e.dstRgb == rdgfx::BlendFactor::One))
+            e.t62Class = "additive";
+        else if (e.uFixAlpha >= 0.0f || e.uTcc == 0)
+            e.t62Class = "lowalpha";
+        else if (e.depthMask) // FEAT-T65
+            e.t62Class = "zwrite";
+        else
+            e.t62Class = "included";
+        s_vk.probeDrawOrder.push_back(e);
+    }
+    const int limit = s_probeDrawLimit.load(std::memory_order_relaxed);
+    if (limit > 0 && static_cast<int>(drawIdx) > limit)
+        return false;
+    return true;
+}
+
+static void recordSeeThroughDraw(bool indexed, uint32_t first, uint32_t count, uint32_t firstInst, VkIndexType idxType) // FEAT-T60 FEAT-T62 FEAT-T65
+{
+    if (!s_vk.enhRecordSeeThrough || s_vk.pc.uMode2d != 0 ||
+        (!s_vk.pipeKey.blendEnable && s_vk.pipeKey.depthMask) ||
+        (s_vk.pipeKey.colorMask & 0x07u) == 0u ||
+        s_vk.lastBoundVb == VK_NULL_HANDLE || s_vk.lastBoundDescSet == VK_NULL_HANDLE || !s_vk.lastVpValid)
+        return;
+
+    const bool isScreen = !s_vk.pipeKey.depthTest || s_vk.pipeKey.depthFunc == rdgfx::DepthFunc::Always ||
+                          !(s_vk.pc.uVpB[3] > 0.5f) || s_vk.pc.uTex == 0;
+    const bool isAdditive = s_vk.pipeKey.blendEnable &&
+                            (s_vk.pipeKey.eqRgb != rdgfx::BlendEq::Add || s_vk.pipeKey.dstRgb == rdgfx::BlendFactor::One);
+    const bool isLowAlpha = (s_vk.pc.uFixAlpha >= 0.0f) || (s_vk.pc.uTcc == 0);
+    if (isScreen)
+    {
+        ++s_vk.stStatScreen;
+    }
+    else if (isAdditive)
+    {
+        ++s_vk.stStatAdditive;
+        RdVkState::SeeThroughDraw d{};
+        d.pc = s_vk.pc;
+        d.descSet = s_vk.lastBoundDescSet;
+        d.vb = s_vk.lastBoundVb;
+        d.vbOffset = s_vk.lastBoundVbOffset;
+        if (indexed)
+        {
+            d.ib = s_vk.lastBoundIb;
+            d.idxType = idxType;
+        }
+        d.vp = s_vk.lastVp;
+        d.sc = computeVkScissor();
+        d.depthFunc = s_vk.pipeKey.depthFunc;
+        d.srcRgb = s_vk.pipeKey.srcRgb;
+        d.eqRgb = s_vk.pipeKey.eqRgb;
+        d.cull = s_vk.pipeKey.cull;
+        d.indexed = indexed;
+        d.first = first;
+        d.count = count;
+        d.firstInst = firstInst;
+        s_vk.additiveDraws.push_back(d);
+    }
+    else if (isLowAlpha)
+    {
+        ++s_vk.stStatLowAlpha;
+    }
+    else if (s_vk.pipeKey.depthMask) // FEAT-T65: depth-writing draws are already in scene depth
+    {
+        ++s_vk.stStatZWrite;
+    }
+    else
+    {
+        ++s_vk.stStatIncluded;
+        RdVkState::SeeThroughDraw d{}; // FEAT-T61
+        d.pc = s_vk.pc;
+        d.descSet = s_vk.lastBoundDescSet;
+        d.vb = s_vk.lastBoundVb;
+        d.vbOffset = s_vk.lastBoundVbOffset;
+        if (indexed)
+        {
+            d.ib = s_vk.lastBoundIb;
+            d.idxType = idxType;
+        }
+        d.vp = s_vk.lastVp;
+        d.sc = computeVkScissor();
+        d.depthFunc = s_vk.pipeKey.depthFunc;
+        d.cull = s_vk.pipeKey.cull;
+        d.indexed = indexed;
+        d.first = first;
+        d.count = count;
+        d.firstInst = firstInst;
+        s_vk.seeThroughDraws.push_back(d);
+    }
+}
+
 void drawArrays(rdgfx::PrimitiveTopology, int first, int count)
 {
     ProbeDrawScope drawProbe; // PROBE-RDG4P
@@ -3338,10 +3648,13 @@ void drawArrays(rdgfx::PrimitiveTopology, int first, int count)
     }
     if (!prepareDraw())
         return;
+    if (!probeHandle3dDraw(static_cast<uint32_t>(count))) // PROBE-T63
+        return;
     const bool fg5On = fg5ProfActive(); // PROBE-FG5 // FEAT-FG6
     const int64_t fg5DrawT0 = fg5On ? probeQpcNow() : 0; // PROBE-FG5
-    const uint32_t firstInst = fg6StateCacheEnabled() ? (s_vk.curAtInvert != 0 ? 1u : 0u) : 0u; // FIX-FG8
+    const uint32_t firstInst = (fg6StateCacheEnabled() && !s_vk.curDrawCutoutOverride) ? (s_vk.curAtInvert != 0 ? 1u : 0u) : 0u; // FIX-FG8 FEAT-T65
     vkCmdDraw(s_vk.cmd, static_cast<uint32_t>(count), 1, static_cast<uint32_t>(first), firstInst); // FIX-FG8
+    recordSeeThroughDraw(false, static_cast<uint32_t>(first), static_cast<uint32_t>(count), firstInst, VK_INDEX_TYPE_UINT16); // FEAT-T60 FEAT-T62 FEAT-T65
     if (s_vk.enhTrack) // FEAT-ENH2
         enhTrackDraw(count);
     if (fg5On) // PROBE-FG5
@@ -3359,6 +3672,8 @@ void drawIndexed(rdgfx::PrimitiveTopology, uint32_t first, uint32_t count, bool 
         return;
     }
     if (!prepareDraw())
+        return;
+    if (!probeHandle3dDraw(count)) // PROBE-T63
         return;
     const bool fg5On = fg5ProfActive(); // PROBE-FG5 // FEAT-FG6
     const int64_t fg5IbT0 = fg5On ? probeQpcNow() : 0; // PROBE-FG5
@@ -3385,8 +3700,9 @@ void drawIndexed(rdgfx::PrimitiveTopology, uint32_t first, uint32_t count, bool 
         s_vk.dirtyIndexBuffer = false;
     }
     const int64_t fg5DrawT0 = fg5On ? probeQpcNow() : 0; // PROBE-FG5
-    const uint32_t firstInst = fg6StateCacheEnabled() ? (s_vk.curAtInvert != 0 ? 1u : 0u) : 0u; // FIX-FG8
+    const uint32_t firstInst = (fg6StateCacheEnabled() && !s_vk.curDrawCutoutOverride) ? (s_vk.curAtInvert != 0 ? 1u : 0u) : 0u; // FIX-FG8 FEAT-T65
     vkCmdDrawIndexed(s_vk.cmd, count, 1, first, 0, firstInst); // FIX-FG8
+    recordSeeThroughDraw(true, first, count, firstInst, idxType); // FEAT-T60 FEAT-T62 FEAT-T65
     if (s_vk.enhTrack) // FEAT-ENH2
         enhTrackDraw(count);
     if (fg5On) // PROBE-FG5 / PROBE-FG9
@@ -3965,6 +4281,7 @@ void drawTextureOverlay(uint32_t texId, int texW, int texH,
     // PERF-RDG4R: mark dirty before overlay draw
     s_vk.dirtyPushConstants = true;
     s_vk.curAtInvert = 0; // FIX-FG8
+    s_vk.lastPcHadCutoutOverride = false; // FEAT-T65
     s_vk.dirtyPipeline = true;
     s_vk.dirtyViewport = true;
     s_vk.dirtyScissor = true;
@@ -3992,6 +4309,7 @@ void drawTextureOverlay(uint32_t texId, int texW, int texH,
     // PERF-RDG4R: mark dirty after restoring state
     s_vk.dirtyPushConstants = true;
     s_vk.curAtInvert = 0; // FIX-FG8
+    s_vk.lastPcHadCutoutOverride = false; // FEAT-T65
     s_vk.dirtyPipeline = true;
     s_vk.dirtyViewport = true;
     s_vk.dirtyScissor = true;
@@ -4083,6 +4401,7 @@ static void drawQuad2d(uint32_t texId,
     s_vk.boundTex[1] = 0u;
     s_vk.dirtyPushConstants = true;
     s_vk.curAtInvert = 0; // FIX-FG8
+    s_vk.lastPcHadCutoutOverride = false; // FEAT-T65
     s_vk.dirtyPipeline = true;
     s_vk.dirtyViewport = true;
     s_vk.dirtyScissor = true;
@@ -4108,6 +4427,7 @@ static void drawQuad2d(uint32_t texId,
     s_vk.boundTex[1] = savedTex1;
     s_vk.dirtyPushConstants = true;
     s_vk.curAtInvert = 0; // FIX-FG8
+    s_vk.lastPcHadCutoutOverride = false; // FEAT-T65
     s_vk.dirtyPipeline = true;
     s_vk.dirtyViewport = true;
     s_vk.dirtyScissor = true;
@@ -4169,6 +4489,7 @@ static void prepareCompositeState(int tw, int th,
     s_vk.dirtyTextures = true;
     s_vk.dirtyPushConstants = true;
     s_vk.curAtInvert = 0; // FIX-FG8
+    s_vk.lastPcHadCutoutOverride = false; // FEAT-T65
     s_vk.dirtyVertexBuffer = true;
     s_vk.dirtyIndexBuffer = true;
 }
@@ -4589,5 +4910,15 @@ void ps2xWaterDebugSetMask(uint32_t mask) { rdgfx_vk::s_waterDbgMask.store(mask 
 int ps2xWaterDebugShowMode() { return rdgfx_vk::s_waterDbgShow.load(std::memory_order_relaxed); }
 void ps2xWaterDebugSetShowMode(int mode) { rdgfx_vk::s_waterDbgShow.store(std::clamp(mode, 0, 11), std::memory_order_relaxed); } // FEAT-T43 FEAT-T44 FEAT-T45 FEAT-T49
 const char *ps2xWaterFoamStatsText() { return rdgfx_vk::s_waterFoamStatsBuf; } // FEAT-T52 FEAT-T53
+
+// PROBE-T63: 3D draw order dump & draw limit probe
+void ps2xProbeRequestDrawOrderDump() { rdgfx_vk::s_probeDumpReq.store(true, std::memory_order_relaxed); }
+int ps2xProbeGetDrawLimit() { return rdgfx_vk::s_probeDrawLimit.load(std::memory_order_relaxed); }
+void ps2xProbeSetDrawLimit(int limit) { rdgfx_vk::s_probeDrawLimit.store(std::clamp(limit, 0, 4000), std::memory_order_relaxed); }
+uint32_t ps2xProbeGetLast3dDrawCount() { return rdgfx_vk::s_probeLast3dCount.load(std::memory_order_relaxed); }
+
+// FEAT-T65: runtime-only cutout depth threshold (0..96, default 8, 0 = off)
+int ps2xWaterCutoutDepthThreshold() { return rdgfx_vk::s_cutoutDepthThresh.load(std::memory_order_relaxed); }
+void ps2xWaterSetCutoutDepthThreshold(int v) { rdgfx_vk::s_cutoutDepthThresh.store(std::clamp(v, 0, 96), std::memory_order_relaxed); }
 
 #endif // PS2X_HAS_SDL3

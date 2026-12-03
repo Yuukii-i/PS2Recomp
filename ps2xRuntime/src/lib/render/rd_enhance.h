@@ -278,6 +278,7 @@ struct RdEnhanceSettings {
         float cauheight = 90.0f; // FEAT-T7: max height above water
         float caureach = 400.0f; // FEAT-T7: max horizontal distance from water
         float causcale = 1.0f; // FEAT-T7: caustic pattern scale
+        bool seethrough = true; // FEAT-T60: draw water behind see-through objects
     } water;
 
     struct Foam { // FEAT-T57: live-tunable foam parameters

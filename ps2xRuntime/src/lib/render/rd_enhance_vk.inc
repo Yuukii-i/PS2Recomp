@@ -7075,7 +7075,11 @@ bool enhStage(const RdEnhanceFrame &frame) // FEAT-FSR2: was the body of enhance
     if (!skipGrassForSample)
         enhDrawGrass(frame); // FEAT-GRASS FEAT-GRASSSOFT: draw after world pass ends into LOADed colour+depth
     if (view != 10) // FEAT-WATER2: draw water before grass mask, relief, and effects
+    {
+        if (s_vk.probeDumpingThisFrame) // PROBE-T63
+            s_vk.probeEnhanceMarkerIdx = static_cast<int>(s_vk.probe3dDrawIdx);
         waterDraw(frame, useMsaa);
+    }
     enhDrawGrassMask(skipGrassForSample); // FEAT-GRASSMASK
     { // FEAT-RELIEF FEAT-RELIEF2b FEAT-RELIEF2d
         const RdEnhanceSettings relSettings = ps2xEnhanceSettings();

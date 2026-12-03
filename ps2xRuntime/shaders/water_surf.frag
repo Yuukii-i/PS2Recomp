@@ -51,6 +51,8 @@ layout(set = 0, binding = 16) uniform sampler2D uFoamTex; // FEAT-T35: 1024x1024
 layout(set = 0, binding = 17) uniform sampler2D uArrivalMap; // FEAT-T43: 512x512 Eikonal arrival+dir+shelter
 layout(set = 0, binding = 18) uniform sampler2D uReflectMap; // FEAT-T44: 512x512 reflected arrival+obstDist+impact+reflStr
 layout(set = 0, binding = 19) uniform sampler2D uFoamSim; // FEAT-T49: 1024x1024 R16F motion-born foam density
+layout(set = 0, binding = 20) uniform sampler2D uSeeThroughCov; // FEAT-T60: see-through object coverage (.a)
+layout(set = 0, binding = 21) uniform sampler2D uSeeThroughDepth; // FEAT-T60: see-through object nearest depth
 
 layout(location = 0) out vec4 oColor;
 
@@ -452,9 +454,13 @@ vec3 traceReflection(vec3 hitPos, vec3 R, float waterY, vec2 uvMin, vec2 uvMax, 
             float rayD = dot(uCamRowW, vec4(sp, 1.0));
             if (rayD > scD && (rayD - scD) < stepLen * 2.5 && scW.y > waterY - 0.5)
             {
-                hit = true;
-                hitUv = uv;
-                break;
+                float stHitCov = smoothstep(0.55, 0.85, texture(uSeeThroughCov, uv).a); // FEAT-T62: ignore masked foreground objects in SSR
+                if (stHitCov <= 0.1)
+                {
+                    hit = true;
+                    hitUv = uv;
+                    break;
+                }
             }
         }
         tPrev = t;
@@ -490,7 +496,10 @@ vec3 traceReflection(vec3 hitPos, vec3 R, float waterY, vec2 uvMin, vec2 uvMax, 
     }
     vec2 edgeD = min(hitUv - uvMin, uvMax - hitUv) / max(uvMax - uvMin, vec2(1e-4));
     float edgeFade = smoothstep(0.0, 0.08, min(edgeD.x, edgeD.y));
-    vec3 ssrCol = texture(uSceneColor, clamp(hitUv, uvMin, uvMax)).rgb;
+    vec2 finalHitUv = clamp(hitUv, uvMin, uvMax);
+    if (smoothstep(0.55, 0.85, texture(uSeeThroughCov, finalHitUv).a) > 0.1) // FEAT-T62
+        return sampleRealSky(hitPos, R, uvMin, uvMax, skyFallback);
+    vec3 ssrCol = texture(uSceneColor, finalHitUv).rgb;
     return mix(skyFallback, ssrCol, edgeFade);
 }
 
@@ -654,6 +663,13 @@ void main()
             vec2 scBmUv = clamp((sceneWorld.xz - uSeabedBounds.xy) / max(uSeabedBounds.zw, vec2(1.0)), vec2(0.0), vec2(1.0));
             float bm = enMaps ? texture(uObstEnergy, scBmUv).a : 1.0;
             oColor = vec4(mix(vec3(0.95, 0.12, 0.10), vec3(0.95, 0.95, 0.95), bm), 1.0);
+            gl_FragDepth = texelFetch(uSceneDepth, ip, 0).r;
+            return;
+        }
+        if (showMode == 13 && hasScene) // FEAT-T60 FEAT-T62: See-through mask
+        {
+            float stCovDbg = smoothstep(0.55, 0.85, texelFetch(uSeeThroughCov, ip, 0).a);
+            oColor = vec4(mix(vec3(0.05, 0.05, 0.08), vec3(0.20, 0.95, 0.45), stCovDbg), 1.0);
             gl_FragDepth = texelFetch(uSceneDepth, ip, 0).r;
             return;
         }
@@ -855,7 +871,8 @@ void main()
         vec3 refrWorld;
         float refrDist;
         bool hasRefrScene = worldAtUv(refrUv, refrWorld, refrDist);
-        if (hasRefrScene && refrWorld.y > waterY + 0.5)
+        float stRefrCov = smoothstep(0.55, 0.85, texture(uSeeThroughCov, refrUv).a); // FEAT-T62: do not refract masked foreground objects
+        if ((hasRefrScene && refrWorld.y > waterY + 0.5) || stRefrCov > 0.1)
         {
             refrUv = baseUv;
             hasRefrScene = hasScene;
@@ -1050,8 +1067,36 @@ void main()
         float bm = enMaps ? obst.a : 1.0;
         finalCol = mix(vec3(0.95, 0.12, 0.10), vec3(0.95, 0.95, 0.95), bm);
     }
+    else if (showMode == 13) // FEAT-T60 FEAT-T62: See-through mask
+    {
+        ivec2 ipW = ivec2(clamp(p, vec2(0.0), uTarget.xy - 1.0));
+        float stCovDbg = smoothstep(0.55, 0.85, texelFetch(uSeeThroughCov, ipW, 0).a);
+        finalCol = mix(vec3(0.05, 0.05, 0.08), vec3(0.20, 0.95, 0.45), stCovDbg);
+    }
     else
     {
+        ivec2 ipW = ivec2(clamp(p, vec2(0.0), uTarget.xy - 1.0)); // FEAT-T60 FEAT-T62: add excluded additive light + composite behind see-through objects
+        vec4 stSample = texelFetch(uSeeThroughCov, ipW, 0);
+        finalCol = min(finalCol + stSample.rgb, vec3(1.0));
+        float stCov = smoothstep(0.55, 0.85, stSample.a);
+        if (stCov > 0.01)
+        {
+            float stRawD = texelFetch(uSeeThroughDepth, ipW, 0).r;
+            if (stRawD < kSkyDepth)
+            {
+                vec2 stNdc = (p - uViewport.xy) / uViewport.zw * 2.0 - 1.0;
+                vec4 hSt = uWorldFromNdc * vec4(stNdc, stRawD, 1.0);
+                if (abs(hSt.w) > 1e-20)
+                {
+                    float stDist = dot(uCamRowW, vec4(hSt.xyz / hSt.w, 1.0));
+                    if (stDist > 0.0 && waterDist > stDist - 0.05)
+                    {
+                        vec3 stBg = texelFetch(uSceneColor, ipW, 0).rgb;
+                        finalCol = mix(finalCol, stBg, clamp(stCov, 0.0, 1.0));
+                    }
+                }
+            }
+        }
         if (debugShore)
         {
             float cMod = fract(shoreD / 10.0);

@@ -172,6 +172,17 @@ struct RdWaterVkState
     VkImageView waterDepthView = VK_NULL_HANDLE;
     VkImageLayout waterDepthLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 
+    // FEAT-T60: offscreen see-through coverage (.a) + nearest depth for blended/non-depth-writing 3D draws
+    VkImage seeThroughImg = VK_NULL_HANDLE;
+    VkDeviceMemory seeThroughMem = VK_NULL_HANDLE;
+    VkImageView seeThroughView = VK_NULL_HANDLE;
+    VkImageLayout seeThroughLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkImage seeThroughDepthImg = VK_NULL_HANDLE;
+    VkDeviceMemory seeThroughDepthMem = VK_NULL_HANDLE;
+    VkImageView seeThroughDepthView = VK_NULL_HANDLE;
+    VkImageLayout seeThroughDepthLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    std::string seeThroughLogStage; // FEAT-T62: log draw class counts once per level
+
     std::vector<BufferCopy> surfUbos;
     VkDescriptorPool surfDescPool = VK_NULL_HANDLE;
 
@@ -1378,6 +1389,10 @@ void waterDestroySurfacePass()
     destroyImg(s_water.foamMaskImg, s_water.foamMaskMem, s_water.foamMaskView);
     destroyImg(s_water.waterDepthImg, s_water.waterDepthMem, s_water.waterDepthView); // FEAT-T38
     s_water.waterDepthLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    destroyImg(s_water.seeThroughImg, s_water.seeThroughMem, s_water.seeThroughView); // FEAT-T60
+    s_water.seeThroughLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    destroyImg(s_water.seeThroughDepthImg, s_water.seeThroughDepthMem, s_water.seeThroughDepthView); // FEAT-T60
+    s_water.seeThroughDepthLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     if (s_water.ripplePipeline != VK_NULL_HANDLE) vkDestroyPipeline(s_vk.device, s_water.ripplePipeline, nullptr); // FEAT-T6
     if (s_water.ripplePipeLayout != VK_NULL_HANDLE) vkDestroyPipelineLayout(s_vk.device, s_water.ripplePipeLayout, nullptr);
     if (s_water.rippleDescPool != VK_NULL_HANDLE) vkDestroyDescriptorPool(s_vk.device, s_water.rippleDescPool, nullptr);
@@ -3012,15 +3027,21 @@ bool waterEnsureSurfacePass(bool useMsaa) // FEAT-WATER2
                             VK_IMAGE_ASPECT_COLOR_BIT, s_water.sceneDepthImg, s_water.sceneDepthMem, s_water.sceneDepthView) ||
         !createImageAndView(s_vk.targetW, s_vk.targetH, VK_FORMAT_R8_UNORM, VK_SAMPLE_COUNT_1_BIT,
                             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-                            VK_IMAGE_ASPECT_COLOR_BIT, s_water.foamMaskImg, s_water.foamMaskMem, s_water.foamMaskView))
-        return failInit("sceneDepth/foamMask images");
+                            VK_IMAGE_ASPECT_COLOR_BIT, s_water.foamMaskImg, s_water.foamMaskMem, s_water.foamMaskView) ||
+        !createImageAndView(s_vk.targetW, s_vk.targetH, VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_1_BIT,
+                            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                            VK_IMAGE_ASPECT_COLOR_BIT, s_water.seeThroughImg, s_water.seeThroughMem, s_water.seeThroughView) || // FEAT-T60
+        !createImageAndView(s_vk.targetW, s_vk.targetH, VK_FORMAT_D32_SFLOAT, VK_SAMPLE_COUNT_1_BIT,
+                            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                            VK_IMAGE_ASPECT_DEPTH_BIT, s_water.seeThroughDepthImg, s_water.seeThroughDepthMem, s_water.seeThroughDepthView)) // FEAT-T60
+        return failInit("sceneDepth/foamMask/seeThrough images");
 
     const VkDescriptorSetLayoutBinding dcopyB[1] = {
         {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
     const VkDescriptorSetLayoutBinding foamB[2] = {
         {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
         {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
-    const VkDescriptorSetLayoutBinding surfB[20] = {
+    const VkDescriptorSetLayoutBinding surfB[22] = {
         {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}, // FEAT-T34
         {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
         {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
@@ -3040,7 +3061,9 @@ bool waterEnsureSurfacePass(bool useMsaa) // FEAT-WATER2
         {16, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}, // FEAT-T35 uFoamTex
         {17, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}, // FEAT-T43 uArrivalMap
         {18, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}, // FEAT-T44 uReflectMap
-        {19, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}}; // FEAT-T49 uFoamSim
+        {19, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}, // FEAT-T49 uFoamSim
+        {20, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}, // FEAT-T60 uSeeThroughCov
+        {21, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}}; // FEAT-T60 uSeeThroughDepth
 
     auto makeLayout = [&](const VkDescriptorSetLayoutBinding *b, uint32_t count,
                           VkDescriptorSetLayout &sl, VkPipelineLayout &pl) {
@@ -3056,12 +3079,12 @@ bool waterEnsureSurfacePass(bool useMsaa) // FEAT-WATER2
     };
     if (!makeLayout(dcopyB, 1u, s_water.dcopySetLayout, s_water.dcopyPipeLayout) ||
         !makeLayout(foamB, 2u, s_water.foamSetLayout, s_water.foamPipeLayout) ||
-        !makeLayout(surfB, 20u, s_water.surfSetLayout, s_water.surfPipeLayout))
+        !makeLayout(surfB, 22u, s_water.surfSetLayout, s_water.surfPipeLayout))
         return failInit("surf descriptor/pipeline layouts");
 
     const VkDescriptorPoolSize poolSizes[2] = {
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2u * s_vk.framesInFlight},
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 21u * s_vk.framesInFlight}};
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 23u * s_vk.framesInFlight}};
     VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     dpci.maxSets = 3u * s_vk.framesInFlight;
     dpci.poolSizeCount = 2;
@@ -4676,7 +4699,7 @@ void waterDraw(const RdEnhanceFrame &frame, bool useMsaa) // FEAT-WATER2
     su.waterParam11[0] = std::clamp(settings.water.spread, 0.0f, 2.0f); // FEAT-T37
     su.waterParam11[1] = std::clamp(settings.water.groups, 0.0f, 2.0f); // FEAT-T37
     su.waterParam11[2] = static_cast<float>(ps2xWaterDebugMask() & 0x1FFFFu); // FEAT-T39
-    su.waterParam11[3] = static_cast<float>(std::clamp(ps2xWaterDebugShowMode(), 0, 12)); // FEAT-T39 FEAT-T43 FEAT-T44 FEAT-T45 FEAT-T49 FEAT-T59
+    su.waterParam11[3] = static_cast<float>(std::clamp(ps2xWaterDebugShowMode(), 0, 13)); // FEAT-T39 FEAT-T43 FEAT-T44 FEAT-T45 FEAT-T49 FEAT-T59 FEAT-T60
     su.waterParam12[0] = std::clamp(settings.water.twotone, 0.0f, 1.0f); // FEAT-T40
     su.waterParam12[1] = std::clamp(settings.water.shorespeed, 0.0f, 3.0f); // FEAT-T43
     su.waterParam12[2] = static_cast<float>(std::clamp(settings.water.mode, 0, 1)); // FEAT-T43
@@ -5137,6 +5160,163 @@ void waterDraw(const RdEnhanceFrame &frame, bool useMsaa) // FEAT-WATER2
     else
         return; // FEAT-T26
 
+    if (s_water.seeThroughImg != VK_NULL_HANDLE && s_water.seeThroughView != VK_NULL_HANDLE &&
+        s_water.seeThroughDepthImg != VK_NULL_HANDLE && s_water.seeThroughDepthView != VK_NULL_HANDLE) // FEAT-T60
+    {
+        imageBarrier(s_vk.cmd, s_water.seeThroughImg, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                     VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0,
+                     VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                     s_water.seeThroughLayout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        s_water.seeThroughLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        imageBarrier(s_vk.cmd, s_water.seeThroughDepthImg, VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1,
+                     VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0,
+                     depthStages,
+                     VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                     s_water.seeThroughDepthLayout, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+        s_water.seeThroughDepthLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+
+        VkRenderingAttachmentInfo stColAtt{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        stColAtt.imageView = s_water.seeThroughView;
+        stColAtt.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        stColAtt.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        stColAtt.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        stColAtt.clearValue.color = {{0.0f, 0.0f, 0.0f, 0.0f}};
+
+        VkRenderingAttachmentInfo stDepAtt{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        stDepAtt.imageView = s_water.seeThroughDepthView;
+        stDepAtt.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        stDepAtt.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        stDepAtt.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        stDepAtt.clearValue.depthStencil = {1.0f, 0u};
+
+        VkRenderingInfo stRi{VK_STRUCTURE_TYPE_RENDERING_INFO};
+        stRi.renderArea = {{0, 0}, {s_vk.targetW, s_vk.targetH}};
+        stRi.layerCount = 1;
+        stRi.colorAttachmentCount = 1;
+        stRi.pColorAttachments = &stColAtt;
+        stRi.pDepthAttachment = &stDepAtt;
+
+        vkCmdBeginRendering(s_vk.cmd, &stRi);
+        if (settings.water.seethrough)
+        {
+            if (s_water.seeThroughLogStage != stage) // FEAT-T62: once per level
+            {
+                s_water.seeThroughLogStage = stage;
+                ps2xSafeLog("[water] seethrough included=%u additive=%u lowalpha=%u screen=%u zwrite=%u\n",
+                            s_vk.stStatIncluded, s_vk.stStatAdditive, s_vk.stStatLowAlpha, s_vk.stStatScreen, s_vk.stStatZWrite); // FEAT-T65
+            }
+            VkPipeline lastPipe = VK_NULL_HANDLE;
+            VkDescriptorSet lastDs = VK_NULL_HANDLE;
+            VkBuffer lastVb = VK_NULL_HANDLE;
+            VkDeviceSize lastVbOff = 0;
+            VkBuffer lastIb = VK_NULL_HANDLE;
+            VkIndexType lastIdxType = VK_INDEX_TYPE_UINT16;
+            auto replaySeeThroughList = [&](const std::vector<RdVkState::SeeThroughDraw> &draws, bool isAdditivePass) { // FEAT-T62
+                for (const auto &d : draws)
+                {
+                    PipelineKey stKey{};
+                    stKey.blendEnable = true;
+                    if (isAdditivePass)
+                    {
+                        stKey.srcRgb = d.srcRgb;
+                        stKey.dstRgb = rdgfx::BlendFactor::One;
+                        stKey.eqRgb = d.eqRgb;
+                        stKey.srcAlpha = rdgfx::BlendFactor::Zero;
+                        stKey.dstAlpha = rdgfx::BlendFactor::One;
+                        stKey.eqAlpha = rdgfx::BlendEq::Add;
+                        stKey.colorMask = 0x07u; // RGB only: preserve coverage in .a
+                        stKey.depthTest = false;
+                        stKey.depthMask = false;
+                    }
+                    else
+                    {
+                        stKey.srcRgb = rdgfx::BlendFactor::SrcAlpha;
+                        stKey.dstRgb = rdgfx::BlendFactor::OneMinusSrcAlpha;
+                        stKey.srcAlpha = rdgfx::BlendFactor::One;
+                        stKey.dstAlpha = rdgfx::BlendFactor::OneMinusSrcAlpha;
+                        stKey.eqRgb = rdgfx::BlendEq::Add;
+                        stKey.eqAlpha = rdgfx::BlendEq::Add;
+                        stKey.colorMask = 0x08u; // Alpha only: write coverage in .a
+                        stKey.depthTest = true;
+                        stKey.depthMask = true;
+                    }
+                    stKey.depthFunc = d.depthFunc;
+                    stKey.cull = d.cull;
+                    stKey.samples = 1;
+                    VkPipeline stPipe = getOrCreatePipeline(stKey);
+                    if (stPipe == VK_NULL_HANDLE)
+                        continue;
+                    if (stPipe != lastPipe)
+                    {
+                        vkCmdBindPipeline(s_vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, stPipe);
+                        lastPipe = stPipe;
+                    }
+                    if (d.descSet != lastDs)
+                    {
+                        vkCmdBindDescriptorSets(s_vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_vk.pipelineLayout, 0, 1, &d.descSet, 0, nullptr);
+                        lastDs = d.descSet;
+                    }
+                    if (d.vb != lastVb || d.vbOffset != lastVbOff)
+                    {
+                        vkCmdBindVertexBuffers(s_vk.cmd, 0, 1, &d.vb, &d.vbOffset);
+                        lastVb = d.vb;
+                        lastVbOff = d.vbOffset;
+                    }
+                    vkCmdSetViewport(s_vk.cmd, 0, 1, &d.vp);
+                    vkCmdSetScissor(s_vk.cmd, 0, 1, &d.sc);
+                    PushConstants pc = d.pc;
+                    if (!isAdditivePass) // FEAT-T62: only texels with alpha >= 0.55 (70/128) write mask & depth
+                    {
+                        if (pc.uAtst == 1)
+                        {
+                            pc.uAtst = 6;
+                            pc.uAref = 70;
+                            pc.uAtInvert = 0;
+                        }
+                        else if (pc.uAtst == 5 || pc.uAtst == 6)
+                        {
+                            pc.uAref = std::max(pc.uAref, 70);
+                        }
+                    }
+                    vkCmdPushConstants(s_vk.cmd, s_vk.pipelineLayout,
+                                       VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                                       0, sizeof(PushConstants), &pc);
+                    if (d.indexed)
+                    {
+                        if (d.ib != lastIb || d.idxType != lastIdxType)
+                        {
+                            vkCmdBindIndexBuffer(s_vk.cmd, d.ib, 0, d.idxType);
+                            lastIb = d.ib;
+                            lastIdxType = d.idxType;
+                        }
+                        vkCmdDrawIndexed(s_vk.cmd, d.count, 1, d.first, 0, d.firstInst);
+                    }
+                    else
+                    {
+                        vkCmdDraw(s_vk.cmd, d.count, 1, d.first, d.firstInst);
+                    }
+                }
+            };
+            if (!s_vk.seeThroughDraws.empty())
+                replaySeeThroughList(s_vk.seeThroughDraws, false);
+            if (!s_vk.additiveDraws.empty())
+                replaySeeThroughList(s_vk.additiveDraws, true);
+        }
+        vkCmdEndRendering(s_vk.cmd);
+        invalidateCommandBufferState();
+
+        imageBarrier(s_vk.cmd, s_water.seeThroughImg, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                     VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                     VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+                     VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        s_water.seeThroughLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        imageBarrier(s_vk.cmd, s_water.seeThroughDepthImg, VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1,
+                     depthStages, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                     VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+                     VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+        s_water.seeThroughDepthLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+    }
+
     if (s_vk.curFrame >= s_water.surfSets.size() || s_water.surfSets[s_vk.curFrame] == VK_NULL_HANDLE ||
         s_water.surfUbos[s_vk.curFrame].buffer == VK_NULL_HANDLE || s_water.surfPipeline == VK_NULL_HANDLE ||
         s_enh.copyView == VK_NULL_HANDLE || s_water.sceneDepthView == VK_NULL_HANDLE ||
@@ -5149,7 +5329,8 @@ void waterDraw(const RdEnhanceFrame &frame, bool useMsaa) // FEAT-WATER2
         s_water.obstView == VK_NULL_HANDLE || s_water.obstSampler == VK_NULL_HANDLE ||
         s_water.detailView == VK_NULL_HANDLE || s_water.foamTexView == VK_NULL_HANDLE ||
         s_water.arrivalView == VK_NULL_HANDLE || s_water.reflectView == VK_NULL_HANDLE ||
-        s_water.foamSimView[s_water.foamSimActiveIdx] == VK_NULL_HANDLE) // FEAT-T26 FEAT-T30 FEAT-T35 FEAT-T43 FEAT-T44 FEAT-T49
+        s_water.foamSimView[s_water.foamSimActiveIdx] == VK_NULL_HANDLE ||
+        s_water.seeThroughView == VK_NULL_HANDLE || s_water.seeThroughDepthView == VK_NULL_HANDLE) // FEAT-T26 FEAT-T30 FEAT-T35 FEAT-T43 FEAT-T44 FEAT-T49 FEAT-T60
         return;
 
     const bool anisoDevEnabled = ps2xSdlVkSamplerAnisotropy(); // FEAT-WATER4c
@@ -5201,7 +5382,9 @@ void waterDraw(const RdEnhanceFrame &frame, bool useMsaa) // FEAT-WATER2
     const VkDescriptorImageInfo arrImg{linear, s_water.arrivalView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}; // FEAT-T43
     const VkDescriptorImageInfo reflMapImg{linear, s_water.reflectView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}; // FEAT-T44
     const VkDescriptorImageInfo foamSimImgInfo{linear, s_water.foamSimView[s_water.foamSimActiveIdx], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}; // FEAT-T49
-    VkWriteDescriptorSet sw[20]{};
+    const VkDescriptorImageInfo stCovImgInfo{nearest, s_water.seeThroughView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}; // FEAT-T60
+    const VkDescriptorImageInfo stDepImgInfo{nearest, s_water.seeThroughDepthView, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL}; // FEAT-T60
+    VkWriteDescriptorSet sw[22]{};
     sw[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s_water.surfSets[s_vk.curFrame], 0, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &surfUboInfo, nullptr};
     sw[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s_water.surfSets[s_vk.curFrame], 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &scColImg, nullptr, nullptr};
     sw[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s_water.surfSets[s_vk.curFrame], 2, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &scDepImg, nullptr, nullptr};
@@ -5222,7 +5405,9 @@ void waterDraw(const RdEnhanceFrame &frame, bool useMsaa) // FEAT-WATER2
     sw[17] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s_water.surfSets[s_vk.curFrame], 17, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &arrImg, nullptr, nullptr};
     sw[18] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s_water.surfSets[s_vk.curFrame], 18, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &reflMapImg, nullptr, nullptr};
     sw[19] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s_water.surfSets[s_vk.curFrame], 19, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &foamSimImgInfo, nullptr, nullptr};
-    vkUpdateDescriptorSets(s_vk.device, 20, sw, 0, nullptr);
+    sw[20] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s_water.surfSets[s_vk.curFrame], 20, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &stCovImgInfo, nullptr, nullptr}; // FEAT-T60
+    sw[21] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s_water.surfSets[s_vk.curFrame], 21, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &stDepImgInfo, nullptr, nullptr}; // FEAT-T60
+    vkUpdateDescriptorSets(s_vk.device, 22, sw, 0, nullptr);
 
     enhColorToAttachment(srcImage, srcLayout);
     enhAttachmentBarrier();
