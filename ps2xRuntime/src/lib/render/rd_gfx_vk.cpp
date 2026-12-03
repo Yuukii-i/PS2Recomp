@@ -956,7 +956,19 @@ enum PerfTsSlot // FEAT-PERFHUD
     kPerfTsWater1 = 11, // FEAT-WATER2b
     kPerfTsFog0 = 12, // FEAT-T8
     kPerfTsFog1 = 13, // FEAT-T8
-    kPerfTsCount = 14
+    kPerfTsWaterSetup0 = 14, // FEAT-T68
+    kPerfTsWaterSetup1 = 15, // FEAT-T68
+    kPerfTsWaterRipple0 = 16, // FEAT-T68
+    kPerfTsWaterRipple1 = 17, // FEAT-T68
+    kPerfTsWaterFoam0 = 18, // FEAT-T68
+    kPerfTsWaterFoam1 = 19, // FEAT-T68
+    kPerfTsWaterSeeThrough0 = 20, // FEAT-T68
+    kPerfTsWaterSeeThrough1 = 21, // FEAT-T68
+    kPerfTsWaterSurf0 = 22, // FEAT-T68
+    kPerfTsWaterSurf1 = 23, // FEAT-T68
+    kPerfTsWaterSplash0 = 24, // FEAT-T68
+    kPerfTsWaterSplash1 = 25, // FEAT-T68
+    kPerfTsCount = 26
 };
 
 struct PerfHudState // FEAT-PERFHUD
@@ -1002,6 +1014,39 @@ struct PerfHudState // FEAT-PERFHUD
     float lastGpuFogMs = 0.0f; // FEAT-T8
     bool lastGpuValid = false;
     int lastGrassBlades = 0; // FEAT-GRASS
+
+    struct WaterPerfPublished // FEAT-T68
+    {
+        bool valid = false;
+        float totalMs = 0.0f;
+        float setupMs = 0.0f;
+        float rippleMs = 0.0f;
+        float foamMs = 0.0f;
+        float seeThroughMs = 0.0f;
+        float surfMs = 0.0f;
+        float splashMs = 0.0f;
+        float otherMs = 0.0f;
+        float idlePct = 0.0f;
+        uint32_t gridVerts = 0u;
+        uint32_t gridTris = 0u;
+        uint32_t resW = 0u;
+        uint32_t resH = 0u;
+    };
+    uint32_t waterAccSamples = 0u;
+    double waterAccTotalMs = 0.0;
+    double waterAccSetupMs = 0.0;
+    double waterAccRippleMs = 0.0;
+    double waterAccFoamMs = 0.0;
+    double waterAccSeeThroughMs = 0.0;
+    double waterAccSurfMs = 0.0;
+    double waterAccSplashMs = 0.0;
+    uint32_t waterSimFrames = 0u;
+    uint32_t waterIdleFrames = 0u;
+    uint32_t curWaterGridVerts = 0u;
+    uint32_t curWaterGridTris = 0u;
+    uint32_t curWaterResW = 0u;
+    uint32_t curWaterResH = 0u;
+    WaterPerfPublished publishedWater{};
 
     RdPerfHudData published{};
 } s_perf;
@@ -1103,6 +1148,13 @@ void perfHudBeginFrame(uint32_t frameIdx, VkCommandBuffer cmd) // FEAT-PERFHUD
             const float dofMs = pairMs(kPerfTsDof0, kPerfTsDof1, dofOk); // FEAT-DOF1
             const float waterMs = pairMs(kPerfTsWater0, kPerfTsWater1, waterOk); // FEAT-WATER2b
             const float fogMs = pairMs(kPerfTsFog0, kPerfTsFog1, fogOk); // FEAT-T8
+            bool wSetupOk = false, wRippleOk = false, wFoamOk = false, wSeeThroughOk = false, wSurfOk = false, wSplashOk = false; // FEAT-T68
+            const float wSetupMs = pairMs(kPerfTsWaterSetup0, kPerfTsWaterSetup1, wSetupOk);
+            const float wRippleMs = pairMs(kPerfTsWaterRipple0, kPerfTsWaterRipple1, wRippleOk);
+            const float wFoamMs = pairMs(kPerfTsWaterFoam0, kPerfTsWaterFoam1, wFoamOk);
+            const float wSeeThroughMs = pairMs(kPerfTsWaterSeeThrough0, kPerfTsWaterSeeThrough1, wSeeThroughOk);
+            const float wSurfMs = pairMs(kPerfTsWaterSurf0, kPerfTsWaterSurf1, wSurfOk);
+            const float wSplashMs = pairMs(kPerfTsWaterSplash0, kPerfTsWaterSplash1, wSplashOk);
             if (frameOk)
             {
                 std::lock_guard<std::mutex> lock(s_perf.mtx);
@@ -1114,6 +1166,17 @@ void perfHudBeginFrame(uint32_t frameIdx, VkCommandBuffer cmd) // FEAT-PERFHUD
                 s_perf.lastGpuWaterMs = waterOk ? waterMs : 0.0f; // FEAT-WATER2b
                 s_perf.lastGpuFogMs = fogOk ? fogMs : 0.0f; // FEAT-T8
                 s_perf.lastGpuValid = true;
+                if (waterOk) // FEAT-T68
+                {
+                    ++s_perf.waterAccSamples;
+                    s_perf.waterAccTotalMs += static_cast<double>(waterMs);
+                    s_perf.waterAccSetupMs += wSetupOk ? static_cast<double>(wSetupMs) : 0.0;
+                    s_perf.waterAccRippleMs += wRippleOk ? static_cast<double>(wRippleMs) : 0.0;
+                    s_perf.waterAccFoamMs += wFoamOk ? static_cast<double>(wFoamMs) : 0.0;
+                    s_perf.waterAccSeeThroughMs += wSeeThroughOk ? static_cast<double>(wSeeThroughMs) : 0.0;
+                    s_perf.waterAccSurfMs += wSurfOk ? static_cast<double>(wSurfMs) : 0.0;
+                    s_perf.waterAccSplashMs += wSplashOk ? static_cast<double>(wSplashMs) : 0.0;
+                }
             }
         }
     }
@@ -1242,6 +1305,38 @@ void perfHudEndFrame(bool had3d) // FEAT-PERFHUD
             next.gpuFogMs = s_perf.lastGpuFogMs; // FEAT-T8
             next.grassBladesDrawn = s_perf.lastGrassBlades; // FEAT-GRASS
             s_perf.published = next;
+
+            if (s_perf.waterAccSamples > 0u) // FEAT-T68
+            {
+                const double invN = 1.0 / static_cast<double>(s_perf.waterAccSamples);
+                auto &pw = s_perf.publishedWater;
+                pw.valid = !s_perf.gpuNa && s_perf.lastGpuValid;
+                pw.totalMs = static_cast<float>(s_perf.waterAccTotalMs * invN);
+                pw.setupMs = static_cast<float>(s_perf.waterAccSetupMs * invN);
+                pw.rippleMs = static_cast<float>(s_perf.waterAccRippleMs * invN);
+                pw.foamMs = static_cast<float>(s_perf.waterAccFoamMs * invN);
+                pw.seeThroughMs = static_cast<float>(s_perf.waterAccSeeThroughMs * invN);
+                pw.surfMs = static_cast<float>(s_perf.waterAccSurfMs * invN);
+                pw.splashMs = static_cast<float>(s_perf.waterAccSplashMs * invN);
+                const float sumStages = pw.setupMs + pw.rippleMs + pw.foamMs + pw.seeThroughMs + pw.surfMs + pw.splashMs;
+                pw.otherMs = std::max(0.0f, pw.totalMs - sumStages);
+                pw.idlePct = (s_perf.waterSimFrames > 0u)
+                                 ? (100.0f * static_cast<float>(s_perf.waterIdleFrames) / static_cast<float>(s_perf.waterSimFrames))
+                                 : 0.0f;
+                pw.gridVerts = s_perf.curWaterGridVerts;
+                pw.gridTris = s_perf.curWaterGridTris;
+                pw.resW = s_perf.curWaterResW;
+                pw.resH = s_perf.curWaterResH;
+            }
+            else
+            {
+                s_perf.publishedWater.gridVerts = s_perf.curWaterGridVerts;
+                s_perf.publishedWater.gridTris = s_perf.curWaterGridTris;
+                s_perf.publishedWater.resW = s_perf.curWaterResW;
+                s_perf.publishedWater.resH = s_perf.curWaterResH;
+                if (s_perf.waterSimFrames > 0u)
+                    s_perf.publishedWater.idlePct = 100.0f * static_cast<float>(s_perf.waterIdleFrames) / static_cast<float>(s_perf.waterSimFrames);
+            }
         }
 
         const double sinceLog = std::chrono::duration<double>(now - s_perf.lastLogTp).count();
@@ -1249,15 +1344,38 @@ void perfHudEndFrame(bool had3d) // FEAT-PERFHUD
         {
             s_perf.lastLogTp = now;
             s_perf.hasLogTp = true;
+            PerfHudState::WaterPerfPublished wp{}; // FEAT-T68
+            {
+                std::lock_guard<std::mutex> lock(s_perf.mtx);
+                wp = s_perf.publishedWater;
+                s_perf.waterAccSamples = 0u;
+                s_perf.waterAccTotalMs = 0.0;
+                s_perf.waterAccSetupMs = 0.0;
+                s_perf.waterAccRippleMs = 0.0;
+                s_perf.waterAccFoamMs = 0.0;
+                s_perf.waterAccSeeThroughMs = 0.0;
+                s_perf.waterAccSurfMs = 0.0;
+                s_perf.waterAccSplashMs = 0.0;
+                s_perf.waterSimFrames = 0u;
+                s_perf.waterIdleFrames = 0u;
+            }
             if (next.gpuValid)
             {
                 ps2xSafeLog("[perfhud] fps=%.1f worst=%.2f gpu=%.2f fx=%.2f bloom=%.2f shadow=%.2f dof=%.2f water=%.2f\n",
                             next.fps, next.worstMs, next.gpuFrameMs, next.gpuFxMs, next.gpuBloomMs, next.gpuShadowMs, next.gpuDofMs, next.gpuWaterMs);
+                if (wp.valid) // FEAT-T68
+                {
+                    ps2xSafeLog("[waterperf] total=%.2f setup=%.2f ripple=%.2f foam=%.2f seethru=%.2f surf=%.2f splash=%.2f other=%.2f idle=%.0f%% verts=%u tris=%u res=%ux%u\n",
+                                wp.totalMs, wp.setupMs, wp.rippleMs, wp.foamMs, wp.seeThroughMs, wp.surfMs, wp.splashMs, wp.otherMs,
+                                wp.idlePct, wp.gridVerts, wp.gridTris, wp.resW, wp.resH);
+                }
             }
             else
             {
                 ps2xSafeLog("[perfhud] fps=%.1f worst=%.2f gpu=n/a fx=n/a bloom=n/a shadow=n/a dof=n/a water=n/a\n",
                             next.fps, next.worstMs);
+                ps2xSafeLog("[waterperf] total=n/a idle=%.0f%% verts=%u tris=%u res=%ux%u\n",
+                            wp.idlePct, wp.gridVerts, wp.gridTris, wp.resW, wp.resH);
             }
         }
     }
@@ -2474,6 +2592,32 @@ bool prepareDraw()
 bool active()
 {
     return s_vk.initialized;
+}
+
+bool waterGetPerfStats(float outMs[8], float &outIdlePct, uint32_t outCounts[4]) // FEAT-T68 FEAT-T69
+{
+    std::lock_guard<std::mutex> lock(s_perf.mtx);
+    const auto &w = s_perf.publishedWater;
+    if (outMs)
+    {
+        outMs[0] = w.totalMs;
+        outMs[1] = w.setupMs;
+        outMs[2] = w.rippleMs;
+        outMs[3] = w.foamMs;
+        outMs[4] = w.seeThroughMs;
+        outMs[5] = w.surfMs;
+        outMs[6] = w.splashMs;
+        outMs[7] = w.otherMs;
+    }
+    outIdlePct = w.idlePct;
+    if (outCounts)
+    {
+        outCounts[0] = w.gridVerts;
+        outCounts[1] = w.gridTris;
+        outCounts[2] = w.resW;
+        outCounts[3] = w.resH;
+    }
+    return w.valid;
 }
 
 bool init()

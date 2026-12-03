@@ -142,6 +142,24 @@ bool g_replaceScanned = false;
 std::unordered_set<uint64_t> g_replaceFailed;
 uint32_t g_rd6Dumped = 0;
 
+// FEAT-T70: region-based HUD sheet replacement (<replace dir>/regions.txt)
+struct Rd6RegionEntry
+{
+    uint32_t w = 0;
+    uint32_t h = 0;
+    uint32_t rows = 0;
+    uint64_t hash = 0;
+    std::string displayFile;
+    std::string fullPath;
+    bool bad = false;
+    bool loggedMatch = false;
+};
+std::vector<Rd6RegionEntry> g_regionEntries;
+std::unordered_map<uint64_t, std::vector<size_t>> g_regionsBySize;
+std::unordered_map<uint64_t, int> g_regionCidCache;
+
+uint64_t fnv1a64(const void *data, size_t len, uint64_t seed = 14695981039346656037ull);
+
 // PROBE-E3c: per-texture use tracking & texture dumping configuration
 static const auto s_processStartTime = std::chrono::steady_clock::now();
 
@@ -276,9 +294,203 @@ void rd6Scan()
             g_replaceMap[key] = de.path().string();
     }
     ps2xSafeLog("[texrep] scanned %u replacement files\n", static_cast<unsigned>(g_replaceMap.size()));
+    const std::filesystem::path regPath = dir / "regions.txt"; // FEAT-T70
+    if (std::filesystem::is_regular_file(regPath, ec))
+    {
+        if (FILE *f = std::fopen(regPath.string().c_str(), "r"))
+        {
+            char lineBuf[1024];
+            uint32_t lineNo = 0u;
+            while (std::fgets(lineBuf, sizeof(lineBuf), f))
+            {
+                ++lineNo;
+                if (char *hashPos = std::strchr(lineBuf, '#'))
+                    *hashPos = '\0';
+                const char *p = lineBuf;
+                while (*p && std::isspace(static_cast<unsigned char>(*p)))
+                    ++p;
+                if (*p == '\0')
+                    continue;
+
+                char *endPtr = nullptr;
+                const unsigned long w = std::strtoul(p, &endPtr, 10);
+                if (endPtr == p) { ps2xSafeLog("[texrep] regions.txt:%u: invalid width\n", lineNo); continue; }
+                p = endPtr;
+                const unsigned long h = std::strtoul(p, &endPtr, 10);
+                if (endPtr == p) { ps2xSafeLog("[texrep] regions.txt:%u: invalid height\n", lineNo); continue; }
+                p = endPtr;
+                const unsigned long rows = std::strtoul(p, &endPtr, 10);
+                if (endPtr == p) { ps2xSafeLog("[texrep] regions.txt:%u: invalid rows\n", lineNo); continue; }
+                p = endPtr;
+                while (*p && std::isspace(static_cast<unsigned char>(*p)))
+                    ++p;
+                const unsigned long long regHash = std::strtoull(p, &endPtr, 16);
+                if (endPtr == p) { ps2xSafeLog("[texrep] regions.txt:%u: invalid hash\n", lineNo); continue; }
+                p = endPtr;
+                while (*p && std::isspace(static_cast<unsigned char>(*p)))
+                    ++p;
+                std::string fileStr(p);
+                while (!fileStr.empty() && std::isspace(static_cast<unsigned char>(fileStr.back())))
+                    fileStr.pop_back();
+
+                if (w == 0ul || h == 0ul || rows == 0ul || rows > h || fileStr.empty())
+                {
+                    ps2xSafeLog("[texrep] regions.txt:%u: invalid entry\n", lineNo);
+                    continue;
+                }
+
+                Rd6RegionEntry entry;
+                entry.w = static_cast<uint32_t>(w);
+                entry.h = static_cast<uint32_t>(h);
+                entry.rows = static_cast<uint32_t>(rows);
+                entry.hash = static_cast<uint64_t>(regHash);
+                entry.displayFile = fileStr;
+                const std::filesystem::path fp(fileStr);
+                entry.fullPath = fp.is_relative() ? (dir / fp).string() : fp.string();
+
+                const size_t idx = g_regionEntries.size();
+                g_regionEntries.push_back(std::move(entry));
+                const uint64_t sizeKey = (static_cast<uint64_t>(w) << 32u) | static_cast<uint64_t>(h);
+                g_regionsBySize[sizeKey].push_back(idx);
+            }
+            std::fclose(f);
+            if (!g_regionEntries.empty())
+                ps2xSafeLog("[texrep] loaded %u region entries from regions.txt\n", static_cast<unsigned>(g_regionEntries.size()));
+        }
+    }
 }
 
-unsigned int rd6Upload(uint64_t cid, uint32_t w, uint32_t h, uint32_t psm, const std::vector<uint8_t> &rgba)
+unsigned int rd6TryRegionReplace(uint64_t cid, uint32_t w, uint32_t h, const std::vector<uint8_t> &rgba) // FEAT-T70
+{
+    if (g_regionsBySize.empty())
+        return 0u;
+    const uint64_t sizeKey = (static_cast<uint64_t>(w) << 32u) | static_cast<uint64_t>(h);
+    const auto sit = g_regionsBySize.find(sizeKey);
+    if (sit == g_regionsBySize.end())
+        return 0u;
+
+    int matchIdx = -2;
+    auto cit = g_regionCidCache.find(cid);
+    if (cit != g_regionCidCache.end())
+    {
+        matchIdx = cit->second;
+        if (matchIdx < 0)
+            return 0u;
+    }
+    else
+    {
+        matchIdx = -1;
+        uint32_t cachedRows = 0u;
+        uint64_t cachedHash = 0ull;
+        for (const size_t idx : sit->second)
+        {
+            const Rd6RegionEntry &entry = g_regionEntries[idx];
+            if (entry.bad)
+                continue;
+            const size_t regionBytes = static_cast<size_t>(w) * static_cast<size_t>(entry.rows) * 4u;
+            if (rgba.size() < regionBytes)
+                continue;
+            if (cachedRows != entry.rows)
+            {
+                cachedRows = entry.rows;
+                cachedHash = fnv1a64(rgba.data(), regionBytes);
+            }
+            if (cachedHash == entry.hash)
+            {
+                matchIdx = static_cast<int>(idx);
+                break;
+            }
+        }
+        if (g_regionCidCache.size() > 65536u)
+            g_regionCidCache.clear();
+        g_regionCidCache.emplace(cid, matchIdx);
+        if (matchIdx < 0)
+            return 0u;
+    }
+
+    Rd6RegionEntry &entry = g_regionEntries[static_cast<size_t>(matchIdx)];
+    if (entry.bad)
+        return 0u;
+
+    Image img = LoadImage(entry.fullPath.c_str());
+    if (img.data == nullptr || img.width <= 0 || img.height <= 0)
+    {
+        if (img.data != nullptr)
+            UnloadImage(img);
+        entry.bad = true;
+        ps2xSafeLog("[texrep] region %s: failed to load %s\n", entry.displayFile.c_str(), entry.fullPath.c_str());
+        return 0u;
+    }
+
+    const uint32_t iw = static_cast<uint32_t>(img.width);
+    const uint32_t ih = static_cast<uint32_t>(img.height);
+    const uint32_t s = (w > 0u) ? (iw / w) : 0u;
+    if (s == 0u || (iw % w) != 0u || ih != entry.rows * s)
+    {
+        UnloadImage(img);
+        entry.bad = true;
+        ps2xSafeLog("[texrep] region %s: wrong size %ux%u (expected %ux%u * scale)\n",
+                    entry.displayFile.c_str(), iw, ih, w, entry.rows);
+        return 0u;
+    }
+
+    ImageFormat(&img, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8);
+    const auto *srcPng = static_cast<const uint8_t *>(img.data);
+    const uint32_t outW = w * s;
+    const uint32_t outH = h * s;
+    std::vector<uint8_t> out(static_cast<size_t>(outW) * static_cast<size_t>(outH) * 4u);
+
+    const size_t topPixels = static_cast<size_t>(outW) * static_cast<size_t>(entry.rows * s);
+    for (size_t i = 0; i < topPixels; ++i)
+    {
+        out[i * 4u + 0u] = srcPng[i * 4u + 0u];
+        out[i * 4u + 1u] = srcPng[i * 4u + 1u];
+        out[i * 4u + 2u] = srcPng[i * 4u + 2u];
+        out[i * 4u + 3u] = static_cast<uint8_t>((static_cast<uint32_t>(srcPng[i * 4u + 3u]) + 1u) / 2u);
+    }
+
+    for (uint32_t oy = entry.rows * s; oy < outH; ++oy)
+    {
+        const uint32_t sy = oy / s;
+        const uint8_t *srcRow = rgba.data() + static_cast<size_t>(sy) * w * 4u;
+        uint8_t *dstRow = out.data() + static_cast<size_t>(oy) * outW * 4u;
+        if (s == 1u)
+        {
+            std::memcpy(dstRow, srcRow, static_cast<size_t>(w) * 4u);
+        }
+        else
+        {
+            for (uint32_t sx = 0; sx < w; ++sx)
+            {
+                const uint8_t *sp = srcRow + static_cast<size_t>(sx) * 4u;
+                for (uint32_t k = 0; k < s; ++k)
+                {
+                    uint8_t *dp = dstRow + (static_cast<size_t>(sx) * s + k) * 4u;
+                    dp[0] = sp[0];
+                    dp[1] = sp[1];
+                    dp[2] = sp[2];
+                    dp[3] = sp[3];
+                }
+            }
+        }
+    }
+
+    UnloadImage(img);
+
+    const unsigned int glId = rdgfx::createTextureRGBA8(out.data(), static_cast<int>(outW), static_cast<int>(outH));
+    rdgfx::generateMipmaps(glId, static_cast<int>(outW), static_cast<int>(outH));
+    rdgfx::setTextureFilter(glId, true, rdgfx::TextureFilter::MipLinear);
+    rdgfx::setTextureFilter(glId, false, rdgfx::TextureFilter::Linear);
+    if (!entry.loggedMatch)
+    {
+        entry.loggedMatch = true;
+        ps2xSafeLog("[texrep] region match %s %ux%u scale=%u\n", entry.displayFile.c_str(), w, h, s);
+    }
+    ++g_replacedSinceLog;
+    return glId;
+}
+
+unsigned int rd6Upload(uint64_t cid, uint32_t w, uint32_t h, uint32_t psm, const std::vector<uint8_t> &rgba, bool allowDump = true)
 {
     static const bool s_dump = []() {
         const char *e = std::getenv("PS2X_RD_TEXDUMP");
@@ -290,7 +502,7 @@ unsigned int rd6Upload(uint64_t cid, uint32_t w, uint32_t h, uint32_t psm, const
     const auto now = std::chrono::steady_clock::now(); // PROBE-E3c
     const uint64_t elapsedMs = static_cast<uint64_t>( // PROBE-E3c
         std::chrono::duration_cast<std::chrono::milliseconds>(now - s_processStartTime).count()); // PROBE-E3c
-    if (s_dump) // PROBE-E3c
+    if (s_dump && allowDump) // PROBE-E3c / FEAT-T70
     {
         if (elapsedMs < s_texdumpAfterMs) // PROBE-E3c
         {
@@ -351,6 +563,8 @@ unsigned int rd6Upload(uint64_t cid, uint32_t w, uint32_t h, uint32_t psm, const
         g_replaceFailed.insert(cid);
         ps2xSafeLog("[texrep] %s: failed to load %s, using decoded texture\n", idStr, rit->second.c_str());
     }
+    if (const unsigned int regGlId = rd6TryRegionReplace(cid, w, h, rgba); regGlId != 0u) // FEAT-T70
+        return regGlId;
     return rdgfx::createTextureRGBA8(rgba.data(), static_cast<int>(w), static_cast<int>(h)); // RDG1
 }
 
@@ -361,7 +575,7 @@ struct RdTexKey // FEAT-RD3
     bool operator==(const RdTexKey &o) const = default;
 };
 
-uint64_t fnv1a64(const void *data, size_t len, uint64_t seed = 14695981039346656037ull) // FEAT-RD3
+uint64_t fnv1a64(const void *data, size_t len, uint64_t seed) // FEAT-RD3
 {
     const auto *p = static_cast<const uint8_t *>(data);
     uint64_t h = seed;
@@ -1734,7 +1948,7 @@ unsigned int ps2xRdGetTexture(uint64_t tex0, uint64_t texa) // FEAT-RD3
         {
             if (it->second.glId != 0u)
                 rdgfx::freeTexture(it->second.glId); // RDG1
-            it->second.glId = rdgfx::createTextureRGBA8(s_rgba.data(), static_cast<int>(w), static_cast<int>(h)); // RDG1
+            it->second.glId = rd6Upload(hash, w, h, psm, s_rgba, false); // FEAT-T70
             it->second.contentHash = hash;
         }
         it->second.clutHash = curClutHash; // FEAT-RD3c
@@ -1749,7 +1963,7 @@ unsigned int ps2xRdGetTexture(uint64_t tex0, uint64_t texa) // FEAT-RD3
         return it->second.glId;
     }
 
-    const unsigned int glId = rdgfx::createTextureRGBA8(s_rgba.data(), static_cast<int>(w), static_cast<int>(h)); // RDG1
+    const unsigned int glId = rd6Upload(hash, w, h, psm, s_rgba, false); // FEAT-T70
     g_texCache.emplace(key, RdTexEntry{glId, hash, g_texFrame, g_texFrame, curClutHash}); // FEAT-RD3c
     if (g_probeBt1 && w >= 16u && h >= 16u) // PROBE-BT1
     {

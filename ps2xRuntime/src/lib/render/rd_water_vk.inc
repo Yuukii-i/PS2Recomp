@@ -44,8 +44,13 @@ struct WaterSurfUniforms // FEAT-WATER2
     float waterParam11[4]; // x = spread, y = groups, z = debugMask, w = showMode // FEAT-T37 FEAT-T39
     float waterParam12[4]; // x = twotone, y = shorespeed, z = mode, w = crash // FEAT-T40 FEAT-T43 FEAT-T44
     float waterParam13[4]; // x = reflectwave, y = backwash, z = clipS0, w = clipKRing // FEAT-T44 FEAT-T46
+    float waterMisc[4];    // x = cos(windRad), y = sin(windRad), z = r32Linear (0/1), w = bendT // FEAT-T71
+    float detailLayer[4][4]; // xy = (cos(a), sin(a)), zw = time * spds * (1, 0.35) // FEAT-T71
+    float bandEnvPre[4][4];  // xy = offset - bMat * adv, z = uvScale // FEAT-T71
+    float waveDirK[16][4];   // xy = dir, z = k, w = wl // FEAT-T71
+    float waveParam[16][4];  // x = omega*time, y = baseH*(1+0.18*bendT), z = longWeight*(1+0.35*bendT), w = k*(1+0.35*bendT) // FEAT-T71
 };
-static_assert(sizeof(WaterSurfUniforms) == (2 * 16 + 23 * 4) * sizeof(float), "WaterSurfUniforms std140 layout");
+static_assert(sizeof(WaterSurfUniforms) == (2 * 16 + 64 * 4) * sizeof(float), "WaterSurfUniforms std140 layout");
 
 struct WaterRetiredRes
 {
@@ -204,6 +209,7 @@ struct RdWaterVkState
     // FEAT-T46: world-stable nested clipmap water mesh (3 quality levels)
     BufferCopy clipVbo[3]{};
     BufferCopy clipIbo[3]{};
+    uint32_t clipVertexCount[3] = {}; // FEAT-T68
     uint32_t clipIndexCount[3] = {};
 
     bool surfMsaa = false;
@@ -232,6 +238,9 @@ struct RdWaterVkState
     float rippleOriginZ = 0.0f;
     bool hasRippleOrigin = false;
     std::chrono::steady_clock::time_point prevRippleTp{};
+    std::chrono::steady_clock::time_point lastRippleSourceTp{}; // FEAT-T68
+    bool hasLastRippleSourceTp = false; // FEAT-T68
+    bool rippleClearedIdle = true; // FEAT-T68
 
     // FEAT-T66: multi-actor ripple tracking + UBO (up to 16 nearest actors in 256-unit window)
     static constexpr uint32_t kMaxRippleActors = 16u;
@@ -358,6 +367,8 @@ struct RdWaterVkState
     BufferCopy obstStaging{};
     bool obstInit = false;
     VkSampler obstSampler = VK_NULL_HANDLE;
+    bool r32LinearChecked = false; // FEAT-T71
+    bool r32LinearSupported = false; // FEAT-T71
 };
 
 RdWaterVkState s_water;
@@ -3263,6 +3274,7 @@ bool waterEnsureSurfacePass(bool useMsaa) // FEAT-WATER2
                 return failInit("clipmap water mesh buffers");
             std::memcpy(s_water.clipVbo[q].mapped, verts.data(), static_cast<size_t>(vbBytes));
             std::memcpy(s_water.clipIbo[q].mapped, indices.data(), static_cast<size_t>(ibBytes));
+            s_water.clipVertexCount[q] = static_cast<uint32_t>(verts.size() / 3u); // FEAT-T68
             s_water.clipIndexCount[q] = static_cast<uint32_t>(indices.size());
         }
     }
@@ -4431,6 +4443,7 @@ void waterDraw(const RdEnhanceFrame &frame, bool useMsaa) // FEAT-WATER2
         return;
 
     perfHudWriteTimestamp(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, kPerfTsWater0); // FEAT-WATER2b
+    perfHudWriteTimestamp(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, kPerfTsWaterSetup0); // FEAT-T68
 
     if (s_water.pendingSeabedUpload && s_water.seabedImg != VK_NULL_HANDLE)
     {
@@ -4757,6 +4770,85 @@ void waterDraw(const RdEnhanceFrame &frame, bool useMsaa) // FEAT-WATER2
     constexpr float kClipS0[3] = {96.0f / 32.0f, 96.0f / 40.0f, 96.0f / 48.0f};
     su.waterParam13[2] = kClipS0[waterQuality];
     su.waterParam13[3] = kClipKRing[waterQuality];
+    if (!s_water.r32LinearChecked && s_vk.physicalDevice != VK_NULL_HANDLE) // FEAT-T71
+    {
+        VkFormatProperties fp{};
+        vkGetPhysicalDeviceFormatProperties(s_vk.physicalDevice, VK_FORMAT_R32_SFLOAT, &fp);
+        s_water.r32LinearSupported = (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0;
+        s_water.r32LinearChecked = true;
+    }
+    { // FEAT-T71: precompute per-frame constants for water_surf.frag and water_mesh.vert
+        const float windRad = su.waterParam8[0];
+        const float swellSpd = su.waterParam5[2];
+        const float spread = su.waterParam11[0];
+        const float shoreBend = su.waterParam9[0];
+        const float bt = std::clamp((1000.0f - 15.0f) / std::max(shoreBend - 15.0f, 1e-4f), 0.0f, 1.0f);
+        const float bendT = 1.0f - bt * bt * (3.0f - 2.0f * bt);
+        su.waterMisc[0] = std::cos(windRad);
+        su.waterMisc[1] = std::sin(windRad);
+        su.waterMisc[2] = s_water.r32LinearSupported ? 1.0f : 0.0f;
+        su.waterMisc[3] = bendT;
+
+        constexpr float kDetAngs[4] = {0.13f, -0.61f, 0.89f, -1.17f};
+        constexpr float kDetSpds[4] = {0.18f, 0.11f, 0.07f, 0.04f};
+        for (int i = 0; i < 4; ++i)
+        {
+            const float a = windRad + kDetAngs[i];
+            su.detailLayer[i][0] = std::cos(a);
+            su.detailLayer[i][1] = std::sin(a);
+            su.detailLayer[i][2] = timeSec * kDetSpds[i];
+            su.detailLayer[i][3] = timeSec * kDetSpds[i] * 0.35f;
+        }
+
+        constexpr float kBandWl[4] = {190.0f, 90.0f, 42.0f, 18.0f};
+        constexpr float kBandAngOff[4] = {-0.82f, -0.27f, 0.31f, 0.89f};
+        constexpr float kBandSpdMul[4] = {0.38f, 0.54f, 0.71f, 0.92f};
+        constexpr float kBandRot[4] = {0.47f, 1.19f, 2.03f, 2.81f};
+        for (int b = 0; b < 4; ++b)
+        {
+            const float bWl = kBandWl[b] * swellSz;
+            const float bk = 6.2831853f / bWl;
+            const float cHalf = kBandSpdMul[b] * std::sqrt(98.1f / bk) * swellSpd;
+            const float bAng = windRad + kBandAngOff[b] * (0.85f + (1.35f - 0.85f) * (spread * 0.5f));
+            const float bDirX = std::cos(bAng);
+            const float bDirY = std::sin(bAng);
+            const float uvScale = 0.28f / bWl;
+            const float advX = bDirX * (timeSec * cHalf * uvScale);
+            const float advY = bDirY * (timeSec * cHalf * uvScale);
+            const float cr = std::cos(kBandRot[b]);
+            const float sr = std::sin(kBandRot[b]);
+            su.bandEnvPre[b][0] = static_cast<float>(b) * 19.7f - (cr * advX - sr * advY);
+            su.bandEnvPre[b][1] = static_cast<float>(b) * 7.3f - (sr * advX + cr * advY);
+            su.bandEnvPre[b][2] = uvScale;
+            su.bandEnvPre[b][3] = 0.0f;
+        }
+
+        constexpr float kBaseWl[16] = {
+            241.0f, 193.0f, 157.0f, 127.0f, 103.0f, 83.0f, 67.0f, 53.0f,
+            43.0f,  35.0f,  29.0f,  23.5f,  19.3f,  16.7f, 14.9f, 13.7f};
+        constexpr float kBaseH[16] = {
+            1.35f, 1.55f, 1.65f, 1.50f, 1.30f, 1.05f, 0.85f, 0.68f,
+            0.54f, 0.42f, 0.33f, 0.26f, 0.20f, 0.16f, 0.13f, 0.10f};
+        constexpr float kAngOff[16] = {
+             0.08f, -0.34f,  0.21f, -0.41f,  0.48f, -0.26f,  0.57f, -0.63f,
+             0.39f, -0.78f,  0.85f, -0.52f,  0.94f, -0.98f,  0.72f, -1.03f};
+        for (int i = 0; i < 16; ++i)
+        {
+            const float wl = kBaseWl[i] * swellSz;
+            const float k = 6.2831853f / wl;
+            const float omega = std::sqrt(98.1f * k) * swellSpd;
+            const float ang = windRad + kAngOff[i] * spread * (1.0f - 0.75f * bendT);
+            const float longWeight = (wl > 90.0f) ? 0.50f : 1.0f;
+            su.waveDirK[i][0] = std::cos(ang);
+            su.waveDirK[i][1] = std::sin(ang);
+            su.waveDirK[i][2] = k;
+            su.waveDirK[i][3] = wl;
+            su.waveParam[i][0] = omega * timeSec;
+            su.waveParam[i][1] = kBaseH[i] * (1.0f + 0.18f * bendT);
+            su.waveParam[i][2] = longWeight * (1.0f + 0.35f * bendT);
+            su.waveParam[i][3] = k * (1.0f + 0.35f * bendT);
+        }
+    }
     std::memcpy(s_water.lastWorldFromNdc, su.worldFromNdc, sizeof(su.worldFromNdc)); // FEAT-T30
     std::memcpy(s_water.lastClipFromWorld, su.clipFromWorld, sizeof(su.clipFromWorld));
     std::memcpy(s_water.lastViewport, su.viewport, sizeof(su.viewport));
@@ -4768,6 +4860,13 @@ void waterDraw(const RdEnhanceFrame &frame, bool useMsaa) // FEAT-WATER2
     else
         oceanStopWorker();
     obstEnsureAndUpload(settings); // FEAT-T30
+    { // FEAT-T68
+        std::lock_guard<std::mutex> lock(s_perf.mtx);
+        s_perf.curWaterGridVerts = s_water.clipVertexCount[waterQuality];
+        s_perf.curWaterGridTris = s_water.clipIndexCount[waterQuality] / 3u;
+        s_perf.curWaterResW = s_vk.targetW;
+        s_perf.curWaterResH = s_vk.targetH;
+    }
 
     const int wType = ps2xWeatherEffectiveType(settings.weather.allow); // FEAT-T12
     const float wInt = ps2xWeatherEffectiveIntensity(settings.weather.allow);
@@ -4778,6 +4877,8 @@ void waterDraw(const RdEnhanceFrame &frame, bool useMsaa) // FEAT-WATER2
         su.waterParam[2] *= (1.0f + 0.25f * wInt); // waves
         su.waterParam2[2] *= (1.0f + 0.35f * wInt); // rhythm
     }
+
+    perfHudWriteTimestamp(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, kPerfTsWaterSetup1); // FEAT-T68
 
     // FEAT-T6: 512x512 ping-pong character & rain ripple height field
     uint32_t activeRippleIdx = 0u;
@@ -4800,6 +4901,30 @@ void waterDraw(const RdEnhanceFrame &frame, bool useMsaa) // FEAT-WATER2
             s_water.rippleInit[ri] = true;
         }
     }
+    auto clearRippleIdleOnce = [&]() { // FEAT-T68
+        if (s_water.rippleClearedIdle)
+            return;
+        perfHudWriteTimestamp(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, kPerfTsWaterRipple0);
+        for (int ri = 0; ri < 2; ++ri)
+        {
+            if (s_water.rippleImg[ri] != VK_NULL_HANDLE)
+            {
+                imageBarrier(s_vk.cmd, s_water.rippleImg[ri], VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                             VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0,
+                             VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+                const VkClearColorValue zero{};
+                const VkImageSubresourceRange sub{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                vkCmdClearColorImage(s_vk.cmd, s_water.rippleImg[ri], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &sub);
+                imageBarrier(s_vk.cmd, s_water.rippleImg[ri], VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                             VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                             VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            }
+        }
+        s_water.rippleClearedIdle = true;
+        perfHudWriteTimestamp(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, kPerfTsWaterRipple1);
+    };
     if ((reactAmt > 0.001f || rainAmt > 0.001f) && s_water.ripplePipeline != VK_NULL_HANDLE) // FEAT-T6 FEAT-T12 FEAT-T66
     {
         const auto nowTp = std::chrono::steady_clock::now();
@@ -4884,6 +5009,7 @@ void waterDraw(const RdEnhanceFrame &frame, bool useMsaa) // FEAT-WATER2
         RdWaterVkState::RippleActorsUbo actorsUbo{};
         uint32_t uboCount = 0u;
         size_t inWaterCount = 0u;
+        bool anySplashBurst = false; // FEAT-T68
         float playerDy = 0.0f;
         float playerSpeed = 0.0f;
 
@@ -5027,6 +5153,7 @@ void waterDraw(const RdEnhanceFrame &frame, bool useMsaa) // FEAT-WATER2
             }
 
             if (inWater) ++inWaterCount;
+            if (splashBurst > 0.0f) anySplashBurst = true; // FEAT-T68
             if (p.isPlayer || (charIdx >= 0 && cand.idx == static_cast<size_t>(charIdx)))
             {
                 playerDy = p.y - localWy;
@@ -5117,13 +5244,39 @@ void waterDraw(const RdEnhanceFrame &frame, bool useMsaa) // FEAT-WATER2
             }
         }
 
+        const bool hasRippleSource = (inWaterCount > 0u) || anySplashBurst || (rainAmt > 0.001f) || !s_water.splashPool.empty(); // FEAT-T68
+        if (hasRippleSource)
+        {
+            s_water.lastRippleSourceTp = nowTp;
+            s_water.hasLastRippleSourceTp = true;
+        }
+        const float sinceRippleSource = s_water.hasLastRippleSourceTp
+                                            ? std::chrono::duration<float>(nowTp - s_water.lastRippleSourceTp).count()
+                                            : 10.0f;
+        const bool rippleIdle = !hasRippleSource && (sinceRippleSource >= 5.0f);
+        {
+            std::lock_guard<std::mutex> lock(s_perf.mtx);
+            ++s_perf.waterSimFrames;
+            if (rippleIdle)
+                ++s_perf.waterIdleFrames;
+        }
+
         const VkImageView shoreViewUse = (s_water.shoreView != VK_NULL_HANDLE) ? s_water.shoreView : s_water.seabedView;
         const bool rippleReady = (s_vk.curFrame * 2u + 1u) < s_water.rippleSets.size() &&
                                  s_vk.curFrame < s_water.rippleActorUbos.size() &&
                                  s_water.rippleActorUbos[s_vk.curFrame].buffer != VK_NULL_HANDLE &&
                                  s_water.rippleView[0] != VK_NULL_HANDLE && s_water.rippleView[1] != VK_NULL_HANDLE &&
                                  shoreViewUse != VK_NULL_HANDLE; // FEAT-T26
-        for (int sub = 0; rippleReady && sub < 2; ++sub) // FEAT-T19: 2 simulation sub-steps per frame at fixed dt
+        if (rippleIdle) // FEAT-T68
+        {
+            clearRippleIdleOnce();
+            activeRippleIdx = 1u - s_water.rippleWriteIdx;
+        }
+        else if (rippleReady)
+        {
+            s_water.rippleClearedIdle = false;
+            perfHudWriteTimestamp(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, kPerfTsWaterRipple0); // FEAT-T68
+        for (int sub = 0; sub < 2; ++sub) // FEAT-T19: 2 simulation sub-steps per frame at fixed dt
         {
             const uint32_t rRead = 1u - s_water.rippleWriteIdx;
             const uint32_t rWrite = s_water.rippleWriteIdx;
@@ -5179,6 +5332,18 @@ void waterDraw(const RdEnhanceFrame &frame, bool useMsaa) // FEAT-WATER2
             activeRippleIdx = rWrite;
             s_water.rippleWriteIdx = 1u - s_water.rippleWriteIdx;
         }
+            perfHudWriteTimestamp(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, kPerfTsWaterRipple1); // FEAT-T68
+        }
+    }
+    else // FEAT-T68
+    {
+        {
+            std::lock_guard<std::mutex> lock(s_perf.mtx);
+            ++s_perf.waterSimFrames;
+            ++s_perf.waterIdleFrames;
+        }
+        clearRippleIdleOnce();
+        activeRippleIdx = 1u - s_water.rippleWriteIdx;
     }
     su.waterParam4[0] = s_water.rippleOriginX;
     su.waterParam4[1] = s_water.rippleOriginZ;
@@ -5212,6 +5377,7 @@ void waterDraw(const RdEnhanceFrame &frame, bool useMsaa) // FEAT-WATER2
         s_water.reflectView != VK_NULL_HANDLE && s_water.rippleView[activeRippleIdx] != VK_NULL_HANDLE &&
         s_water.obstView != VK_NULL_HANDLE && s_water.obstSampler != VK_NULL_HANDLE)
     {
+        perfHudWriteTimestamp(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, kPerfTsWaterFoam0); // FEAT-T68
         const auto nowFsTp = std::chrono::steady_clock::now();
         float fDt = s_water.hasPrevFoamSimTp ? std::chrono::duration<float>(nowFsTp - s_water.prevFoamSimTp).count() : (1.0f / 60.0f);
         s_water.prevFoamSimTp = nowFsTp;
@@ -5359,6 +5525,7 @@ void waterDraw(const RdEnhanceFrame &frame, bool useMsaa) // FEAT-WATER2
             s_water.foamReadPending = true;
             s_water.foamReadWaitFrames = std::max(2u, s_vk.framesInFlight + 1u); // FEAT-T55: >= 2 frames old
         }
+        perfHudWriteTimestamp(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, kPerfTsWaterFoam1); // FEAT-T68
     }
     if (s_vk.curFrame < s_water.surfUbos.size() && s_water.surfUbos[s_vk.curFrame].mapped) // FEAT-T26
         std::memcpy(s_water.surfUbos[s_vk.curFrame].mapped, &su, sizeof(su));
@@ -5368,6 +5535,7 @@ void waterDraw(const RdEnhanceFrame &frame, bool useMsaa) // FEAT-WATER2
     if (s_water.seeThroughImg != VK_NULL_HANDLE && s_water.seeThroughView != VK_NULL_HANDLE &&
         s_water.seeThroughDepthImg != VK_NULL_HANDLE && s_water.seeThroughDepthView != VK_NULL_HANDLE) // FEAT-T60
     {
+        perfHudWriteTimestamp(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, kPerfTsWaterSeeThrough0); // FEAT-T68
         imageBarrier(s_vk.cmd, s_water.seeThroughImg, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
                      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0,
                      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
@@ -5520,6 +5688,7 @@ void waterDraw(const RdEnhanceFrame &frame, bool useMsaa) // FEAT-WATER2
                      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
                      VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
         s_water.seeThroughDepthLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+        perfHudWriteTimestamp(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, kPerfTsWaterSeeThrough1); // FEAT-T68
     }
 
     if (s_vk.curFrame >= s_water.surfSets.size() || s_water.surfSets[s_vk.curFrame] == VK_NULL_HANDLE ||
@@ -5567,20 +5736,21 @@ void waterDraw(const RdEnhanceFrame &frame, bool useMsaa) // FEAT-WATER2
                                          ? s_water.anisoRepeatSampler
                                          : getOrCreateSampler(SamplerKey{rdgfx::TextureFilter::MipLinear, rdgfx::TextureFilter::Linear,
                                                                          rdgfx::TextureWrap::Repeat, rdgfx::TextureWrap::Repeat}); // FEAT-WATER2b FEAT-WATER4b FEAT-WATER4c
+    const VkSampler r32MapSampler = s_water.r32LinearSupported ? linear : nearest; // FEAT-T71
     const VkDescriptorBufferInfo surfUboInfo{s_water.surfUbos[s_vk.curFrame].buffer, 0, sizeof(WaterSurfUniforms)};
     const VkDescriptorImageInfo scColImg{linear, s_enh.copyView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     const VkDescriptorImageInfo scDepImg{nearest, s_water.sceneDepthView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    const VkDescriptorImageInfo sbImg{nearest, s_water.seabedView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    const VkDescriptorImageInfo sbImg{r32MapSampler, s_water.seabedView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}; // FEAT-T71
     const VkDescriptorImageInfo fmImg{nearest, s_water.foamMaskView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     const VkDescriptorImageInfo spImg{sparkleSampler, s_water.sparkleView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     const VkDescriptorImageInfo wvImg{sparkleSampler, s_water.waveView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}; // FEAT-WATER2c
-    const VkDescriptorImageInfo shImg{nearest, s_water.shoreView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}; // FEAT-WATER3 FEAT-WATER3e
-    const VkDescriptorImageInfo whImg{nearest, s_water.waterHeightView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}; // FEAT-WATER4c
+    const VkDescriptorImageInfo shImg{r32MapSampler, s_water.shoreView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}; // FEAT-WATER3 FEAT-WATER3e FEAT-T71
+    const VkDescriptorImageInfo whImg{r32MapSampler, s_water.waterHeightView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}; // FEAT-WATER4c FEAT-T71
     const VkDescriptorImageInfo rpImg{linear, s_water.rippleView[activeRippleIdx], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}; // FEAT-T6
     const VkDescriptorImageInfo oc0Img{s_water.oceanSampler, s_water.oceanView[0], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}; // FEAT-T21
     const VkDescriptorImageInfo oc1Img{s_water.oceanSampler, s_water.oceanView[1], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}; // FEAT-T21
     const VkDescriptorImageInfo oc2Img{s_water.oceanSampler, s_water.oceanView[2], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}; // FEAT-T21
-    const VkDescriptorImageInfo ctImg{linear, s_water.coastTravelView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}; // FEAT-T30
+    const VkDescriptorImageInfo ctImg{r32MapSampler, s_water.coastTravelView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}; // FEAT-T30 FEAT-T71
     const VkDescriptorImageInfo obImg{s_water.obstSampler, s_water.obstView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}; // FEAT-T30
     const VkDescriptorImageInfo dtImg{sparkleSampler, s_water.detailView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}; // FEAT-T35
     const VkDescriptorImageInfo ftImg{sparkleSampler, s_water.foamTexView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}; // FEAT-T35
@@ -5653,6 +5823,7 @@ void waterDraw(const RdEnhanceFrame &frame, bool useMsaa) // FEAT-WATER2
     ri.pColorAttachments = &colorAtt;
     ri.pDepthAttachment = &depthAtt;
 
+    perfHudWriteTimestamp(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, kPerfTsWaterSurf0); // FEAT-T68
     vkCmdBeginRendering(s_vk.cmd, &ri);
     if (s_water.clipVbo[waterQuality].buffer != VK_NULL_HANDLE &&
         s_water.clipIbo[waterQuality].buffer != VK_NULL_HANDLE &&
@@ -5671,6 +5842,7 @@ void waterDraw(const RdEnhanceFrame &frame, bool useMsaa) // FEAT-WATER2
     if (hasSplash) // FEAT-T19 FEAT-T38: draw splash droplets in second pass against scene depth
     {
         vkCmdEndRendering(s_vk.cmd);
+        perfHudWriteTimestamp(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, kPerfTsWaterSurf1); // FEAT-T68
         imageBarrier(s_vk.cmd, s_vk.depthImage, VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1,
                      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0,
                      depthStages,
@@ -5686,6 +5858,7 @@ void waterDraw(const RdEnhanceFrame &frame, bool useMsaa) // FEAT-WATER2
         depthAtt.imageView = s_vk.depthView;
         depthAtt.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
         depthAtt.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        perfHudWriteTimestamp(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, kPerfTsWaterSplash0); // FEAT-T68
         vkCmdBeginRendering(s_vk.cmd, &ri);
         static auto s_spLastTp = std::chrono::steady_clock::now();
         const auto spNow = std::chrono::steady_clock::now();
@@ -5743,6 +5916,7 @@ void waterDraw(const RdEnhanceFrame &frame, bool useMsaa) // FEAT-WATER2
         }
     }
     vkCmdEndRendering(s_vk.cmd);
+    perfHudWriteTimestamp(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, hasSplash ? kPerfTsWaterSplash1 : kPerfTsWaterSurf1); // FEAT-T68
 
     enhAttachmentBarrier();
     invalidateCommandBufferState();

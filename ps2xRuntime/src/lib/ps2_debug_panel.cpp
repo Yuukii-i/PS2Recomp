@@ -56,6 +56,7 @@ namespace rdgfx_vk
     void setRenderScalePercent(int);
     bool active(); // FEAT-ENH1
     size_t waterGetTrackedActors(float (*outPosRad)[4], float (*outSpdImm)[2], uint8_t *outFlags, size_t max); // FEAT-T66
+    bool waterGetPerfStats(float outMs[8], float &outIdlePct, uint32_t outCounts[4]); // FEAT-T68
 }
 namespace rdgfx
 {
@@ -2869,6 +2870,31 @@ namespace
 
         if (group("Water")) // FEAT-WATER1 FEAT-WATER2
         {
+            if (ImGui::TreeNodeEx("Cost##waterCost", ImGuiTreeNodeFlags_DefaultOpen)) // FEAT-T68
+            {
+                if (rdgfx_vk::active())
+                {
+                    float wMs[8]{};
+                    float wIdle = 0.0f;
+                    uint32_t wCnt[4]{};
+                    if (rdgfx_vk::waterGetPerfStats(wMs, wIdle, wCnt))
+                    {
+                        ImGui::Text("[waterperf] total=%.2f setup=%.2f ripple=%.2f foam=%.2f seethru=%.2f surf=%.2f splash=%.2f other=%.2f idle=%.0f%%",
+                                    wMs[0], wMs[1], wMs[2], wMs[3], wMs[4], wMs[5], wMs[6], wMs[7], wIdle);
+                        ImGui::Text("verts=%u tris=%u res=%ux%u", wCnt[0], wCnt[1], wCnt[2], wCnt[3]);
+                    }
+                    else
+                    {
+                        ImGui::Text("[waterperf] total=n/a idle=%.0f%%", wIdle);
+                        ImGui::Text("verts=%u tris=%u res=%ux%u", wCnt[0], wCnt[1], wCnt[2], wCnt[3]);
+                    }
+                }
+                else
+                {
+                    ImGui::TextDisabled("Vulkan renderer inactive");
+                }
+                ImGui::TreePop();
+            }
             changed |= ImGui::Checkbox("Water on##waterOn", &s.water.on);
             slider("Height offset##waterOffset", s.water.offset, -10.0f, 10.0f);
             color("Shallow colour##waterShallow", s.water.shallow);
