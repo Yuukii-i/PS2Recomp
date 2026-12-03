@@ -342,12 +342,13 @@ void main()
 
         if (enSwellH && shoreD < 36.0)
         {
+            float sandOnly = enMaps ? textureLod(uObstEnergy, arrUv, 0.0).a : 1.0; // FEAT-T59: smooth beachMask (0=rock, 1=sand)
             const mat2 rotSw = mat2(0.6137, 0.7895, -0.7895, 0.6137);
             float swPh = fract(ph + 0.18 * vnoise(rotSw * (xz * 0.015)));
             float q = (swPh < 0.35) ? (swPh / 0.35) : ((1.0 - swPh) / 0.65);
             float swSheet = q * q * (3.0 - 2.0 * q);
             float backDip = 0.35 * clamp(uWaterParam13.y, 0.0, 1.0) * (1.0 - swSheet) * (1.0 - smoothstep(2.0, 14.0, shoreD));
-            swashH = uWaterParam2.y * (swSheet - backDip) * (1.0 - smoothstep(4.0, 34.0, shoreD)) * shelter * meshFadeSw;
+            swashH = uWaterParam2.y * (swSheet - backDip) * (1.0 - smoothstep(4.0, 34.0, shoreD)) * shelter * meshFadeSw * sandOnly;
         }
     }
     float finalWaveH = enWaveGeom ? mix(waveH, bayH, guideWeight) : 0.0;

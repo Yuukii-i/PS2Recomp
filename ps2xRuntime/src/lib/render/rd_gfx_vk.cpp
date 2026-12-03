@@ -4587,6 +4587,7 @@ namespace rdgfx_vk
 uint32_t ps2xWaterDebugMask() { return rdgfx_vk::s_waterDbgMask.load(std::memory_order_relaxed); }
 void ps2xWaterDebugSetMask(uint32_t mask) { rdgfx_vk::s_waterDbgMask.store(mask & 0x1FFFFu, std::memory_order_relaxed); }
 int ps2xWaterDebugShowMode() { return rdgfx_vk::s_waterDbgShow.load(std::memory_order_relaxed); }
-void ps2xWaterDebugSetShowMode(int mode) { rdgfx_vk::s_waterDbgShow.store(std::clamp(mode, 0, 10), std::memory_order_relaxed); } // FEAT-T43 FEAT-T44 FEAT-T45
+void ps2xWaterDebugSetShowMode(int mode) { rdgfx_vk::s_waterDbgShow.store(std::clamp(mode, 0, 11), std::memory_order_relaxed); } // FEAT-T43 FEAT-T44 FEAT-T45 FEAT-T49
+const char *ps2xWaterFoamStatsText() { return rdgfx_vk::s_waterFoamStatsBuf; } // FEAT-T52 FEAT-T53
 
 #endif // PS2X_HAS_SDL3

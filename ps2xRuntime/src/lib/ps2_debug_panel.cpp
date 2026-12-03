@@ -2869,11 +2869,10 @@ namespace
             slider("Waves##waterWaves", s.water.waves, 0.0f, 2.0f);
             slider("Sparkle##waterSparkle", s.water.sparkle, 0.0f, 2.0f);
             color("Sky reflection##waterSky", s.water.sky);
-            slider("Shore foam##waterFoamAmt", s.water.foamamount, 0.0f, 2.0f); // FEAT-WATER3
-            slider("Foam width##waterFoamWidth", s.water.foamwidth, 0.5f, 8.0f); // FEAT-WATER3c
             slider("Wave runup##waterRunup", s.water.runup, 0.0f, 4.0f); // FEAT-WATER3
             slider("Wave rhythm##waterRhythm", s.water.rhythm, 2.0f, 12.0f); // FEAT-WATER3
             slider("Wet sand##waterWet", s.water.wet, 0.0f, 1.0f); // FEAT-WATER3
+            slider("Wet sand scale##waterWetSand", s.water.wetsand, 0.0f, 2.0f); // FEAT-T58
             slider("Caustics##waterCaustics", s.water.caustics, 0.0f, 2.0f); // FEAT-WATER4
             slider("Reflections##waterReflect", s.water.reflect, 0.0f, 1.0f); // FEAT-WATER4
             slider("Open sea##waterWild", s.water.wild, 0.0f, 2.0f); // FEAT-WATER4c
@@ -2897,14 +2896,26 @@ namespace
             slider("Far wave height##waterFarHeight", s.water.farheight, 0.0f, 3.0f); // FEAT-T29
             slider("Shore bend##waterShoreBend", s.water.shorebend, 20.0f, 600.0f); // FEAT-T30
             slider("Shore waves##waterShoreWaves", s.water.shorewaves, 0.0f, 2.0f); // FEAT-T30
-            slider("Obstacle foam##waterObstFoam", s.water.obstfoam, 0.0f, 2.0f); // FEAT-T30
             slider("Obstacle block##waterObstBlock", s.water.obstblock, 0.0f, 1.0f); // FEAT-T30
             slider("Caustic net##waterNet", s.water.net, 0.0f, 2.0f); // FEAT-T33
-            slider("Contact foam##waterContact", s.water.contact, 0.0f, 2.0f); // FEAT-T34
             slider("Fine detail##waterDetail", s.water.detail, 0.0f, 2.0f); // FEAT-T35
-            slider("Shore foam##waterShoreFoam", s.water.shorefoam, 0.0f, 2.0f); // FEAT-T35
-            slider("Rock foam##waterRockFoam", s.water.rockfoam, 0.0f, 2.0f); // FEAT-T35
-            slider("Sea foam##waterSeaFoam", s.water.seafoam, 0.0f, 2.0f); // FEAT-T35
+            if (ImGui::TreeNode("Foam tuning##waterFoamTuning")) // FEAT-T57
+            {
+                slider("Sand amount##foamSandAmt", s.foam.sandamount, 0.0f, 8.0f);
+                slider("Sand width##foamSandWidth", s.foam.sandwidth, 1.0f, 20.0f);
+                slider("Sand life (s)##foamSandLife", s.foam.sandlife, 0.5f, 15.0f);
+                slider("Rock amount##foamRockAmt", s.foam.rockamount, 0.0f, 8.0f);
+                slider("Rock reach##foamRockReach", s.foam.rockreach, 2.0f, 30.0f);
+                slider("Rock life (s)##foamRockLife", s.foam.rocklife, 0.5f, 15.0f);
+                slider("Patch size##foamPatch", s.foam.patch, 0.3f, 4.0f);
+                slider("Holes (porosity)##foamHoles", s.foam.holes, 0.0f, 1.0f);
+                slider("Opacity##foamOpacity", s.foam.opacity, 0.0f, 1.0f);
+                slider("Coverage##foamCoverage", s.foam.coverage, 0.2f, 3.0f);
+                slider("Sea whitecaps##foamSea", s.foam.sea, 0.0f, 2.0f);
+                changed |= ImGui::Checkbox("Foam test##waterFoamTest", &s.foam.test);
+                ImGui::TextUnformatted(ps2xWaterFoamStatsText()); // FEAT-T52
+                ImGui::TreePop();
+            }
             slider("Wave spread##waterSpread", s.water.spread, 0.0f, 2.0f); // FEAT-T37
             slider("Wave groups##waterGroups", s.water.groups, 0.0f, 2.0f); // FEAT-T37
             slider("Two-tone##waterTwoTone", s.water.twotone, 0.0f, 1.0f); // FEAT-T40
@@ -2938,10 +2949,11 @@ namespace
                 static const char *const kWaterShowModes[] = {
                     "Final", "Normal (RGB)", "Water depth (grey)", "Reflection only",
                     "Floor only", "Shore distance (grey)", "Level height (grey)",
-                    "Arrival time", "Shelter", "Reflected arrival", "Impact points"
-                }; // FEAT-T43 FEAT-T44 FEAT-T45
+                    "Arrival time", "Shelter", "Reflected arrival", "Impact points",
+                    "Foam density", "Beach mask"
+                }; // FEAT-T43 FEAT-T44 FEAT-T45 FEAT-T49 FEAT-T59
                 int showMode = ps2xWaterDebugShowMode();
-                if (ImGui::Combo("Water show##waterShowMode", &showMode, kWaterShowModes, 11))
+                if (ImGui::Combo("Water show##waterShowMode", &showMode, kWaterShowModes, 13))
                     ps2xWaterDebugSetShowMode(showMode);
 
                 if (ImGui::TreeNode("Water layers (debug)##waterDbgLayers"))
@@ -3060,7 +3072,7 @@ namespace
                     const bool sel = (s_obstSelected == i);
                     char label[64];
                     std::snprintf(label, sizeof(label), "%s #%d (%zu pts)",
-                                  shapes[i].type == 0 ? "Rock" : "Calm", i + 1, shapes[i].ptsXz.size() / 2u);
+                                  shapes[i].type == 0 ? "Rock" : (shapes[i].type == 2 ? "Sand" : "Calm"), i + 1, shapes[i].ptsXz.size() / 2u); // FEAT-T59
                     if (ImGui::Selectable(label, sel, ImGuiSelectableFlags_AllowOverlap, ImVec2(170.0f, 0.0f)))
                         s_obstSelected = sel ? -1 : i;
                     ImGui::SameLine();
@@ -3079,8 +3091,8 @@ namespace
                 if (s_obstSelected >= 0 && s_obstSelected < static_cast<int>(shapes.size()))
                 {
                     WaterObstacleShape &selSh = shapes[static_cast<size_t>(s_obstSelected)];
-                    static const char *const kObstTypes[] = {"0 Rock (blocks/breaks)", "1 Calm area (damps)"};
-                    if (ImGui::Combo("Shape type##waterObstType", &selSh.type, kObstTypes, 2))
+                    static const char *const kObstTypes[] = {"0 Rock (force rock)", "1 Calm area (damps)", "2 Sand (force beach)"}; // FEAT-T59
+                    if (ImGui::Combo("Shape type##waterObstType", &selSh.type, kObstTypes, 3))
                         shapesEdited = true;
                     if (ImGui::SliderFloat("Shape strength##waterObstStr", &selSh.strength, 0.0f, 1.0f, "%.2f"))
                         shapesEdited = true;
@@ -3125,7 +3137,8 @@ namespace
                 {
                     const ImU32 col = (i == s_obstSelected)
                                           ? IM_COL32(255, 240, 60, 240)
-                                          : (shapes[i].type == 0 ? IM_COL32(255, 95, 70, 210) : IM_COL32(80, 220, 255, 210));
+                                          : (shapes[i].type == 0 ? IM_COL32(255, 95, 70, 210)
+                                                                 : (shapes[i].type == 2 ? IM_COL32(255, 220, 140, 210) : IM_COL32(80, 220, 255, 210))); // FEAT-T59
                     drawPoly(shapes[i], col, true);
                 }
                 if (s_obstDrawing)

@@ -238,6 +238,7 @@ static const FieldAccessor kFields[] = {
     SETTING_FIELD("water.runup", ValueType::Float, water.runup), // FEAT-WATER3
     SETTING_FIELD("water.rhythm", ValueType::Float, water.rhythm), // FEAT-WATER3
     SETTING_FIELD("water.wet", ValueType::Float, water.wet), // FEAT-WATER3
+    SETTING_FIELD("water.wetsand", ValueType::Float, water.wetsand), // FEAT-T58
     SETTING_FIELD("water.caustics", ValueType::Float, water.caustics), // FEAT-WATER4
     SETTING_FIELD("water.reflect", ValueType::Float, water.reflect), // FEAT-WATER4
     SETTING_FIELD("water.wild", ValueType::Float, water.wild), // FEAT-WATER4c
@@ -279,10 +280,24 @@ static const FieldAccessor kFields[] = {
     SETTING_FIELD("water.crash", ValueType::Float, water.crash), // FEAT-T44
     SETTING_FIELD("water.reflectwave", ValueType::Float, water.reflectwave), // FEAT-T44
     SETTING_FIELD("water.backwash", ValueType::Float, water.backwash), // FEAT-T44
+    SETTING_FIELD("water.foamlife", ValueType::Float, water.foamlife), // FEAT-T49
     SETTING_FIELD("water.caustout", ValueType::Float, water.caustout), // FEAT-T7
     SETTING_FIELD("water.cauheight", ValueType::Float, water.cauheight), // FEAT-T7
     SETTING_FIELD("water.caureach", ValueType::Float, water.caureach), // FEAT-T7
     SETTING_FIELD("water.causcale", ValueType::Float, water.causcale), // FEAT-T7
+
+    // FEAT-T57: live-tunable foam parameters (saved per zone)
+    SETTING_FIELD("foam.sandamount", ValueType::Float, foam.sandamount),
+    SETTING_FIELD("foam.sandwidth", ValueType::Float, foam.sandwidth),
+    SETTING_FIELD("foam.sandlife", ValueType::Float, foam.sandlife),
+    SETTING_FIELD("foam.rockamount", ValueType::Float, foam.rockamount),
+    SETTING_FIELD("foam.rockreach", ValueType::Float, foam.rockreach),
+    SETTING_FIELD("foam.rocklife", ValueType::Float, foam.rocklife),
+    SETTING_FIELD("foam.patch", ValueType::Float, foam.patch),
+    SETTING_FIELD("foam.holes", ValueType::Float, foam.holes),
+    SETTING_FIELD("foam.opacity", ValueType::Float, foam.opacity),
+    SETTING_FIELD("foam.coverage", ValueType::Float, foam.coverage),
+    SETTING_FIELD("foam.sea", ValueType::Float, foam.sea),
 
     // FEAT-T9: volumetric clouds
     SETTING_FIELD("clouds.on", ValueType::Bool, clouds.on),

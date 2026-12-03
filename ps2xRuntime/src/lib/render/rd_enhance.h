@@ -231,6 +231,7 @@ struct RdEnhanceSettings {
         float runup = 2.5f; // FEAT-WATER3 FEAT-WATER3d FEAT-T30
         float rhythm = 6.0f; // FEAT-WATER3
         float wet = 0.5f; // FEAT-WATER3
+        float wetsand = 1.0f; // FEAT-T58: wet sand scale (0..2)
         float caustics = 1.0f; // FEAT-WATER4
         float reflect = 0.7f; // FEAT-WATER4
         float wild = 1.0f; // FEAT-WATER4c
@@ -272,11 +273,27 @@ struct RdEnhanceSettings {
         float crash = 1.0f; // FEAT-T44: obstacle run-up / crash height scale (0..2)
         float reflectwave = 1.0f; // FEAT-T44: obstacle reflected wave scale (0..2)
         float backwash = 0.6f; // FEAT-T44: beach swash retreat below resting line (0..1)
+        float foamlife = 4.0f; // FEAT-T49: foam density half-life in seconds (1..10)
         float caustout = 0.0f; // FEAT-T7: outside-water caustics strength (0..2, 0=off)
         float cauheight = 90.0f; // FEAT-T7: max height above water
         float caureach = 400.0f; // FEAT-T7: max horizontal distance from water
         float causcale = 1.0f; // FEAT-T7: caustic pattern scale
     } water;
+
+    struct Foam { // FEAT-T57: live-tunable foam parameters
+        float sandamount = 1.0f; // 0..8
+        float sandwidth = 5.0f;  // 1..20 units
+        float sandlife = 4.0f;   // 0.5..15 s
+        float rockamount = 1.0f; // 0..8
+        float rockreach = 9.0f;  // 2..30 units
+        float rocklife = 3.0f;   // 0.5..15 s
+        float patch = 1.0f;      // 0.3..4 structure size multiplier
+        float holes = 0.5f;      // 0..1 porosity
+        float opacity = 0.75f;   // 0..1
+        float coverage = 1.0f;   // 0.2..3 density->coverage multiplier
+        float sea = 0.8f;        // 0..2 open sea whitecaps
+        bool test = false;       // runtime-only: force 0.7 density along waterline & facing rocks
+    } foam;
 
     struct Glow { // FEAT-T3
         bool on = false;
@@ -516,3 +533,4 @@ uint32_t ps2xWaterDebugMask();
 void ps2xWaterDebugSetMask(uint32_t mask);
 int ps2xWaterDebugShowMode();
 void ps2xWaterDebugSetShowMode(int mode);
+const char *ps2xWaterFoamStatsText(); // FEAT-T52

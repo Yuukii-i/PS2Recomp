@@ -14,16 +14,16 @@ layout(std140, set = 0, binding = 0) uniform WaterSurfUniforms {
     vec4 uDeep;         // rgb
     vec4 uSkyCol;       // rgb
     vec4 uWaterParam;   // x = waterY, y = clarity, z = waves, w = sparkle
-    vec4 uWaterExtra;   // x = time (s), y = keepFoam (0/1), z = debugShore (0/1), w = foamwidth // FEAT-WATER3c
-    vec4 uWaterParam2;  // x = foamamount, y = runup, z = rhythm, w = wet // FEAT-WATER3
+    vec4 uWaterExtra;   // x = time (s), y = keepFoam (0/1), z = debugShore (0/1), w = foam.patch // FEAT-WATER3c FEAT-T57
+    vec4 uWaterParam2;  // x = foam.coverage, y = runup, z = rhythm, w = wet // FEAT-WATER3 FEAT-T57
     vec4 uWaterParam3;  // x = caustics, y = reflect, z = wild, w = offset // FEAT-WATER4 FEAT-WATER4c
     vec4 uWaterParam4;  // x = rippleOriginX, y = rippleOriginZ, z = react, w = reactfoam // FEAT-T6
     vec4 uWaterParam5;  // x = reactdisp, y = swellsize, z = swellspeed, w = farsun // FEAT-T19
     vec4 uWaterParam6;  // x = farchop, y = farhaze, z = farfoam, w = debugRipple (0/1) // FEAT-T19 FEAT-T21
     vec4 uWaterParam7;  // x = patch0, y = patch1, z = patch2, w = farmix // FEAT-T21 FEAT-T27
-    vec4 uWaterParam8;  // x = winddirRad, y = farheight, z = net, w = contact // FEAT-T28 FEAT-T29 FEAT-T33 FEAT-T34
-    vec4 uWaterParam9;  // x = shorebend, y = shorewaves, z = obstfoam, w = quality // FEAT-T30 FEAT-T34
-    vec4 uWaterParam10; // x = detail, y = shorefoam, z = rockfoam, w = seafoam // FEAT-T35
+    vec4 uWaterParam8;  // x = winddirRad, y = farheight, z = net, w = foam.holes // FEAT-T28 FEAT-T29 FEAT-T33 FEAT-T34 FEAT-T57
+    vec4 uWaterParam9;  // x = shorebend, y = shorewaves, z = foam.opacity, w = quality // FEAT-T30 FEAT-T34 FEAT-T57
+    vec4 uWaterParam10; // x = detail, y = shorefoam, z = rockfoam, w = foam.sea // FEAT-T35 FEAT-T57
     vec4 uWaterParam11; // x = spread, y = groups, z = debugMask, w = showMode // FEAT-T37 FEAT-T39
     vec4 uWaterParam12; // x = twotone, y = shorespeed, z = mode (0=sea, 1=still), w = crash // FEAT-T40 FEAT-T43 FEAT-T44
     vec4 uWaterParam13; // x = reflectwave, y = backwash, z = clipS0, w = clipKRing // FEAT-T44 FEAT-T46
@@ -50,6 +50,7 @@ layout(set = 0, binding = 15) uniform sampler2D uDetailNorm; // FEAT-T35: 512x51
 layout(set = 0, binding = 16) uniform sampler2D uFoamTex; // FEAT-T35: 1024x1024 porous Worley foam
 layout(set = 0, binding = 17) uniform sampler2D uArrivalMap; // FEAT-T43: 512x512 Eikonal arrival+dir+shelter
 layout(set = 0, binding = 18) uniform sampler2D uReflectMap; // FEAT-T44: 512x512 reflected arrival+obstDist+impact+reflStr
+layout(set = 0, binding = 19) uniform sampler2D uFoamSim; // FEAT-T49: 1024x1024 R16F motion-born foam density
 
 layout(location = 0) out vec4 oColor;
 
@@ -264,19 +265,30 @@ float sampleCoastTravel(vec2 xz) // FEAT-T30
     return 1000.0;
 }
 
-float samplePorousFoam(vec2 xz, float time, vec2 wDir, float coverage) // FEAT-T35: thresholded 2-layer Worley porous foam
+float samplePorousFoam(vec2 xz, float time, vec2 flowDir, float density, float foot, out float outStruct) // FEAT-T35 FEAT-T49 FEAT-T51 FEAT-T52 FEAT-T55 FEAT-T56 FEAT-T57
 {
-    if (coverage <= 0.01)
+    outStruct = 0.5;
+    float covMul = clamp(uWaterParam2.x, 0.2, 3.0);
+    float coverage = clamp(covMul * smoothstep(0.03, 0.72, density) * 0.9, 0.0, 1.0);
+    if (coverage <= 0.005)
         return 0.0;
     const mat2 r38 = mat2(0.78801, 0.61566, -0.61566, 0.78801);
-    vec2 warp = vec2(sin(xz.y * 0.05 + time * 0.4), cos(xz.x * 0.045 - time * 0.35)) * 0.08;
-    vec2 uv1 = xz * 0.042 + wDir * (time * 0.035) + warp;
-    vec2 uv2 = (r38 * xz) * 0.078 - vec2(time * 0.022, -time * 0.019) - warp * 0.7;
-    float f1 = texture(uFoamTex, uv1).r;
-    float f2 = texture(uFoamTex, uv2).r;
-    float tex = f1 * 0.62 + f2 * 0.48;
-    float c = clamp(coverage, 0.0, 1.0);
-    return smoothstep(1.0 - c - 0.24, 1.0 - c + 0.04, tex) * smoothstep(0.01, 0.14, c);
+    float invPatch = 1.0 / clamp(uWaterExtra.w, 0.3, 4.0);
+    vec2 warp = vec2(sin(xz.y * 0.12 + time * 0.45), cos(xz.x * 0.11 - time * 0.40)) * 0.05;
+    vec2 uv1 = xz * (0.32 * invPatch) - flowDir * (time * 0.065) + warp; // FEAT-T56 FEAT-T57: structure size * foam.patch
+    vec2 uv2 = (r38 * xz) * (0.56 * invPatch) - flowDir * (time * 0.038) - warp * 0.7;
+    vec2 t1 = texture(uFoamTex, uv1).rg;
+    vec2 t2 = texture(uFoamTex, uv2).rg;
+    float texStruct = clamp(t1.g * 0.58 + t2.g * 0.52, 0.0, 1.0);
+    float texCov = mix(t1.r, t2.r, 0.35);
+    outStruct = texStruct;
+    float holes = clamp(uWaterParam8.w, 0.0, 1.0);
+    float field = mix(texCov, texStruct * 0.68 + texCov * 0.32, clamp(holes * 2.0, 0.0, 1.0));
+    float thresh = mix(0.86, 0.22, coverage) + (holes - 0.5) * 0.28;
+    float structMask = mix(1.0, smoothstep(thresh - 0.16, thresh + 0.12, field), smoothstep(0.0, 0.25, holes));
+    float distFade = smoothstep(2.0, 14.0, foot);
+    float maxOp = clamp(uWaterParam9.z, 0.0, 1.0);
+    return min(mix(structMask * maxOp, coverage * (maxOp * 0.67), distFade), maxOp); // FEAT-T56 FEAT-T57
 }
 
 vec2 sampleDetailLayers(vec2 xz, vec2 dpdx, vec2 dpdy, float time, float windRad, float detailAmt, out float outVarRough) // FEAT-T35 FEAT-T38
@@ -559,13 +571,14 @@ void main()
         float scShore = (enMaps && hasScene) ? sampleShoreDist(sceneWorld.xz) : 1000.0; // FEAT-T39
         float scLevel = (enMaps && hasScene) ? sampleWaterLevel(sceneWorld.xz) : baseLevel; // FEAT-WATER4c FEAT-T39
         bool inWetBand = hasScene && sceneWorld.y >= scLevel - 0.5 && sceneWorld.y <= scLevel + 6.0 && scShore <= wetWidth;
-        float upFace = smoothstep(0.40, 0.72, sceneNormalY);
+        float notVertical = smoothstep(0.20, 0.45, sceneNormalY); // FEAT-T59: weak extra only for near-vertical faces
         if (inWetBand && (uWaterParam2.w > 0.001 || debugShore))
         {
-            if (upFace > 0.001)
+            vec2 scArrUv = clamp((sceneWorld.xz - uSeabedBounds.xy) / max(uSeabedBounds.zw, vec2(1.0)), vec2(0.0), vec2(1.0));
+            float scBeach = enMaps ? texture(uObstEnergy, scArrUv).a : 1.0; // FEAT-T59: smooth beachMask (0=rock, 1=sand)
+            if (scBeach * notVertical > 0.001)
             {
                 bool scStill = uWaterParam12.z > 0.5; // FEAT-T43
-                vec2 scArrUv = clamp((sceneWorld.xz - uSeabedBounds.xy) / max(uSeabedBounds.zw, vec2(1.0)), vec2(0.0), vec2(1.0));
                 float scArr = enMaps ? texture(uArrivalMap, scArrUv).r : 0.0;
                 float pSc = scStill ? 0.0 : fract((time * max(uWaterParam12.y, 0.05) - scArr) / max(rhythm, 0.5));
                 float qSc = (pSc < 0.35) ? (pSc / 0.35) : ((1.0 - pSc) / 0.65);
@@ -576,7 +589,7 @@ void main()
                 float wetness = (wSc >= relDist) ? 1.0 : exp(-dtPhase * 2.4) * (1.0 - smoothstep(0.65, 0.95, dtPhase));
                 float distMask = 1.0 - smoothstep(wetWidth * 0.55, wetWidth, scShore);
                 float heightFade = smoothstep(scLevel - 0.5, scLevel, sceneWorld.y) * (1.0 - smoothstep(scLevel + 4.0, scLevel + 6.0, sceneWorld.y));
-                float wetMask = clamp(wetness * distMask * heightFade * upFace, 0.0, 1.0);
+                float wetMask = clamp(wetness * distMask * heightFade * scBeach * notVertical, 0.0, 1.0);
                 float wetAmt = clamp(uWaterParam2.w * wetMask, 0.0, 1.0);
                 if (debugShore)
                 {
@@ -595,6 +608,18 @@ void main()
                     float luma = dot(col, vec3(0.299, 0.587, 0.114));
                     col = mix(vec3(luma), col, 1.0 + 0.30 * wetAmt);
                     col *= mix(vec3(1.0), vec3(0.92, 0.96, 1.0), wetAmt) * (1.0 - 0.50 * wetAmt);
+                    if (enFoam && enMaps) // FEAT-T56: thin backwash foam residue on exposed wet sand
+                    {
+                        float scSimFoam = texture(uFoamSim, scArrUv).r;
+                        if (scSimFoam > 0.03)
+                        {
+                            float scStruct = 0.5;
+                            float scFoot = length(fwidth(sceneWorld.xz));
+                            vec2 scDir = vec2(cos(windRad), sin(windRad));
+                            float scFoam = samplePorousFoam(sceneWorld.xz, time, scDir, scSimFoam * 0.70, scFoot, scStruct) * 0.65;
+                            col = mix(col, vec3(0.92, 0.96, 0.99) * (0.88 + 0.15 * scStruct), scFoam);
+                        }
+                    }
                     oColor = vec4(col, 1.0);
                     gl_FragDepth = texelFetch(uSceneDepth, ip, 0).r;
                     return;
@@ -623,6 +648,14 @@ void main()
                 gl_FragDepth = texelFetch(uSceneDepth, ip, 0).r;
                 return;
             }
+        }
+        if (showMode == 12 && hasScene) // FEAT-T59: Beach mask (white sand, red rock)
+        {
+            vec2 scBmUv = clamp((sceneWorld.xz - uSeabedBounds.xy) / max(uSeabedBounds.zw, vec2(1.0)), vec2(0.0), vec2(1.0));
+            float bm = enMaps ? texture(uObstEnergy, scBmUv).a : 1.0;
+            oColor = vec4(mix(vec3(0.95, 0.12, 0.10), vec3(0.95, 0.95, 0.95), bm), 1.0);
+            gl_FragDepth = texelFetch(uSceneDepth, ip, 0).r;
+            return;
         }
         discard;
     }
@@ -949,52 +982,36 @@ void main()
         bodyCol = mix(bodyCol, skyRefl, clamp(max(farFade * 0.65, hazeAmt * 0.75), 0.0, 0.85));
     }
 
-    // FEAT-T35: porous, irregular foam (shore swash/breakers, rocks/solids, open sea whitecaps)
+    // FEAT-T49: motion-born simulated foam density + sparse open-sea whitecaps (no drawn lines/collars)
     if (waterDepth <= 0.001) // FEAT-T27: never blend water shading over zero-depth geometry
         discard;
-    float shoreCover = 0.0;
-    float rockCover = 0.0;
+    float simFoam = enMaps ? (texture(uFoamSim, arrUv).r * mapEdgeBlend(inUndispXz)) : 0.0;
+    float shoreCover = simFoam;
+    float rockCover = simFoam;
     float seaCover = 0.0;
-    float contactOpacity = 0.0;
     float totalFoam = 0.0;
-    if (enFoam) // FEAT-T39
+    float foamStruct = 0.5; // FEAT-T55
+    if (enFoam) // FEAT-T39 FEAT-T49
     {
-        float shoreEdgeCover = (1.0 - smoothstep(1.0, 8.0, shoreD)) * smoothstep(0.0, 0.15, waterDepth) * 0.85;
-        shoreCover = clamp((shoreEdgeCover + shoreBreakerCover) * clamp(uWaterParam2.x, 0.0, 2.0) * clamp(uWaterParam10.y, 0.0, 2.0), 0.0, 1.0);
-
-        const mat2 rotRock = mat2(-0.5747, 0.8184, -0.8184, -0.5747); // FEAT-T41: 2.183 rad
-        float rockVar = vnoise(rotRock * (hitPos.xz * 0.025));
-        float bandPh = fract(-coastTau * (0.016 + 0.005 * rockVar) - time * 0.35 + (rockVar - 0.5) * 0.4);
-        float rockBand = smoothstep(0.42, 0.78, bandPh) * (1.0 - smoothstep(0.80, 0.96, bandPh));
-        float contactFalloff = obst.g;
-        float crestPulse = rockBand * obst.b;
-        float gapTrail = clamp((1.0 - obst.r) * obst.r * 4.0, 0.0, 1.0) * 0.45;
-        float contactAmt = clamp(uWaterParam8.w, 0.0, 2.0);
-        float contactCover = 0.0;
-        if (enRefract && hasScene && sceneDist > waterDist && contactAmt > 0.001)
+        if (!stillMode)
         {
-            float subDepth = waterY - sceneWorld.y;
-            if (subDepth >= 0.0 && subDepth <= 5.0)
-            {
-                float contactT = 1.0 - smoothstep(0.0, 5.0, subDepth);
-                float pulse = 0.65 + 0.35 * sin(-coastTau * 0.045 - time * 1.8);
-                contactOpacity = contactT * 0.45 * contactAmt;
-                contactCover = contactT * pulse * (1.0 + 1.1 * obst.b) * 0.85 * contactAmt;
-            }
+            const mat2 rotSea = mat2(0.5841, 0.8117, -0.8117, 0.5841); // FEAT-T41: 0.947 rad
+            float seaNoise = vnoise(rotSea * (hitPos.xz * 0.0085 - wDir * (time * 0.12)));
+            float seaPatch = smoothstep(0.52, 0.84, seaNoise);
+            seaCover = clamp(wildMask * farMix * (crestFoam + crestGlow * 0.35) * seaPatch * clamp(uWaterParam6.z, 0.0, 2.0) * clamp(uWaterParam10.w, 0.0, 2.0), 0.0, 1.0);
         }
-        rockCover = clamp((contactFalloff * obst.a * (0.65 + 0.45 * rockBand) + crestPulse * 0.90 + gapTrail + contactCover) * clamp(uWaterParam9.z, 0.0, 2.0) * clamp(uWaterParam10.z, 0.0, 2.0), 0.0, 1.0);
-
-        const mat2 rotSea = mat2(0.5841, 0.8117, -0.8117, 0.5841); // FEAT-T41: 0.947 rad
-        float seaMask = smoothstep(0.54, 0.86, vnoise(rotSea * (hitPos.xz * 0.0085 - wDir * (time * 0.12))));
-        seaCover = clamp(wildMask * farMix * (crestFoam + crestGlow * 0.35) * seaMask * clamp(uWaterParam6.z, 0.0, 2.0) * clamp(uWaterParam10.w, 0.0, 2.0), 0.0, 1.0);
-
-        float totalCover = clamp(max(max(shoreCover, rockCover), seaCover) + reactFoamAmt * smoothstep(0.0, 0.12, waterDepth), 0.0, 1.0);
-        totalFoam = samplePorousFoam(hitPos.xz, time, wDir, totalCover);
+        float foamDensity = clamp(simFoam + seaCover + reactFoamAmt * 0.55, 0.0, 1.0); // FEAT-T52: foamamount applied inside samplePorousFoam
+        totalFoam = samplePorousFoam(hitPos.xz, time, gDir, foamDensity, foot, foamStruct);
     }
-    float edgeAlpha = enRefract ? max(smoothstep(0.0, 0.4, waterDepth), contactOpacity) : 1.0; // FEAT-T39
+    float hitBeach = enMaps ? obst.a : 1.0; // FEAT-T59
+    bool onRockOrSteep = hasScene && (hitBeach < 0.5 || sceneNormalY < 0.35 || (enMaps && reflMap.g < 8.0)); // FEAT-T58 FEAT-T59
+    float edgeAlpha = enRefract ? (onRockOrSteep ? 1.0 : smoothstep(0.0, 0.4, waterDepth)) : 1.0; // FEAT-T39 FEAT-T49 FEAT-T58
     vec3 sharpScene = enRefract ? texture(uSceneColor, baseUv).rgb : floorCol; // FEAT-T39
     vec3 waterSurface = mix(sharpScene, bodyCol, edgeAlpha);
-    vec3 finalCol = min(mix(waterSurface, vec3(0.95, 0.97, 0.99), totalFoam * 0.92), vec3(0.96));
+    float foamSun = (uSunDir.w > 0.5) ? clamp(dot(N, normalize(uSunDir.xyz)) * 0.5 + 0.5, 0.0, 1.0) : 0.7;
+    vec3 foamBase = mix(vec3(0.80, 0.87, 0.94), vec3(0.96, 0.98, 1.0), foamSun) * (0.88 + 0.18 * foamStruct);
+    vec3 foamCol = mix(bodyCol, foamBase, smoothstep(0.10, 0.58, totalFoam));
+    vec3 finalCol = min(mix(waterSurface, foamCol, totalFoam), vec3(0.96));
     if (showMode == 1) // FEAT-T39: Normal (RGB)
         finalCol = N * 0.5 + 0.5;
     else if (showMode == 2) // FEAT-T39: Water depth (grey)
@@ -1025,6 +1042,13 @@ void main()
         float edgeMask = 1.0 - smoothstep(4.0, 22.0, reflMap.g);
         vec3 impCol = mix(vec3(0.10, 0.35, 0.95), vec3(1.0, 0.20, 0.10), clamp(reflMap.b, 0.0, 1.0));
         finalCol = mix(vec3(0.04, 0.08, 0.14), impCol, edgeMask * (0.25 + 0.75 * smoothstep(0.05, 0.4, reflMap.b)));
+    }
+    else if (showMode == 11) // FEAT-T49: Foam density
+        finalCol = vec3(clamp(simFoam, 0.0, 1.0));
+    else if (showMode == 12) // FEAT-T59: Beach mask (white sand, red rock)
+    {
+        float bm = enMaps ? obst.a : 1.0;
+        finalCol = mix(vec3(0.95, 0.12, 0.10), vec3(0.95, 0.95, 0.95), bm);
     }
     else
     {

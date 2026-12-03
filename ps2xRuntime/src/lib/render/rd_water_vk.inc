@@ -2,6 +2,7 @@
 
 bool waterObstaclesLoadForZone(); // FEAT-T32
 bool waterObstaclesSaveForZone(); // FEAT-T32
+static char s_waterFoamStatsBuf[160] = "foam density: measuring..."; // FEAT-T52 FEAT-T54
 
 namespace
 {
@@ -235,6 +236,36 @@ struct RdWaterVkState
     VkImageView reflectView = VK_NULL_HANDLE;
     BufferCopy reflectStaging{};
     bool reflectInit = false;
+
+    // FEAT-T49: 1024x1024 R16F ping-pong motion-born foam density simulation
+    static constexpr uint32_t kFoamSimSize = 1024u;
+    VkImage foamSimImg[2] = {};
+    VkDeviceMemory foamSimMem[2] = {};
+    VkImageView foamSimView[2] = {};
+    bool foamSimInit[2] = {};
+    uint32_t foamSimWriteIdx = 0u;
+    uint32_t foamSimActiveIdx = 0u;
+    bool hasPrevFoamSimTp = false;
+    std::chrono::steady_clock::time_point prevFoamSimTp{};
+    VkDescriptorSetLayout foamSimSetLayout = VK_NULL_HANDLE;
+    VkPipelineLayout foamSimPipeLayout = VK_NULL_HANDLE;
+    VkPipeline foamSimPipeline = VK_NULL_HANDLE;
+    VkDescriptorPool foamSimDescPool = VK_NULL_HANDLE;
+    std::vector<VkDescriptorSet> foamSimSets;
+
+    // FEAT-T52: 128x128 async foam density readback + auto limiter
+    static constexpr uint32_t kFoamReadSize = 128u;
+    VkImage foamReadImg = VK_NULL_HANDLE;
+    VkDeviceMemory foamReadMem = VK_NULL_HANDLE;
+    VkImageView foamReadView = VK_NULL_HANDLE;
+    BufferCopy foamReadStaging{};
+    bool foamReadInit = false;
+    bool foamReadPending = false;
+    uint32_t foamReadWaitFrames = 0u;
+    float foamAutoGain = 1.0f;
+    std::chrono::steady_clock::time_point lastFoamReadTp{};
+    bool hasLastFoamReadTp = false;
+    std::vector<uint8_t> nearShoreMask128;
 
     // FEAT-T19 FEAT-T45: instanced splash droplet billboards (up to 512)
     static constexpr uint32_t kMaxSplash = 512u;
@@ -1370,6 +1401,31 @@ void waterDestroySurfacePass()
     enhDestroyBuffer(s_water.reflectStaging); // FEAT-T44
     destroyImg(s_water.reflectImg, s_water.reflectMem, s_water.reflectView);
     s_water.reflectInit = false;
+    if (s_water.foamSimPipeline != VK_NULL_HANDLE) vkDestroyPipeline(s_vk.device, s_water.foamSimPipeline, nullptr); // FEAT-T49
+    if (s_water.foamSimPipeLayout != VK_NULL_HANDLE) vkDestroyPipelineLayout(s_vk.device, s_water.foamSimPipeLayout, nullptr);
+    if (s_water.foamSimDescPool != VK_NULL_HANDLE) vkDestroyDescriptorPool(s_vk.device, s_water.foamSimDescPool, nullptr);
+    if (s_water.foamSimSetLayout != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(s_vk.device, s_water.foamSimSetLayout, nullptr);
+    s_water.foamSimPipeline = VK_NULL_HANDLE;
+    s_water.foamSimPipeLayout = VK_NULL_HANDLE;
+    s_water.foamSimDescPool = VK_NULL_HANDLE;
+    s_water.foamSimSetLayout = VK_NULL_HANDLE;
+    s_water.foamSimSets.clear();
+    for (int fi = 0; fi < 2; ++fi)
+    {
+        destroyImg(s_water.foamSimImg[fi], s_water.foamSimMem[fi], s_water.foamSimView[fi]);
+        s_water.foamSimInit[fi] = false;
+    }
+    s_water.foamSimWriteIdx = 0u;
+    s_water.foamSimActiveIdx = 0u;
+    s_water.hasPrevFoamSimTp = false;
+    enhDestroyBuffer(s_water.foamReadStaging); // FEAT-T52
+    destroyImg(s_water.foamReadImg, s_water.foamReadMem, s_water.foamReadView);
+    s_water.foamReadInit = false;
+    s_water.foamReadPending = false;
+    s_water.foamReadWaitFrames = 0u;
+    s_water.foamAutoGain = 1.0f;
+    s_water.hasLastFoamReadTp = false;
+    s_water.nearShoreMask128.clear();
     if (s_water.splashPipeline != VK_NULL_HANDLE) vkDestroyPipeline(s_vk.device, s_water.splashPipeline, nullptr); // FEAT-T19
     if (s_water.splashPipeLayout != VK_NULL_HANDLE) vkDestroyPipelineLayout(s_vk.device, s_water.splashPipeLayout, nullptr);
     if (s_water.splashDescPool != VK_NULL_HANDLE) vkDestroyDescriptorPool(s_vk.device, s_water.splashDescPool, nullptr);
@@ -1428,6 +1484,32 @@ uint16_t floatToHalfBits(float f)
     }
     if (exp >= 31) return static_cast<uint16_t>(sign | 0x7BFFu);
     return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10u) | (mant >> 13u));
+}
+
+float halfBitsToFloat(uint16_t h) // FEAT-T52
+{
+    const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16u;
+    const uint32_t exp = (h >> 10u) & 0x1Fu;
+    const uint32_t mant = h & 0x03FFu;
+    uint32_t fBits = 0u;
+    if (exp == 0u)
+    {
+        if (mant == 0u) fBits = sign;
+        else
+        {
+            uint32_t m = mant;
+            int32_t e = -14;
+            while ((m & 0x0400u) == 0u) { m <<= 1u; --e; }
+            fBits = sign | (static_cast<uint32_t>(e + 127) << 23u) | ((m & 0x03FFu) << 13u);
+        }
+    }
+    else if (exp == 31u)
+        fBits = sign | 0x7F800000u | (mant << 13u);
+    else
+        fBits = sign | ((exp + 112u) << 23u) | (mant << 13u);
+    float out = 0.0f;
+    std::memcpy(&out, &fBits, 4u);
+    return out;
 }
 
 struct OceanFftState
@@ -1813,6 +1895,7 @@ struct ObstWorkerState
     std::vector<uint16_t> arrivalBufs[2]; // FEAT-T43
     std::vector<uint16_t> reflectBufs[2]; // FEAT-T44
     std::vector<RdWaterVkState::WaterImpactPoint> impactPts[2]; // FEAT-T45
+    std::vector<uint8_t> nearShoreMask128[2]; // FEAT-T52
     std::mutex bufMtx[2];
     std::atomic<uint32_t> frontIdx{0u};
     std::atomic<uint64_t> readyGen{0u};
@@ -1826,6 +1909,7 @@ void obstWorkerLoop()
     constexpr uint32_t M = RdWaterVkState::kSeabedSize;
     constexpr float kTwoPi = 6.28318530717958647692f;
     std::vector<float> rockMask(static_cast<size_t>(N) * N, 0.0f);
+    std::vector<float> sandOverride(static_cast<size_t>(N) * N, 0.0f); // FEAT-T59: user type 2 sand override
     std::vector<float> calmMask(static_cast<size_t>(N) * N, 0.0f);
     std::vector<float> shapeFoam(static_cast<size_t>(N) * N, 1.0f);
     std::vector<float> energy(static_cast<size_t>(N) * N, 1.0f);
@@ -1861,6 +1945,7 @@ void obstWorkerLoop()
 
         const size_t total = static_cast<size_t>(N) * N;
         rockMask.assign(total, 0.0f);
+        sandOverride.assign(total, 0.0f); // FEAT-T59
         calmMask.assign(total, 0.0f);
         shapeFoam.assign(total, 1.0f);
 
@@ -1920,6 +2005,8 @@ void obstWorkerLoop()
                     const size_t idx = static_cast<size_t>(iz) * N + static_cast<size_t>(ix);
                     if (sh.type == 0)
                         rockMask[idx] = std::max(rockMask[idx], str);
+                    else if (sh.type == 2) // FEAT-T59: force beach sand
+                        sandOverride[idx] = std::max(sandOverride[idx], str);
                     else
                         calmMask[idx] = std::max(calmMask[idx], str);
                     shapeFoam[idx] = std::max(shapeFoam[idx], fm);
@@ -2226,6 +2313,182 @@ void obstWorkerLoop()
             else { aDirX[i] = wx; aDirZ[i] = wz; }
         }
 
+        // 6b. FEAT-T59: smooth BEACH MASK (0 = rock/wall, 1 = sand) from terrain rise/run + component flood fill
+        std::vector<float> beachMaskA(aTotal, 1.0f);
+        if (hasSbMaps)
+        {
+            std::vector<uint8_t> isLandA(aTotal, 0u);
+            std::vector<float> sbA(aTotal, 0.0f);
+            std::vector<float> whA(aTotal, 0.0f);
+            std::vector<int32_t> compId(aTotal, -1);
+            std::vector<uint32_t> compSize;
+            for (uint32_t iz = 0u; iz < A; ++iz)
+            {
+                const uint32_t mz = std::min(static_cast<uint32_t>((static_cast<float>(iz) + 0.5f) * M / A), M - 1u);
+                for (uint32_t ix = 0u; ix < A; ++ix)
+                {
+                    const uint32_t mx = std::min(static_cast<uint32_t>((static_cast<float>(ix) + 0.5f) * M / A), M - 1u);
+                    const size_t aIdx = static_cast<size_t>(iz) * A + ix;
+                    const size_t mIdx = static_cast<size_t>(mz) * M + mx;
+                    sbA[aIdx] = sb[mIdx];
+                    whA[aIdx] = wh[mIdx];
+                    isLandA[aIdx] = (sb[mIdx] >= wh[mIdx] - 0.05f) ? 1u : 0u;
+                }
+            }
+            // Connected components of land cells
+            std::vector<uint32_t> bfsQ;
+            bfsQ.reserve(4096u);
+            uint32_t largestComp = 0u;
+            for (size_t i = 0u; i < aTotal; ++i)
+            {
+                if (!isLandA[i] || compId[i] >= 0)
+                    continue;
+                const int32_t cid = static_cast<int32_t>(compSize.size());
+                compId[i] = cid;
+                bfsQ.clear();
+                bfsQ.push_back(static_cast<uint32_t>(i));
+                size_t qHead = 0u;
+                while (qHead < bfsQ.size())
+                {
+                    const uint32_t cur = bfsQ[qHead++];
+                    const uint32_t cx = cur % A;
+                    const uint32_t cz = cur / A;
+                    const int dxs[4] = {-1, 1, 0, 0};
+                    const int dzs[4] = {0, 0, -1, 1};
+                    for (int k = 0; k < 4; ++k)
+                    {
+                        const int nx = static_cast<int>(cx) + dxs[k];
+                        const int nz = static_cast<int>(cz) + dzs[k];
+                        if (nx < 0 || nx >= static_cast<int>(A) || nz < 0 || nz >= static_cast<int>(A))
+                            continue;
+                        const uint32_t nIdx = static_cast<uint32_t>(nz) * A + static_cast<uint32_t>(nx);
+                        if (isLandA[nIdx] && compId[nIdx] < 0)
+                        {
+                            compId[nIdx] = cid;
+                            bfsQ.push_back(nIdx);
+                        }
+                    }
+                }
+                const uint32_t sz = static_cast<uint32_t>(bfsQ.size());
+                compSize.push_back(sz);
+                largestComp = std::max(largestComp, sz);
+            }
+            const uint32_t minMainComp = std::max(120u, largestComp / 12u);
+
+            // Multi-source BFS from water cells into land to get horizontal run distance & waterline height
+            std::vector<float> landRun(aTotal, 1e6f);
+            std::vector<float> coastWh(aTotal, 0.0f);
+            std::vector<int8_t> coastClass(aTotal, 0); // -1 = rock, +1 = sand, 0 = unclassified
+            bfsQ.clear();
+            for (size_t i = 0u; i < aTotal; ++i)
+            {
+                if (!isLandA[i])
+                {
+                    landRun[i] = 0.0f;
+                    coastWh[i] = whA[i];
+                    bfsQ.push_back(static_cast<uint32_t>(i));
+                }
+            }
+            size_t qHead = 0u;
+            const float cellStep = 0.5f * (adx + adz);
+            while (qHead < bfsQ.size())
+            {
+                const uint32_t cur = bfsQ[qHead++];
+                const uint32_t cx = cur % A;
+                const uint32_t cz = cur / A;
+                const int dxs[4] = {-1, 1, 0, 0};
+                const int dzs[4] = {0, 0, -1, 1};
+                for (int k = 0; k < 4; ++k)
+                {
+                    const int nx = static_cast<int>(cx) + dxs[k];
+                    const int nz = static_cast<int>(cz) + dzs[k];
+                    if (nx < 0 || nx >= static_cast<int>(A) || nz < 0 || nz >= static_cast<int>(A))
+                        continue;
+                    const uint32_t nIdx = static_cast<uint32_t>(nz) * A + static_cast<uint32_t>(nx);
+                    if (!isLandA[nIdx])
+                        continue;
+                    const float stepW = (k < 2) ? adx : adz;
+                    const float nr = landRun[cur] + stepW;
+                    if (nr < landRun[nIdx])
+                    {
+                        landRun[nIdx] = nr;
+                        coastWh[nIdx] = coastWh[cur];
+                        bfsQ.push_back(nIdx);
+                    }
+                }
+            }
+            // Classify coastal band (~10-18 units from waterline) by rise/run slope & component size
+            const float coastBand = std::max(14.0f, cellStep * 2.0f);
+            bfsQ.clear();
+            for (size_t i = 0u; i < aTotal; ++i)
+            {
+                if (!isLandA[i])
+                    continue;
+                const int32_t cid = compId[i];
+                const bool smallBlob = (cid >= 0 && compSize[static_cast<size_t>(cid)] < minMainComp);
+                if (smallBlob)
+                {
+                    coastClass[i] = -1;
+                    bfsQ.push_back(static_cast<uint32_t>(i));
+                    continue;
+                }
+                if (landRun[i] <= coastBand)
+                {
+                    const float rise = std::max(sbA[i] - coastWh[i], 0.0f);
+                    const float run = std::max(landRun[i], cellStep);
+                    const float slope = rise / run;
+                    coastClass[i] = (slope < 0.35f) ? 1 : -1;
+                    bfsQ.push_back(static_cast<uint32_t>(i));
+                }
+            }
+            // Flood-fill coast classification into land interiors/tops and out into shallow water
+            qHead = 0u;
+            while (qHead < bfsQ.size())
+            {
+                const uint32_t cur = bfsQ[qHead++];
+                const uint32_t cx = cur % A;
+                const uint32_t cz = cur / A;
+                const int dxs[4] = {-1, 1, 0, 0};
+                const int dzs[4] = {0, 0, -1, 1};
+                for (int k = 0; k < 4; ++k)
+                {
+                    const int nx = static_cast<int>(cx) + dxs[k];
+                    const int nz = static_cast<int>(cz) + dzs[k];
+                    if (nx < 0 || nx >= static_cast<int>(A) || nz < 0 || nz >= static_cast<int>(A))
+                        continue;
+                    const uint32_t nIdx = static_cast<uint32_t>(nz) * A + static_cast<uint32_t>(nx);
+                    if (coastClass[nIdx] == 0)
+                    {
+                        coastClass[nIdx] = coastClass[cur];
+                        bfsQ.push_back(nIdx);
+                    }
+                }
+            }
+            uint32_t sandCells = 0u, rockCells = 0u;
+            for (uint32_t iz = 0u; iz < A; ++iz)
+            {
+                const uint32_t oz = std::min(static_cast<uint32_t>((static_cast<float>(iz) + 0.5f) * N / A), N - 1u);
+                for (uint32_t ix = 0u; ix < A; ++ix)
+                {
+                    const uint32_t ox = std::min(static_cast<uint32_t>((static_cast<float>(ix) + 0.5f) * N / A), N - 1u);
+                    const size_t aIdx = static_cast<size_t>(iz) * A + ix;
+                    const size_t oIdx = static_cast<size_t>(oz) * N + ox;
+                    float bm = (coastClass[aIdx] >= 0) ? 1.0f : 0.0f;
+                    if (rockMask[oIdx] > 0.25f)
+                        bm = 0.0f;
+                    if (sandOverride[oIdx] > 0.25f)
+                        bm = 1.0f;
+                    beachMaskA[aIdx] = bm;
+                    if (isLandA[aIdx])
+                    {
+                        if (bm >= 0.5f) ++sandCells;
+                        else ++rockCells;
+                    }
+                }
+            }
+            ps2xSafeLog("[water] beach mask: sand cells=%u rock cells=%u\n", sandCells, rockCells);
+        }
+
         // 7. FEAT-T44: obstacle distance, impact, and reflected-wave Eikonal arrival (range ~60-90 units)
         std::vector<uint8_t> isRockObst(aTotal, 0u);
         std::vector<float> obstDist(aTotal, 120.0f);
@@ -2249,25 +2512,8 @@ void obstWorkerLoop()
                 const size_t mIdx = static_cast<size_t>(mz) * M + mx;
                 const size_t oIdx = static_cast<size_t>(oz) * N + ox;
                 const float depth = hasSbMaps ? std::max(wh[mIdx] - sb[mIdx], 0.0f) : 20.0f;
-                const float shD = hasSbMaps ? dist[mIdx] : 1000.0f;
-                bool steepObst = false; // FEAT-T45: detect piercing rocks/walls even near beach (dist <= 20)
-                if (hasSbMaps && depth <= 0.08f)
-                {
-                    float maxNbrD = 0.0f;
-                    const int stepM = std::max(1, static_cast<int>(M / A) * 2);
-                    for (int dzM = -stepM; dzM <= stepM; dzM += stepM)
-                    {
-                        for (int dxM = -stepM; dxM <= stepM; dxM += stepM)
-                        {
-                            const uint32_t nmx = static_cast<uint32_t>(std::clamp(static_cast<int>(mx) + dxM, 0, static_cast<int>(M) - 1));
-                            const uint32_t nmz = static_cast<uint32_t>(std::clamp(static_cast<int>(mz) + dzM, 0, static_cast<int>(M) - 1));
-                            const size_t nmIdx = static_cast<size_t>(nmz) * M + nmx;
-                            maxNbrD = std::max(maxNbrD, wh[nmIdx] - sb[nmIdx]);
-                        }
-                    }
-                    steepObst = (shD > 2.0f) || (maxNbrD > 0.65f);
-                }
-                const bool rockObs = (rockMask[oIdx] > 0.25f) || steepObst;
+                const bool steepObst = hasSbMaps && (depth <= 0.08f) && (beachMaskA[aIdx] < 0.5f); // FEAT-T59: use beach mask instead of water depth
+                const bool rockObs = ((rockMask[oIdx] > 0.25f) || steepObst) && (sandOverride[oIdx] <= 0.25f);
                 if (rockObs)
                 {
                     isRockObst[aIdx] = 1u;
@@ -2384,6 +2630,43 @@ void obstWorkerLoop()
         }
         ps2xSafeLog("[water] reflect map: edge cells=%u impact>0.3 cells=%u maxImpact=%.2f\n",
                     edgeCells, impCells, maxImp); // FEAT-T45
+        uint32_t foamShallowCells = 0u, foamEdgeCells = 0u; // FEAT-T50
+        for (uint32_t iz = 0u; iz < A; ++iz)
+        {
+            const uint32_t mz = std::min(static_cast<uint32_t>((static_cast<float>(iz) + 0.5f) * M / A), M - 1u);
+            for (uint32_t ix = 0u; ix < A; ++ix)
+            {
+                const uint32_t mx = std::min(static_cast<uint32_t>((static_cast<float>(ix) + 0.5f) * M / A), M - 1u);
+                const size_t aIdx = static_cast<size_t>(iz) * A + ix;
+                const size_t mIdx = static_cast<size_t>(mz) * M + mx;
+                const float depth = hasSbMaps ? std::max(wh[mIdx] - sb[mIdx], 0.0f) : 20.0f;
+                const float shD = hasSbMaps ? dist[mIdx] : 1000.0f;
+                if (depth > 0.15f && depth < 11.0f && shD < 95.0f)
+                    ++foamShallowCells;
+                if (obstDist[aIdx] < 16.0f && rImpact[aIdx] > 0.15f)
+                    ++foamEdgeCells;
+            }
+        }
+        ps2xSafeLog("[water] foamSim sources: shallow cells=%u edge cells=%u\n",
+                    foamShallowCells, foamEdgeCells); // FEAT-T50
+        constexpr uint32_t R128 = RdWaterVkState::kFoamReadSize;
+        std::vector<uint8_t> mask128(static_cast<size_t>(R128) * R128, 0u); // FEAT-T52
+        for (uint32_t rz = 0u; rz < R128; ++rz)
+        {
+            const uint32_t az = std::min(static_cast<uint32_t>((static_cast<float>(rz) + 0.5f) * A / R128), A - 1u);
+            const uint32_t mz = std::min(static_cast<uint32_t>((static_cast<float>(rz) + 0.5f) * M / R128), M - 1u);
+            for (uint32_t rx = 0u; rx < R128; ++rx)
+            {
+                const uint32_t ax = std::min(static_cast<uint32_t>((static_cast<float>(rx) + 0.5f) * A / R128), A - 1u);
+                const uint32_t mx = std::min(static_cast<uint32_t>((static_cast<float>(rx) + 0.5f) * M / R128), M - 1u);
+                const size_t aIdx = static_cast<size_t>(az) * A + ax;
+                const size_t mIdx = static_cast<size_t>(mz) * M + mx;
+                const float depth = hasSbMaps ? std::max(wh[mIdx] - sb[mIdx], 0.0f) : 20.0f;
+                const float shD = hasSbMaps ? dist[mIdx] : 1000.0f;
+                if (depth > 0.05f && (shD < 250.0f || obstDist[aIdx] < 250.0f))
+                    mask128[static_cast<size_t>(rz) * R128 + rx] = 1u;
+            }
+        }
         std::make_heap(rHeap.begin(), rHeap.end(), std::greater<FmmNode>{});
         auto solveReflEikonal = [&](uint32_t ix, uint32_t iz, float &outSeed, float &outImp) -> float {
             const size_t idx = static_cast<size_t>(iz) * A + ix;
@@ -2474,6 +2757,7 @@ void obstWorkerLoop()
             if (s_obst.reflectBufs[backIdx].size() != aTotal * 4u)
                 s_obst.reflectBufs[backIdx].assign(aTotal * 4u, 0u);
             s_obst.impactPts[backIdx] = std::move(ptsOut);
+            s_obst.nearShoreMask128[backIdx] = std::move(mask128);
             uint16_t *arrDst = s_obst.arrivalBufs[backIdx].data();
             uint16_t *reflDst = s_obst.reflectBufs[backIdx].data();
             for (size_t i = 0u; i < aTotal; ++i)
@@ -2486,6 +2770,40 @@ void obstWorkerLoop()
                 reflDst[i * 4u + 1u] = floatToHalfBits(std::clamp(obstDist[i], 0.0f, 120.0f));
                 reflDst[i * 4u + 2u] = floatToHalfBits(std::clamp(rImpact[i], 0.0f, 1.0f));
                 reflDst[i * 4u + 3u] = floatToHalfBits(std::clamp(rStrength[i], 0.0f, 1.0f));
+            }
+            std::vector<float> beachMaskN(total, 1.0f); // FEAT-T59: upsample + blur beach mask for uObstEnergy.a
+            for (uint32_t iz = 0u; iz < N; ++iz)
+            {
+                const uint32_t az = std::min(static_cast<uint32_t>((static_cast<float>(iz) + 0.5f) * A / N), A - 1u);
+                for (uint32_t ix = 0u; ix < N; ++ix)
+                {
+                    const uint32_t ax = std::min(static_cast<uint32_t>((static_cast<float>(ix) + 0.5f) * A / N), A - 1u);
+                    const size_t idx = static_cast<size_t>(iz) * N + static_cast<size_t>(ix);
+                    float bm = beachMaskA[static_cast<size_t>(az) * A + ax];
+                    if (rockMask[idx] > 0.25f) bm = 0.0f;
+                    if (sandOverride[idx] > 0.25f) bm = 1.0f;
+                    beachMaskN[idx] = bm;
+                }
+            }
+            collarTmp = beachMaskN;
+            for (int pass = 0; pass < 2; ++pass)
+            {
+                for (uint32_t iz = 0u; iz < N; ++iz)
+                {
+                    const uint32_t z0 = (iz > 0u) ? (iz - 1u) : 0u;
+                    const uint32_t z1 = std::min(iz + 1u, N - 1u);
+                    for (uint32_t ix = 0u; ix < N; ++ix)
+                    {
+                        const uint32_t x0 = (ix > 0u) ? (ix - 1u) : 0u;
+                        const uint32_t x1 = std::min(ix + 1u, N - 1u);
+                        const float s =
+                            beachMaskN[static_cast<size_t>(z0) * N + x0] + beachMaskN[static_cast<size_t>(z0) * N + ix] + beachMaskN[static_cast<size_t>(z0) * N + x1] +
+                            beachMaskN[static_cast<size_t>(iz) * N + x0] + beachMaskN[static_cast<size_t>(iz) * N + ix] + beachMaskN[static_cast<size_t>(iz) * N + x1] +
+                            beachMaskN[static_cast<size_t>(z1) * N + x0] + beachMaskN[static_cast<size_t>(z1) * N + ix] + beachMaskN[static_cast<size_t>(z1) * N + x1];
+                        collarTmp[static_cast<size_t>(iz) * N + ix] = s * (1.0f / 9.0f);
+                    }
+                }
+                beachMaskN.swap(collarTmp);
             }
             uint16_t *dst = s_obst.bufs[backIdx].data();
             for (int iz = 0; iz < static_cast<int>(N); ++iz)
@@ -2503,7 +2821,7 @@ void obstWorkerLoop()
                     dst[idx * 4u + 0u] = floatToHalfBits(energy[idx]);
                     dst[idx * 4u + 1u] = floatToHalfBits(std::clamp(collar[idx] * (1.0f - rockMask[idx] * 0.6f) * 1.4f, 0.0f, 1.0f));
                     dst[idx * 4u + 2u] = floatToHalfBits(facing);
-                    dst[idx * 4u + 3u] = floatToHalfBits(shapeFoam[idx]);
+                    dst[idx * 4u + 3u] = floatToHalfBits(std::clamp(beachMaskN[idx], 0.0f, 1.0f)); // FEAT-T59: beachMask in uObstEnergy.a
                 }
             }
         }
@@ -2586,6 +2904,7 @@ void obstEnsureAndUpload(const RdEnhanceSettings &s)
         if (s_water.impactPts.capacity() < 256u)
             s_water.impactPts.reserve(256u);
         s_water.impactPts.assign(s_obst.impactPts[fi].begin(), s_obst.impactPts[fi].end());
+        s_water.nearShoreMask128 = s_obst.nearShoreMask128[fi]; // FEAT-T52
     }
     if (!s_water.obstInit || !s_water.arrivalInit || !s_water.reflectInit)
         upload = true;
@@ -2701,7 +3020,7 @@ bool waterEnsureSurfacePass(bool useMsaa) // FEAT-WATER2
     const VkDescriptorSetLayoutBinding foamB[2] = {
         {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
         {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
-    const VkDescriptorSetLayoutBinding surfB[19] = {
+    const VkDescriptorSetLayoutBinding surfB[20] = {
         {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}, // FEAT-T34
         {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
         {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
@@ -2720,7 +3039,8 @@ bool waterEnsureSurfacePass(bool useMsaa) // FEAT-WATER2
         {15, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}, // FEAT-T35 uDetailNorm
         {16, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}, // FEAT-T35 uFoamTex
         {17, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}, // FEAT-T43 uArrivalMap
-        {18, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}}; // FEAT-T44 uReflectMap
+        {18, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}, // FEAT-T44 uReflectMap
+        {19, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}}; // FEAT-T49 uFoamSim
 
     auto makeLayout = [&](const VkDescriptorSetLayoutBinding *b, uint32_t count,
                           VkDescriptorSetLayout &sl, VkPipelineLayout &pl) {
@@ -2736,12 +3056,12 @@ bool waterEnsureSurfacePass(bool useMsaa) // FEAT-WATER2
     };
     if (!makeLayout(dcopyB, 1u, s_water.dcopySetLayout, s_water.dcopyPipeLayout) ||
         !makeLayout(foamB, 2u, s_water.foamSetLayout, s_water.foamPipeLayout) ||
-        !makeLayout(surfB, 19u, s_water.surfSetLayout, s_water.surfPipeLayout))
+        !makeLayout(surfB, 20u, s_water.surfSetLayout, s_water.surfPipeLayout))
         return failInit("surf descriptor/pipeline layouts");
 
     const VkDescriptorPoolSize poolSizes[2] = {
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2u * s_vk.framesInFlight},
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 20u * s_vk.framesInFlight}};
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 21u * s_vk.framesInFlight}};
     VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     dpci.maxSets = 3u * s_vk.framesInFlight;
     dpci.poolSizeCount = 2;
@@ -2972,6 +3292,67 @@ bool waterEnsureSurfacePass(bool useMsaa) // FEAT-WATER2
             return failInit("reflect arrival texture/staging"); // FEAT-T44
         std::memset(s_water.reflectStaging.mapped, 0, static_cast<size_t>(arrBytes));
         s_water.reflectInit = false;
+    }
+    // FEAT-T49: 1024x1024 R16F ping-pong foam density resources
+    for (int fi = 0; fi < 2; ++fi)
+    {
+        if (!createImageAndView(RdWaterVkState::kFoamSimSize, RdWaterVkState::kFoamSimSize,
+                                VK_FORMAT_R16_SFLOAT, VK_SAMPLE_COUNT_1_BIT,
+                                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                                VK_IMAGE_ASPECT_COLOR_BIT, s_water.foamSimImg[fi], s_water.foamSimMem[fi], s_water.foamSimView[fi]))
+            return failInit("foamSim images");
+        s_water.foamSimInit[fi] = false;
+    }
+    {
+        const VkDescriptorSetLayoutBinding fb[8] = {
+            {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            {3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            {4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            {5, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            {6, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            {7, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
+        const VkDescriptorSetLayoutCreateInfo fdci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 8, fb};
+        if (vkCreateDescriptorSetLayout(s_vk.device, &fdci, nullptr, &s_water.foamSimSetLayout) != VK_SUCCESS)
+            return failInit("foamSim set layout");
+        const VkPushConstantRange fpcr{VK_SHADER_STAGE_FRAGMENT_BIT, 0, 96u};
+        const VkPipelineLayoutCreateInfo fpci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &s_water.foamSimSetLayout, 1, &fpcr};
+        if (vkCreatePipelineLayout(s_vk.device, &fpci, nullptr, &s_water.foamSimPipeLayout) != VK_SUCCESS)
+            return failInit("foamSim pipeline layout");
+        const VkDescriptorPoolSize fps{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8u * s_vk.framesInFlight};
+        const VkDescriptorPoolCreateInfo fdpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, s_vk.framesInFlight, 1, &fps};
+        if (vkCreateDescriptorPool(s_vk.device, &fdpci, nullptr, &s_water.foamSimDescPool) != VK_SUCCESS)
+            return failInit("foamSim descriptor pool");
+        s_water.foamSimSets.assign(s_vk.framesInFlight, VK_NULL_HANDLE);
+        for (uint32_t f = 0; f < s_vk.framesInFlight; ++f)
+        {
+            VkDescriptorSetAllocateInfo fdsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+            fdsai.descriptorPool = s_water.foamSimDescPool;
+            fdsai.descriptorSetCount = 1u;
+            fdsai.pSetLayouts = &s_water.foamSimSetLayout;
+            if (vkAllocateDescriptorSets(s_vk.device, &fdsai, &s_water.foamSimSets[f]) != VK_SUCCESS)
+                return failInit("foamSim descriptor sets");
+        }
+        const VkShaderModule fFullVert = createShaderModuleFromFile(shaderDir / "fx_full.vert.spv");
+        const VkShaderModule fFrag = createShaderModuleFromFile(shaderDir / "water_foamsim.frag.spv");
+        bool fOk = (fFullVert != VK_NULL_HANDLE && fFrag != VK_NULL_HANDLE) &&
+                   buildPipe(fFullVert, fFrag, s_water.foamSimPipeLayout, VK_FORMAT_R16_SFLOAT, VK_FORMAT_UNDEFINED,
+                             VK_SAMPLE_COUNT_1_BIT, false, 0, s_water.foamSimPipeline);
+        if (fFullVert != VK_NULL_HANDLE) vkDestroyShaderModule(s_vk.device, fFullVert, nullptr);
+        if (fFrag != VK_NULL_HANDLE) vkDestroyShaderModule(s_vk.device, fFrag, nullptr);
+        if (!fOk)
+            return failInit("foamSim pipeline");
+        const VkDeviceSize readBytes = static_cast<VkDeviceSize>(RdWaterVkState::kFoamReadSize) * RdWaterVkState::kFoamReadSize * sizeof(uint16_t);
+        if (!createImageAndView(RdWaterVkState::kFoamReadSize, RdWaterVkState::kFoamReadSize,
+                                VK_FORMAT_R16_SFLOAT, VK_SAMPLE_COUNT_1_BIT,
+                                VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                                VK_IMAGE_ASPECT_COLOR_BIT, s_water.foamReadImg, s_water.foamReadMem, s_water.foamReadView) ||
+            !createHostBuffer(readBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, s_water.foamReadStaging) ||
+            !s_water.foamReadStaging.mapped || s_water.foamReadStaging.buffer == VK_NULL_HANDLE)
+            return failInit("foamRead image/staging"); // FEAT-T52
+        s_water.foamReadInit = false;
+        ps2xSafeLog("[water] foamSim ok\n");
     }
     { // FEAT-T19: instanced splash droplet billboards
         const VkDescriptorSetLayoutBinding sb{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr};
@@ -3632,7 +4013,7 @@ void waterTexGenWorker()
         for (uint32_t m = 0u; m < M; ++m)
         {
             const uint32_t dim = std::max(1u, S >> m);
-            totalBytes += static_cast<size_t>(dim) * dim;
+            totalBytes += static_cast<size_t>(dim) * dim * 2u; // FEAT-T55: RG8 (R=equalized coverage, G=porous Worley structure)
         }
         std::vector<uint8_t> out(totalBytes, 0u);
         const float invS = 1.0f / static_cast<float>(S);
@@ -3655,11 +4036,35 @@ void waterTexGenWorker()
                 const float laceC = std::clamp(1.0f - eC * 5.0f, 0.0f, 1.0f);
                 const float laceD = std::clamp(1.0f - eD * 4.5f, 0.0f, 1.0f);
                 const float val = std::clamp(clump * 0.40f + poresB * 0.25f + poresC * 0.20f + laceC * 0.32f + laceD * 0.22f, 0.0f, 1.0f);
-                out[static_cast<size_t>(y) * S + x] = static_cast<uint8_t>(std::round(val * 255.0f));
+
+                // FEAT-T55: G channel = porous structure (Worley cell borders F2-F1 + round holes)
+                const float holeB = std::clamp((dB - 0.18f) * 3.5f, 0.0f, 1.0f);
+                const float holeC = std::clamp((dC - 0.16f) * 3.2f, 0.0f, 1.0f);
+                const float rim = std::clamp(laceC * 0.62f + laceD * 0.48f, 0.0f, 1.0f);
+                const float structVal = std::clamp(rim * 0.72f + (holeB * 0.55f + holeC * 0.45f) * 0.55f, 0.0f, 1.0f);
+
+                const size_t idx2 = (static_cast<size_t>(y) * S + x) * 2u;
+                out[idx2 + 0u] = static_cast<uint8_t>(std::round(val * 255.0f));
+                out[idx2 + 1u] = static_cast<uint8_t>(std::round(structVal * 255.0f));
             }
         }
+        // FEAT-T52: histogram-equalise mip 0 R channel so values are uniformly distributed 0..1
+        uint32_t hist[256] = {};
+        const size_t nPix = static_cast<size_t>(S) * S;
+        for (size_t i = 0; i < nPix; ++i)
+            ++hist[out[i * 2u + 0u]];
+        uint32_t cdf[256] = {};
+        uint32_t runSum = 0u;
+        for (int b = 0; b < 256; ++b)
+        {
+            runSum += hist[b];
+            cdf[b] = runSum;
+        }
+        const float invPix = 255.0f / static_cast<float>(nPix);
+        for (size_t i = 0; i < nPix; ++i)
+            out[i * 2u + 0u] = static_cast<uint8_t>(std::clamp(std::round(static_cast<float>(cdf[out[i * 2u + 0u]]) * invPix), 0.0f, 255.0f));
         size_t prevOff = 0;
-        size_t curOff = static_cast<size_t>(S) * S;
+        size_t curOff = static_cast<size_t>(S) * S * 2u;
         for (uint32_t m = 1u; m < M; ++m)
         {
             const uint32_t pw = std::max(1u, S >> (m - 1u));
@@ -3674,12 +4079,16 @@ void waterTexGenWorker()
                 for (uint32_t x = 0u; x < cw; ++x)
                 {
                     const uint32_t x0 = std::min(pw - 1u, x * 2u), x1 = std::min(pw - 1u, x * 2u + 1u);
-                    const uint32_t sum = src[y0 * pw + x0] + src[y0 * pw + x1] + src[y1 * pw + x0] + src[y1 * pw + x1];
-                    dst[y * cw + x] = static_cast<uint8_t>((sum + 2u) >> 2u);
+                    for (uint32_t c = 0u; c < 2u; ++c)
+                    {
+                        const uint32_t sum = src[(y0 * pw + x0) * 2u + c] + src[(y0 * pw + x1) * 2u + c] +
+                                             src[(y1 * pw + x0) * 2u + c] + src[(y1 * pw + x1) * 2u + c];
+                        dst[(y * cw + x) * 2u + c] = static_cast<uint8_t>((sum + 2u) >> 2u);
+                    }
                 }
             }
             prevOff = curOff;
-            curOff += static_cast<size_t>(cw) * ch;
+            curOff += static_cast<size_t>(cw) * ch * 2u;
         }
         std::lock_guard<std::mutex> lk(s_waterTexGen.mtx);
         s_waterTexGen.foamBytes = std::move(out);
@@ -3730,8 +4139,8 @@ bool waterEnsureDetailAndFoamTex() // FEAT-T35
 
     if (!ensureMipImg(RdWaterVkState::kDetailSize, RdWaterVkState::kDetailMips, VK_FORMAT_R8G8B8A8_UNORM,
                       s_water.detailImg, s_water.detailMem, s_water.detailView) ||
-        !ensureMipImg(RdWaterVkState::kFoamTexSize, RdWaterVkState::kFoamTexMips, VK_FORMAT_R8_UNORM,
-                      s_water.foamTexImg, s_water.foamTexMem, s_water.foamTexView))
+        !ensureMipImg(RdWaterVkState::kFoamTexSize, RdWaterVkState::kFoamTexMips, VK_FORMAT_R8G8_UNORM,
+                      s_water.foamTexImg, s_water.foamTexMem, s_water.foamTexView)) // FEAT-T55
         return false;
 
     if (!s_waterTexGen.started.exchange(true, std::memory_order_acq_rel))
@@ -3811,7 +4220,7 @@ bool waterEnsureDetailAndFoamTex() // FEAT-T35
         };
         if (!s_water.detailUploaded && uploadMips(s_water.detailImg, RdWaterVkState::kDetailSize, RdWaterVkState::kDetailMips, 4u, dBytes))
             s_water.detailUploaded = true;
-        if (!s_water.foamTexUploaded && uploadMips(s_water.foamTexImg, RdWaterVkState::kFoamTexSize, RdWaterVkState::kFoamTexMips, 1u, fBytes))
+        if (!s_water.foamTexUploaded && uploadMips(s_water.foamTexImg, RdWaterVkState::kFoamTexSize, RdWaterVkState::kFoamTexMips, 2u, fBytes)) // FEAT-T55
             s_water.foamTexUploaded = true;
     }
     return true;
@@ -4229,11 +4638,11 @@ void waterDraw(const RdEnhanceFrame &frame, bool useMsaa) // FEAT-WATER2
     su.waterExtra[0] = timeSec;
     su.waterExtra[1] = (settings.water.foam && s_water.foamVertexCount > 0u) ? 1.0f : 0.0f;
     su.waterExtra[2] = debugShore ? 1.0f : 0.0f; // FEAT-WATER3b
-    su.waterExtra[3] = settings.water.foamwidth; // FEAT-WATER3c
-    su.waterParam2[0] = settings.water.foamamount; // FEAT-WATER3
+    su.waterExtra[3] = std::clamp(settings.foam.patch, 0.3f, 4.0f); // FEAT-WATER3c FEAT-T57
+    su.waterParam2[0] = std::clamp(settings.foam.coverage, 0.2f, 3.0f); // FEAT-WATER3 FEAT-T57
     su.waterParam2[1] = settings.water.runup;
     su.waterParam2[2] = settings.water.rhythm;
-    su.waterParam2[3] = settings.water.wet;
+    su.waterParam2[3] = std::clamp(settings.water.wet, 0.0f, 1.0f) * std::clamp(settings.water.wetsand, 0.0f, 2.0f); // FEAT-T58
     su.waterParam3[0] = settings.water.caustics; // FEAT-WATER4
     su.waterParam3[1] = settings.water.reflect;
     su.waterParam3[2] = settings.water.wild; // FEAT-WATER4c
@@ -4254,20 +4663,20 @@ void waterDraw(const RdEnhanceFrame &frame, bool useMsaa) // FEAT-WATER2
     su.waterParam8[0] = settings.water.winddir * (6.28318530717958647692f / 360.0f); // FEAT-T28 FEAT-T29
     su.waterParam8[1] = std::clamp(settings.water.farheight, 0.0f, 3.0f); // FEAT-T29
     su.waterParam8[2] = std::clamp(settings.water.net, 0.0f, 2.0f); // FEAT-T33
-    su.waterParam8[3] = std::clamp(settings.water.contact, 0.0f, 2.0f); // FEAT-T34
+    su.waterParam8[3] = std::clamp(settings.foam.holes, 0.0f, 1.0f); // FEAT-T34 FEAT-T57
     su.waterParam9[0] = std::max(settings.water.shorebend, 10.0f); // FEAT-T30
     su.waterParam9[1] = std::clamp(settings.water.shorewaves, 0.0f, 2.0f); // FEAT-T30
-    su.waterParam9[2] = std::clamp(settings.water.obstfoam, 0.0f, 2.0f); // FEAT-T30
+    su.waterParam9[2] = std::clamp(settings.foam.opacity, 0.0f, 1.0f); // FEAT-T30 FEAT-T57
     const int waterQuality = std::clamp(settings.water.quality, 0, 2); // FEAT-T34
     su.waterParam9[3] = static_cast<float>(waterQuality);
     su.waterParam10[0] = std::clamp(settings.water.detail, 0.0f, 2.0f); // FEAT-T35
     su.waterParam10[1] = std::clamp(settings.water.shorefoam, 0.0f, 2.0f); // FEAT-T35
     su.waterParam10[2] = std::clamp(settings.water.rockfoam, 0.0f, 2.0f); // FEAT-T35
-    su.waterParam10[3] = std::clamp(settings.water.seafoam, 0.0f, 2.0f); // FEAT-T35
+    su.waterParam10[3] = std::clamp(settings.foam.sea, 0.0f, 2.0f); // FEAT-T35 FEAT-T57
     su.waterParam11[0] = std::clamp(settings.water.spread, 0.0f, 2.0f); // FEAT-T37
     su.waterParam11[1] = std::clamp(settings.water.groups, 0.0f, 2.0f); // FEAT-T37
     su.waterParam11[2] = static_cast<float>(ps2xWaterDebugMask() & 0x1FFFFu); // FEAT-T39
-    su.waterParam11[3] = static_cast<float>(std::clamp(ps2xWaterDebugShowMode(), 0, 10)); // FEAT-T39 FEAT-T43 FEAT-T44 FEAT-T45
+    su.waterParam11[3] = static_cast<float>(std::clamp(ps2xWaterDebugShowMode(), 0, 12)); // FEAT-T39 FEAT-T43 FEAT-T44 FEAT-T45 FEAT-T49 FEAT-T59
     su.waterParam12[0] = std::clamp(settings.water.twotone, 0.0f, 1.0f); // FEAT-T40
     su.waterParam12[1] = std::clamp(settings.water.shorespeed, 0.0f, 3.0f); // FEAT-T43
     su.waterParam12[2] = static_cast<float>(std::clamp(settings.water.mode, 0, 1)); // FEAT-T43
@@ -4547,6 +4956,182 @@ void waterDraw(const RdEnhanceFrame &frame, bool useMsaa) // FEAT-WATER2
     su.waterParam4[1] = s_water.rippleOriginZ;
     su.waterParam4[2] = std::max(reactAmt, rainAmt * 0.65f); // FEAT-T12
     su.waterParam4[3] = std::clamp(settings.water.reactfoam, 0.0f, 2.0f);
+
+    // FEAT-T49: 1024x1024 R16F ping-pong foam density simulation (1 pass/frame)
+    for (int fi = 0; fi < 2; ++fi)
+    {
+        if (!s_water.foamSimInit[fi] && s_water.foamSimImg[fi] != VK_NULL_HANDLE)
+        {
+            imageBarrier(s_vk.cmd, s_water.foamSimImg[fi], VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                         VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+                         VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                         VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            const VkClearColorValue zero{};
+            const VkImageSubresourceRange sub{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            vkCmdClearColorImage(s_vk.cmd, s_water.foamSimImg[fi], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &sub);
+            imageBarrier(s_vk.cmd, s_water.foamSimImg[fi], VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                         VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            s_water.foamSimInit[fi] = true;
+        }
+    }
+    if (settings.water.on && s_water.foamSimPipeline != VK_NULL_HANDLE &&
+        s_vk.curFrame < s_water.foamSimSets.size() && s_water.foamSimSets[s_vk.curFrame] != VK_NULL_HANDLE &&
+        s_water.foamSimView[0] != VK_NULL_HANDLE && s_water.foamSimView[1] != VK_NULL_HANDLE &&
+        s_water.seabedView != VK_NULL_HANDLE && s_water.waterHeightView != VK_NULL_HANDLE &&
+        s_water.shoreView != VK_NULL_HANDLE && s_water.arrivalView != VK_NULL_HANDLE &&
+        s_water.reflectView != VK_NULL_HANDLE && s_water.rippleView[activeRippleIdx] != VK_NULL_HANDLE &&
+        s_water.obstView != VK_NULL_HANDLE && s_water.obstSampler != VK_NULL_HANDLE)
+    {
+        const auto nowFsTp = std::chrono::steady_clock::now();
+        float fDt = s_water.hasPrevFoamSimTp ? std::chrono::duration<float>(nowFsTp - s_water.prevFoamSimTp).count() : (1.0f / 60.0f);
+        s_water.prevFoamSimTp = nowFsTp;
+        s_water.hasPrevFoamSimTp = true;
+        fDt = std::clamp(fDt, 1e-4f, 0.05f);
+
+        const uint32_t fRead = 1u - s_water.foamSimWriteIdx;
+        const uint32_t fWrite = s_water.foamSimWriteIdx;
+        const VkDescriptorSet fSet = s_water.foamSimSets[s_vk.curFrame];
+        const VkDescriptorImageInfo prevFmImg{linear, s_water.foamSimView[fRead], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        const VkDescriptorImageInfo sbFmImg{nearest, s_water.seabedView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        const VkDescriptorImageInfo whFmImg{nearest, s_water.waterHeightView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        const VkDescriptorImageInfo shFmImg{nearest, s_water.shoreView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        const VkDescriptorImageInfo arrFmImg{linear, s_water.arrivalView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        const VkDescriptorImageInfo reflFmImg{linear, s_water.reflectView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        const VkDescriptorImageInfo ripFmImg{linear, s_water.rippleView[activeRippleIdx], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        const VkDescriptorImageInfo obFmImg{s_water.obstSampler, s_water.obstView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        const VkWriteDescriptorSet fw[8] = {
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, fSet, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &prevFmImg, nullptr, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, fSet, 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &sbFmImg, nullptr, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, fSet, 2, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &whFmImg, nullptr, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, fSet, 3, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &shFmImg, nullptr, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, fSet, 4, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &arrFmImg, nullptr, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, fSet, 5, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &reflFmImg, nullptr, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, fSet, 6, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ripFmImg, nullptr, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, fSet, 7, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &obFmImg, nullptr, nullptr}};
+        vkUpdateDescriptorSets(s_vk.device, 8, fw, 0, nullptr);
+
+        imageBarrier(s_vk.cmd, s_water.foamSimImg[fWrite], VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                     VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0,
+                     VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        VkRenderingAttachmentInfo fAtt{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        fAtt.imageView = s_water.foamSimView[fWrite];
+        fAtt.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        fAtt.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        fAtt.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        VkRenderingInfo fRi{VK_STRUCTURE_TYPE_RENDERING_INFO};
+        fRi.renderArea = {{0, 0}, {RdWaterVkState::kFoamSimSize, RdWaterVkState::kFoamSimSize}};
+        fRi.layerCount = 1;
+        fRi.colorAttachmentCount = 1;
+        fRi.pColorAttachments = &fAtt;
+        vkCmdBeginRendering(s_vk.cmd, &fRi);
+        vkCmdBindPipeline(s_vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_water.foamSimPipeline);
+        vkCmdBindDescriptorSets(s_vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_water.foamSimPipeLayout, 0, 1, &fSet, 0, nullptr);
+        const VkViewport fVp{0.0f, 0.0f, static_cast<float>(RdWaterVkState::kFoamSimSize), static_cast<float>(RdWaterVkState::kFoamSimSize), 0.0f, 1.0f};
+        const VkRect2D fSc{{0, 0}, {RdWaterVkState::kFoamSimSize, RdWaterVkState::kFoamSimSize}};
+        vkCmdSetViewport(s_vk.cmd, 0, 1, &fVp);
+        vkCmdSetScissor(s_vk.cmd, 0, 1, &fSc);
+        const float fPush[24] = {
+            s_water.seabedMinX, s_water.seabedMinZ, s_water.seabedSpanX, s_water.seabedSpanZ,
+            fDt, timeSec, std::clamp(settings.water.shorespeed, 0.05f, 3.0f), std::max(settings.water.rhythm, 0.5f),
+            std::clamp(settings.foam.sandamount, 0.0f, 8.0f), std::clamp(settings.foam.sandwidth, 1.0f, 20.0f),
+            std::clamp(settings.foam.sandlife, 0.5f, 15.0f), std::max(settings.water.runup, 0.0f),
+            std::clamp(settings.foam.rockamount, 0.0f, 8.0f), std::clamp(settings.foam.rockreach, 2.0f, 30.0f),
+            std::clamp(settings.foam.rocklife, 0.5f, 15.0f), std::clamp(settings.water.backwash, 0.0f, 1.0f),
+            settings.foam.test ? 1.0f : 0.0f, std::clamp(settings.water.shorewaves, 0.0f, 2.0f),
+            su.waterParam8[0], static_cast<float>(std::clamp(settings.water.mode, 0, 1)),
+            s_water.rippleOriginX, s_water.rippleOriginZ, su.waterParam4[2], su.waterParam4[3]}; // FEAT-T57
+        static_assert(sizeof(fPush) == 96u, "FoamPush size must match 96-byte push constant range"); // FEAT-T57
+        vkCmdPushConstants(s_vk.cmd, s_water.foamSimPipeLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(fPush), fPush);
+        vkCmdDraw(s_vk.cmd, 3, 1, 0, 0);
+        vkCmdEndRendering(s_vk.cmd);
+        imageBarrier(s_vk.cmd, s_water.foamSimImg[fWrite], VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                     VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                     VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+                     VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        s_water.foamSimActiveIdx = fWrite;
+        s_water.foamSimWriteIdx = 1u - s_water.foamSimWriteIdx;
+
+        // FEAT-T52: async 128x128 foam density readback every 5s + auto limiter
+        if (s_water.foamReadPending)
+        {
+            if (s_water.foamReadWaitFrames > 0u)
+                --s_water.foamReadWaitFrames;
+            else if (s_water.foamReadStaging.mapped)
+            {
+                const uint16_t *rPtr = static_cast<const uint16_t *>(s_water.foamReadStaging.mapped);
+                constexpr size_t nR = static_cast<size_t>(RdWaterVkState::kFoamReadSize) * RdWaterVkState::kFoamReadSize;
+                const bool useMask = (s_water.nearShoreMask128.size() == nR);
+                uint32_t totalCells = 0u, c10 = 0u, c30 = 0u, c60 = 0u;
+                float maxD = 0.0f;
+                for (size_t i = 0u; i < nR; ++i)
+                {
+                    if (useMask && s_water.nearShoreMask128[i] == 0u)
+                        continue;
+                    const float d = halfBitsToFloat(rPtr[i]);
+                    ++totalCells;
+                    if (d > 0.10f) ++c10;
+                    if (d > 0.30f) ++c30;
+                    if (d > 0.60f) ++c60;
+                    if (d > maxD) maxD = d;
+                }
+                if (totalCells > 0u)
+                {
+                    const float invC = 100.0f / static_cast<float>(totalCells);
+                    const float p10 = static_cast<float>(c10) * invC;
+                    const float p30 = static_cast<float>(c30) * invC;
+                    const float p60 = static_cast<float>(c60) * invC;
+                    s_water.foamAutoGain = 1.0f; // FEAT-T56: fixed gain 1 (auto limiter removed)
+                    ps2xSafeLog("[water] foam density cells>0.1=%.1f%% >0.3=%.1f%% >0.6=%.1f%% max=%.2f gain=%.2f\n",
+                                p10, p30, p60, maxD, s_water.foamAutoGain);
+                    std::snprintf(s_waterFoamStatsBuf, sizeof(s_waterFoamStatsBuf), // FEAT-T54
+                                  "foam density >0.1=%.1f%% >0.3=%.1f%% >0.6=%.1f%% max=%.2f gain=%.2f",
+                                  p10, p30, p60, maxD, s_water.foamAutoGain);
+                }
+                s_water.foamReadPending = false;
+            }
+        }
+        const float sinceRead = s_water.hasLastFoamReadTp ? std::chrono::duration<float>(nowFsTp - s_water.lastFoamReadTp).count() : 5.0f;
+        if (!s_water.foamReadPending && sinceRead >= 5.0f && s_water.foamReadImg != VK_NULL_HANDLE && s_water.foamReadStaging.buffer != VK_NULL_HANDLE)
+        {
+            s_water.lastFoamReadTp = nowFsTp;
+            s_water.hasLastFoamReadTp = true;
+            imageBarrier(s_vk.cmd, s_water.foamSimImg[fWrite], VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+                         VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
+                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+            imageBarrier(s_vk.cmd, s_water.foamReadImg, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                         s_water.foamReadInit ? VK_PIPELINE_STAGE_2_TRANSFER_BIT : VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+                         VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                         s_water.foamReadInit ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED,
+                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            VkImageBlit blit{};
+            blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            blit.srcOffsets[1] = {static_cast<int32_t>(RdWaterVkState::kFoamSimSize), static_cast<int32_t>(RdWaterVkState::kFoamSimSize), 1};
+            blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            blit.dstOffsets[1] = {static_cast<int32_t>(RdWaterVkState::kFoamReadSize), static_cast<int32_t>(RdWaterVkState::kFoamReadSize), 1};
+            vkCmdBlitImage(s_vk.cmd, s_water.foamSimImg[fWrite], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                           s_water.foamReadImg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
+            imageBarrier(s_vk.cmd, s_water.foamReadImg, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                         VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                         VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
+                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+            VkBufferImageCopy rCopy{};
+            rCopy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            rCopy.imageExtent = {RdWaterVkState::kFoamReadSize, RdWaterVkState::kFoamReadSize, 1u};
+            vkCmdCopyImageToBuffer(s_vk.cmd, s_water.foamReadImg, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                   s_water.foamReadStaging.buffer, 1, &rCopy);
+            imageBarrier(s_vk.cmd, s_water.foamSimImg[fWrite], VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                         VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
+                         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+                         VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            s_water.foamReadInit = true;
+            s_water.foamReadPending = true;
+            s_water.foamReadWaitFrames = std::max(2u, s_vk.framesInFlight + 1u); // FEAT-T55: >= 2 frames old
+        }
+    }
     if (s_vk.curFrame < s_water.surfUbos.size() && s_water.surfUbos[s_vk.curFrame].mapped) // FEAT-T26
         std::memcpy(s_water.surfUbos[s_vk.curFrame].mapped, &su, sizeof(su));
     else
@@ -4563,7 +5148,8 @@ void waterDraw(const RdEnhanceFrame &frame, bool useMsaa) // FEAT-WATER2
         s_water.oceanView[2] == VK_NULL_HANDLE || s_water.coastTravelView == VK_NULL_HANDLE ||
         s_water.obstView == VK_NULL_HANDLE || s_water.obstSampler == VK_NULL_HANDLE ||
         s_water.detailView == VK_NULL_HANDLE || s_water.foamTexView == VK_NULL_HANDLE ||
-        s_water.arrivalView == VK_NULL_HANDLE || s_water.reflectView == VK_NULL_HANDLE) // FEAT-T26 FEAT-T30 FEAT-T35 FEAT-T43 FEAT-T44
+        s_water.arrivalView == VK_NULL_HANDLE || s_water.reflectView == VK_NULL_HANDLE ||
+        s_water.foamSimView[s_water.foamSimActiveIdx] == VK_NULL_HANDLE) // FEAT-T26 FEAT-T30 FEAT-T35 FEAT-T43 FEAT-T44 FEAT-T49
         return;
 
     const bool anisoDevEnabled = ps2xSdlVkSamplerAnisotropy(); // FEAT-WATER4c
@@ -4614,7 +5200,8 @@ void waterDraw(const RdEnhanceFrame &frame, bool useMsaa) // FEAT-WATER2
     const VkDescriptorImageInfo ftImg{sparkleSampler, s_water.foamTexView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}; // FEAT-T35
     const VkDescriptorImageInfo arrImg{linear, s_water.arrivalView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}; // FEAT-T43
     const VkDescriptorImageInfo reflMapImg{linear, s_water.reflectView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}; // FEAT-T44
-    VkWriteDescriptorSet sw[19]{};
+    const VkDescriptorImageInfo foamSimImgInfo{linear, s_water.foamSimView[s_water.foamSimActiveIdx], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}; // FEAT-T49
+    VkWriteDescriptorSet sw[20]{};
     sw[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s_water.surfSets[s_vk.curFrame], 0, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &surfUboInfo, nullptr};
     sw[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s_water.surfSets[s_vk.curFrame], 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &scColImg, nullptr, nullptr};
     sw[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s_water.surfSets[s_vk.curFrame], 2, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &scDepImg, nullptr, nullptr};
@@ -4634,7 +5221,8 @@ void waterDraw(const RdEnhanceFrame &frame, bool useMsaa) // FEAT-WATER2
     sw[16] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s_water.surfSets[s_vk.curFrame], 16, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ftImg, nullptr, nullptr};
     sw[17] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s_water.surfSets[s_vk.curFrame], 17, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &arrImg, nullptr, nullptr};
     sw[18] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s_water.surfSets[s_vk.curFrame], 18, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &reflMapImg, nullptr, nullptr};
-    vkUpdateDescriptorSets(s_vk.device, 19, sw, 0, nullptr);
+    sw[19] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s_water.surfSets[s_vk.curFrame], 19, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &foamSimImgInfo, nullptr, nullptr};
+    vkUpdateDescriptorSets(s_vk.device, 20, sw, 0, nullptr);
 
     enhColorToAttachment(srcImage, srcLayout);
     enhAttachmentBarrier();
@@ -4927,7 +5515,7 @@ void waterObstaclesSet(const std::vector<WaterObstacleShape> &shapes)
     {
         if (sh.ptsXz.size() > 32u)
             sh.ptsXz.resize(32u);
-        sh.type = std::clamp(sh.type, 0, 1);
+        sh.type = std::clamp(sh.type, 0, 2); // FEAT-T59: 0=rock, 1=calm, 2=sand
         sh.strength = std::clamp(sh.strength, 0.0f, 1.0f);
         sh.foam = std::clamp(sh.foam, 0.0f, 2.0f);
     }
@@ -4989,7 +5577,7 @@ bool waterObstaclesLoadForZone()
             if (nPts < 3 || vals.size() < static_cast<size_t>(4 + nPts * 2))
                 continue;
             WaterObstacleShape sh;
-            sh.type = std::clamp(static_cast<int>(std::round(vals[0])), 0, 1);
+            sh.type = std::clamp(static_cast<int>(std::round(vals[0])), 0, 2); // FEAT-T59
             sh.strength = std::clamp(vals[1], 0.0f, 1.0f);
             sh.foam = std::clamp(vals[2], 0.0f, 2.0f);
             sh.ptsXz.reserve(static_cast<size_t>(nPts) * 2u);
