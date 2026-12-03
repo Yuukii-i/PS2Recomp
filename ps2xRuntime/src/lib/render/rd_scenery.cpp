@@ -1,6 +1,7 @@
 // FEAT-SCN1
 #include "rd_scenery.h"
 #include "rd_enhance.h"
+#include "rd_lamps.h" // FEAT-T4
 
 #include <algorithm> // FEAT-SCN5
 #include <array> // FEAT-SCN8
@@ -283,7 +284,6 @@ void workerLoop() {
         }
     }
 }
-
 } // namespace
 
 // FEAT-WATER1 FEAT-WATER1b: runtime test switch to hide game water by moving matrix translation Y (record+0x84) to -100000
@@ -308,6 +308,34 @@ bool waterRecordNameMatches(const uint8_t *rdram, uint32_t record, const std::st
     return raw[n] == '\0';
 }
 
+bool isSteepWaterPiece(const RdSceneryPiece &pc) { // FEAT-WATER4c: keep waterfalls / steep water draws (>15% steep area)
+    const size_t nv = pc.positions.size() / 3u;
+    double totalArea = 0.0;
+    double steepArea = 0.0;
+    for (size_t ii = 0; ii + 2u < pc.indices.size(); ii += 3u) {
+        const uint32_t i0 = pc.indices[ii + 0u];
+        const uint32_t i1 = pc.indices[ii + 1u];
+        const uint32_t i2 = pc.indices[ii + 2u];
+        if (i0 >= nv || i1 >= nv || i2 >= nv) continue;
+        const float x0 = pc.positions[i0 * 3u + 0u], y0 = pc.positions[i0 * 3u + 1u], z0 = pc.positions[i0 * 3u + 2u];
+        const float x1 = pc.positions[i1 * 3u + 0u], y1 = pc.positions[i1 * 3u + 1u], z1 = pc.positions[i1 * 3u + 2u];
+        const float x2 = pc.positions[i2 * 3u + 0u], y2 = pc.positions[i2 * 3u + 1u], z2 = pc.positions[i2 * 3u + 2u];
+        const float ex1 = x1 - x0, ey1 = y1 - y0, ez1 = z1 - z0;
+        const float ex2 = x2 - x0, ey2 = y2 - y0, ez2 = z2 - z0;
+        const float nx = ey1 * ez2 - ez1 * ey2;
+        const float ny = ez1 * ex2 - ex1 * ez2;
+        const float nz = ex1 * ey2 - ey1 * ex2;
+        const float len = std::sqrt(nx * nx + ny * ny + nz * nz);
+        if (len > 1e-6f) {
+            totalArea += len;
+            if (std::fabs(ny) < 0.85f * len) {
+                steepArea += len;
+            }
+        }
+    }
+    return totalArea > 1e-6 && (steepArea / totalArea) > 0.15;
+}
+
 void restoreWaterFlags(uint8_t *rwRdram) {
     std::lock_guard<std::mutex> lock(s_waterPatchMutex);
     if (rwRdram) {
@@ -318,6 +346,89 @@ void restoreWaterFlags(uint8_t *rwRdram) {
         }
     }
     s_waterPatched.clear();
+}
+std::mutex s_namedObjMutex; // FEAT-T4
+std::vector<RdNamedObject> s_namedObjects; // FEAT-T4
+std::vector<std::pair<std::string, size_t>> s_pieceIndexMap; // FEAT-T5
+
+struct CloudTransBackup { // FEAT-T9
+    uint32_t record;
+    char name[36];
+    float origTy;
+};
+constexpr float kCloudHiddenTy = -100000.0f; // FEAT-T9
+std::mutex s_cloudPatchMutex; // FEAT-T9
+std::vector<CloudTransBackup> s_cloudPatched; // FEAT-T9
+std::mutex s_skyPiecesMutex; // FEAT-T9
+std::vector<RdSkyPieceInfo> s_skyPieces; // FEAT-T9
+
+bool readCloudRecordName(const uint8_t *rdram, uint32_t rec, char outName[36]) { // FEAT-T9
+    if (!rdram || rec > kPs2RamSize || kPs2RamSize - rec < 0x100u) return false;
+    const char *raw = reinterpret_cast<const char *>(rdram + rec);
+    size_t len = 0u;
+    while (len < 32u && raw[len] != '\0') {
+        const unsigned char ch = static_cast<unsigned char>(raw[len]);
+        if (ch < 0x20u || ch >= 0x7Fu) return false;
+        outName[len] = raw[len];
+        ++len;
+    }
+    if (len == 0u) return false;
+    outName[len] = '\0';
+    return true;
+}
+
+bool cloudRecordNameMatches(const uint8_t *rdram, uint32_t rec, const char *name) { // FEAT-T9
+    char cur[36]{};
+    if (!readCloudRecordName(rdram, rec, cur)) return false;
+    return std::strcmp(cur, name) == 0;
+}
+
+bool ciSubstringMatch(const char *haystack, const char *needle, size_t needleLen) { // FEAT-T9
+    if (!haystack || !needle || needleLen == 0u) return false;
+    const size_t hayLen = std::strlen(haystack);
+    if (needleLen > hayLen) return false;
+    for (size_t i = 0u; i + needleLen <= hayLen; ++i) {
+        bool eq = true;
+        for (size_t j = 0u; j < needleLen; ++j) {
+            const unsigned char a = static_cast<unsigned char>(haystack[i + j]);
+            const unsigned char b = static_cast<unsigned char>(needle[j]);
+            if (std::tolower(a) != std::tolower(b)) {
+                eq = false;
+                break;
+            }
+        }
+        if (eq) return true;
+    }
+    return false;
+}
+
+bool nameMatchesCloudHideList(const char *name, const char *hideList) { // FEAT-T9
+    if (!name || !hideList || hideList[0] == '\0') return false;
+    const char *p = hideList;
+    while (*p != '\0') {
+        while (*p == ',' || *p == ' ' || *p == '\t') ++p;
+        if (*p == '\0') break;
+        const char *tokStart = p;
+        while (*p != '\0' && *p != ',') ++p;
+        const char *tokEnd = p;
+        while (tokEnd > tokStart && (tokEnd[-1] == ' ' || tokEnd[-1] == '\t')) --tokEnd;
+        const size_t tokLen = static_cast<size_t>(tokEnd - tokStart);
+        if (tokLen > 0u && ciSubstringMatch(name, tokStart, tokLen)) return true;
+        if (*p == ',') ++p;
+    }
+    return false;
+}
+
+void restoreCloudFlags(uint8_t *rwRdram) { // FEAT-T9
+    std::lock_guard<std::mutex> lock(s_cloudPatchMutex);
+    if (rwRdram) {
+        for (const CloudTransBackup &cb : s_cloudPatched) {
+            if (cloudRecordNameMatches(rwRdram, cb.record, cb.name)) {
+                std::memcpy(rwRdram + cb.record + 0x84u, &cb.origTy, sizeof(float));
+            }
+        }
+    }
+    s_cloudPatched.clear();
 }
 } // namespace
 
@@ -349,6 +460,10 @@ void ps2xSceneryTick(const uint8_t *rdram) {
         }
         curPub = s_published; // FEAT-SCN8
     }
+    if (stageChanged && !stage.empty()) { // FEAT-T11 FEAT-T12
+        ps2xTodOnStageChanged(stage.c_str());
+        ps2xWeatherOnStageChanged(stage.c_str());
+    }
 
     uint8_t *rwRdram = const_cast<uint8_t *>(rdram); // FEAT-WATER1 FEAT-WATER1b FEAT-WATER2
     const bool enhanceOn = ps2xEnhanceOn();
@@ -362,7 +477,7 @@ void ps2xSceneryTick(const uint8_t *rdram) {
         std::lock_guard<std::mutex> lock(s_waterPatchMutex);
         for (const RdWaterPiece &wp : curPub->water) {
             if (!waterRecordNameMatches(rdram, wp.piece.record, wp.name)) continue;
-            const bool shouldHide = wp.isFoam ? hideFoam : hideSea;
+            const bool shouldHide = wp.isFoam ? hideFoam : (hideSea && (hideTest || !isSteepWaterPiece(wp.piece))); // FEAT-WATER4c
             if (shouldHide) {
                 bool tracked = false;
                 for (const WaterTransBackup &wb : s_waterPatched) {
@@ -391,13 +506,122 @@ void ps2xSceneryTick(const uint8_t *rdram) {
         }
     }
 
+    const bool hideClouds = enhanceOn && enhSettings.clouds.on && enhSettings.clouds.hide[0] != '\0'; // FEAT-T9
+    if (stageChanged || !hideClouds || !curPub) {
+        restoreCloudFlags(rwRdram);
+    } else {
+        std::lock_guard<std::mutex> lock(s_cloudPatchMutex);
+        auto handleCloudRecord = [&](uint32_t rec) {
+            char recName[36]{};
+            if (!readCloudRecordName(rdram, rec, recName)) return;
+            uint8_t flag32 = 0u;
+            std::memcpy(&flag32, rdram + rec + 0x32u, sizeof(flag32));
+            if (flag32 != 1u) return;
+            const bool shouldHide = nameMatchesCloudHideList(recName, enhSettings.clouds.hide);
+            if (shouldHide) {
+                bool tracked = false;
+                for (const CloudTransBackup &cb : s_cloudPatched) {
+                    if (cb.record == rec) {
+                        tracked = true;
+                        break;
+                    }
+                }
+                if (!tracked) {
+                    float curTy = 0.0f;
+                    std::memcpy(&curTy, rwRdram + rec + 0x84u, sizeof(float));
+                    const float origTy = (curTy < -50000.0f) ? (curTy + 100000.0f) : curTy;
+                    CloudTransBackup cb{};
+                    cb.record = rec;
+                    std::memcpy(cb.name, recName, sizeof(cb.name));
+                    cb.origTy = origTy;
+                    s_cloudPatched.push_back(cb);
+                }
+                std::memcpy(rwRdram + rec + 0x84u, &kCloudHiddenTy, sizeof(float));
+            } else {
+                for (size_t i = 0; i < s_cloudPatched.size(); ++i) {
+                    if (s_cloudPatched[i].record == rec) {
+                        std::memcpy(rwRdram + rec + 0x84u, &s_cloudPatched[i].origTy, sizeof(float));
+                        s_cloudPatched[i] = s_cloudPatched.back();
+                        s_cloudPatched.pop_back();
+                        break;
+                    }
+                }
+            }
+        };
+        for (const RdSceneryPiece &pc : curPub->pieces) {
+            handleCloudRecord(pc.record);
+        }
+        for (const RdSceneryActor &a : curPub->actors) {
+            handleCloudRecord(a.record);
+        }
+    }
+
     if (!curPub || !ps2xEnhanceOn()) { // FEAT-SCN8
         clearActorBubbles();
+        {
+            std::lock_guard<std::mutex> lock(s_namedObjMutex); // FEAT-T4
+            s_namedObjects.clear();
+            s_pieceIndexMap.clear(); // FEAT-T5
+        }
+        std::lock_guard<std::mutex> skyLock(s_skyPiecesMutex); // FEAT-T9
+        s_skyPieces.clear();
     } else {
+        static thread_local std::vector<RdSkyPieceInfo> t_skyPieces; // FEAT-T9
+        t_skyPieces.clear();
+        auto pushSkyPiece = [&](uint32_t rec) {
+            char recName[36]{};
+            if (!readCloudRecordName(rdram, rec, recName)) return;
+            uint8_t flag32 = 0u;
+            std::memcpy(&flag32, rdram + rec + 0x32u, sizeof(flag32));
+            if (flag32 != 1u) return;
+            float W[4][4]{};
+            std::memcpy(W, rdram + rec + 0x50u, sizeof(W));
+            if (!std::isfinite(W[3][0]) || !std::isfinite(W[3][1]) || !std::isfinite(W[3][2])) return;
+            const bool hidden = (W[3][1] < -50000.0f);
+            RdSkyPieceInfo info{};
+            std::memcpy(info.name, recName, sizeof(info.name));
+            info.pos[0] = W[3][0];
+            info.pos[1] = hidden ? (W[3][1] + 100000.0f) : W[3][1];
+            info.pos[2] = W[3][2];
+            info.visible = !hidden;
+            t_skyPieces.push_back(info);
+        };
+        for (const RdSceneryPiece &pc : curPub->pieces) {
+            pushSkyPiece(pc.record);
+        }
+        for (const RdSceneryActor &a : curPub->actors) {
+            pushSkyPiece(a.record);
+        }
+        {
+            std::lock_guard<std::mutex> skyLock(s_skyPiecesMutex);
+            s_skyPieces.swap(t_skyPieces);
+        }
         static thread_local std::vector<std::array<float, 4>> t_bubbles;
         static thread_local std::vector<RdGrassPusher> t_pushers; // FEAT-GRASSPUSH
+        static thread_local std::vector<RdNamedObject> t_namedObjs; // FEAT-T4
+        static thread_local std::vector<std::pair<std::string, size_t>> t_pieceMap; // FEAT-T5
         t_bubbles.clear();
         t_pushers.clear(); // FEAT-GRASSPUSH
+        t_namedObjs.clear(); // FEAT-T4
+        t_pieceMap.clear(); // FEAT-T5
+        auto pushNamedRecord = [&](uint32_t rec, const float W[4][4], int pieceIdx) { // FEAT-T4 FEAT-T5
+            if (rec > kPs2RamSize || kPs2RamSize - rec < 0x100u || W[3][1] < -50000.0f) return;
+            const char *raw = reinterpret_cast<const char *>(rdram + rec);
+            RdNamedObject no{};
+            size_t len = 0u;
+            while (len < 32u && raw[len] != '\0') {
+                const unsigned char ch = static_cast<unsigned char>(raw[len]);
+                if (ch < 0x20u || ch >= 0x7Fu) { len = 0u; break; }
+                no.name[len] = raw[len];
+                ++len;
+            }
+            if (len == 0u) return;
+            no.name[len] = '\0';
+            std::memcpy(no.matrix, W, sizeof(no.matrix));
+            t_namedObjs.push_back(no);
+            if (pieceIdx >= 0)
+                t_pieceMap.emplace_back(no.name, static_cast<size_t>(pieceIdx));
+        };
         for (const RdSceneryActor &a : curPub->actors) {
             if (a.record > kPs2RamSize || kPs2RamSize - a.record < 0x100u) continue;
             float W[4][4]{};
@@ -408,6 +632,12 @@ void ps2xSceneryTick(const uint8_t *rdram) {
                 for (int c = 0; c < 4 && ok; ++c)
                     if (!std::isfinite(W[r][c])) ok = false;
             if (!ok) continue;
+
+            uint8_t flag32 = 1u;
+            std::memcpy(&flag32, rdram + a.record + 0x32u, sizeof(flag32));
+            if (flag32 == 1u && (W[3][0] != 0.0f || W[3][1] != 0.0f || W[3][2] != 0.0f)) {
+                pushNamedRecord(a.record, W, -1);
+            }
 
             const float lx = a.localCenter[0], ly = a.localCenter[1], lz = a.localCenter[2];
             const float wx = W[0][0] * lx + W[1][0] * ly + W[2][0] * lz + W[3][0];
@@ -428,9 +658,31 @@ void ps2xSceneryTick(const uint8_t *rdram) {
                 }
             }
         }
-        std::lock_guard<std::mutex> lock(s_bubbleMutex);
-        s_actorBubbles.swap(t_bubbles);
-        s_grassPushers.swap(t_pushers); // FEAT-GRASSPUSH
+        for (size_t pi = 0; pi < curPub->pieces.size(); ++pi) { // FEAT-T4 FEAT-T5: active rigid scenery/object records
+            const RdSceneryPiece &pc = curPub->pieces[pi];
+            if (pc.record > kPs2RamSize || kPs2RamSize - pc.record < 0x100u) continue;
+            uint8_t flag32 = 0u;
+            std::memcpy(&flag32, rdram + pc.record + 0x32u, sizeof(flag32));
+            if (flag32 != 1u) continue;
+            float W[4][4]{};
+            std::memcpy(W, rdram + pc.record + 0x50u, sizeof(W));
+            bool ok = true;
+            for (int r = 0; r < 4 && ok; ++r)
+                for (int c = 0; c < 4 && ok; ++c)
+                    if (!std::isfinite(W[r][c])) ok = false;
+            if (ok)
+                pushNamedRecord(pc.record, W, static_cast<int>(pi));
+        }
+        {
+            std::lock_guard<std::mutex> lock(s_bubbleMutex);
+            s_actorBubbles.swap(t_bubbles);
+            s_grassPushers.swap(t_pushers); // FEAT-GRASSPUSH
+        }
+        {
+            std::lock_guard<std::mutex> lock(s_namedObjMutex); // FEAT-T4 FEAT-T5
+            s_namedObjects.swap(t_namedObjs);
+            s_pieceIndexMap.swap(t_pieceMap);
+        }
     }
 
     if (!ps2xEnhanceOn()) return;
@@ -570,6 +822,66 @@ size_t ps2xSceneryGrassPushers(RdGrassPusher *out, size_t max) { // FEAT-GRASSPU
         }
     }
     return n;
+}
+
+size_t ps2xSceneryNamedObjects(RdNamedObject *out, size_t max) { // FEAT-T4
+    if (!out || max == 0) return 0;
+    std::lock_guard<std::mutex> lock(s_namedObjMutex);
+    const size_t n = std::min(max, s_namedObjects.size());
+    if (n > 0) {
+        std::memcpy(out, s_namedObjects.data(), n * sizeof(RdNamedObject));
+    }
+    return n;
+}
+
+bool ps2xSceneryFindPieceIndex(const std::string &name, size_t &outPieceIdx) { // FEAT-T5
+    if (name.empty()) return false;
+    std::lock_guard<std::mutex> lock(s_namedObjMutex);
+    for (const auto &kv : s_pieceIndexMap) {
+        if (kv.first == name) {
+            outPieceIdx = kv.second;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ps2xSceneryGroundY(float x, float z, float refY, float &outY) { // FEAT-T5
+    uint64_t gen = 0;
+    const std::shared_ptr<const RdScenery> scn = ps2xSceneryCurrent(gen);
+    if (!scn) return false;
+    const float rayY0 = refY + 500.0f;
+    float bestT = 1e30f;
+    for (const RdSceneryPiece &pc : scn->pieces) {
+        const size_t nv = pc.positions.size() / 3u;
+        for (size_t ii = 0; ii + 2u < pc.indices.size(); ii += 3u) {
+            const uint32_t i0 = pc.indices[ii], i1 = pc.indices[ii + 1u], i2 = pc.indices[ii + 2u];
+            if (i0 >= nv || i1 >= nv || i2 >= nv) continue;
+            const float *v0 = &pc.positions[i0 * 3u];
+            const float *v1 = &pc.positions[i1 * 3u];
+            const float *v2 = &pc.positions[i2 * 3u];
+            if (x < std::min({v0[0], v1[0], v2[0]}) || x > std::max({v0[0], v1[0], v2[0]})) continue;
+            if (z < std::min({v0[2], v1[2], v2[2]}) || z > std::max({v0[2], v1[2], v2[2]})) continue;
+            const float e1[3] = {v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2]};
+            const float e2[3] = {v2[0] - v0[0], v2[1] - v0[1], v2[2] - v0[2]};
+            const float det = -e1[0] * e2[2] + e1[2] * e2[0];
+            if (std::fabs(det) < 1e-7f) continue;
+            const float invDet = 1.0f / det;
+            const float tvec[3] = {x - v0[0], rayY0 - v0[1], z - v0[2]};
+            const float bu = (-tvec[0] * e2[2] + tvec[2] * e2[0]) * invDet;
+            if (bu < 0.0f || bu > 1.0f) continue;
+            const float qvec[3] = {tvec[1] * e1[2] - tvec[2] * e1[1], tvec[2] * e1[0] - tvec[0] * e1[2], tvec[0] * e1[1] - tvec[1] * e1[0]};
+            const float bv = (-qvec[1]) * invDet;
+            if (bv < 0.0f || bu + bv > 1.0f) continue;
+            const float t = (e2[0] * qvec[0] + e2[1] * qvec[1] + e2[2] * qvec[2]) * invDet;
+            if (t > 0.0f && t < bestT) bestT = t;
+        }
+    }
+    if (bestT < 1e29f) {
+        outY = rayY0 - bestT;
+        return true;
+    }
+    return false;
 }
 
 void ps2xSceneryNoteFilter(uint32_t rejected, double ms, uint32_t invCount) { // FEAT-SCN9 FIX-SCN14
@@ -757,4 +1069,14 @@ bool ps2xSceneryShadowHistory() { // FIX-SCN22
 
 void ps2xScenerySetShadowHistory(bool on) { // FIX-SCN22
     s_shadowHistory.store(on, std::memory_order_relaxed);
+}
+
+size_t ps2xScenerySkyPieces(RdSkyPieceInfo *out, size_t max) { // FEAT-T9
+    std::lock_guard<std::mutex> lock(s_skyPiecesMutex);
+    if (!out || max == 0u) return s_skyPieces.size();
+    const size_t n = std::min(max, s_skyPieces.size());
+    for (size_t i = 0u; i < n; ++i) {
+        out[i] = s_skyPieces[i];
+    }
+    return n;
 }

@@ -27,6 +27,7 @@ enum class ValueType {
     Int, // FEAT-DOF1
     Float,
     Float3,
+    Str, // FEAT-T9: char[256] string
 };
 
 struct FieldAccessor {
@@ -54,6 +55,19 @@ static const FieldAccessor kFields[] = {
     SETTING_FIELD("bloom.threshold", ValueType::Float, bloom.threshold),
     SETTING_FIELD("bloom.radius", ValueType::Float, bloom.radius),
     SETTING_FIELD("bloom.knee", ValueType::Float, bloom.knee), // FEAT-ATMO
+
+    // FEAT-T3: Selective glow & character rim light
+    SETTING_FIELD("glow.on", ValueType::Bool, glow.on),
+    SETTING_FIELD("glow.threshold", ValueType::Float, glow.threshold),
+    SETTING_FIELD("glow.knee", ValueType::Float, glow.knee),
+    SETTING_FIELD("glow.strength", ValueType::Float, glow.strength),
+    SETTING_FIELD("glow.tint", ValueType::Float3, glow.tint),
+    SETTING_FIELD("glow.softness", ValueType::Float, glow.softness),
+    SETTING_FIELD("rim.on", ValueType::Bool, rim.on),
+    SETTING_FIELD("rim.strength", ValueType::Float, rim.strength),
+    SETTING_FIELD("rim.width", ValueType::Float, rim.width),
+    SETTING_FIELD("rim.color", ValueType::Float3, rim.color),
+    SETTING_FIELD("rim.sky", ValueType::Bool, rim.sky),
 
     // Fog
     SETTING_FIELD("fog.on", ValueType::Bool, fog.on),
@@ -177,6 +191,9 @@ static const FieldAccessor kFields[] = {
     SETTING_FIELD("fogv.sunfocus", ValueType::Float, fogv.sunFocus),
     SETTING_FIELD("fogv.sky", ValueType::Float, fogv.sky), // FEAT-VOLFOG2
     SETTING_FIELD("fogv.lampamount", ValueType::Float, fogv.lampAmount), // FEAT-VOLFOG3
+    SETTING_FIELD("fog.preset", ValueType::Int, fogv.preset), // FEAT-T8
+    SETTING_FIELD("fog.res", ValueType::Int, fogv.res), // FEAT-T8
+    SETTING_FIELD("fog.steps", ValueType::Int, fogv.steps), // FEAT-T8
     SETTING_FIELD("fogv.layer.on", ValueType::Bool, fogv.layer.on),
     SETTING_FIELD("fogv.layer.top", ValueType::Float, fogv.layer.top),
     SETTING_FIELD("fogv.layer.soft", ValueType::Float, fogv.layer.soft),
@@ -223,6 +240,89 @@ static const FieldAccessor kFields[] = {
     SETTING_FIELD("water.wet", ValueType::Float, water.wet), // FEAT-WATER3
     SETTING_FIELD("water.caustics", ValueType::Float, water.caustics), // FEAT-WATER4
     SETTING_FIELD("water.reflect", ValueType::Float, water.reflect), // FEAT-WATER4
+    SETTING_FIELD("water.wild", ValueType::Float, water.wild), // FEAT-WATER4c
+    SETTING_FIELD("water.react", ValueType::Float, water.react), // FEAT-T6
+    SETTING_FIELD("water.reactsize", ValueType::Float, water.reactsize), // FEAT-T6
+    SETTING_FIELD("water.reactfoam", ValueType::Float, water.reactfoam), // FEAT-T6
+    SETTING_FIELD("water.reactwave", ValueType::Float, water.reactwave), // FEAT-T19
+    SETTING_FIELD("water.reactdamp", ValueType::Float, water.reactdamp), // FEAT-T19
+    SETTING_FIELD("water.reactdisp", ValueType::Float, water.reactdisp), // FEAT-T19
+    SETTING_FIELD("water.splash", ValueType::Float, water.splash), // FEAT-T19
+    SETTING_FIELD("water.wind", ValueType::Float, water.wind), // FEAT-T21
+    SETTING_FIELD("water.winddir", ValueType::Float, water.winddir), // FEAT-T21
+    SETTING_FIELD("water.swellsize", ValueType::Float, water.swellsize), // FEAT-T19
+    SETTING_FIELD("water.swellspeed", ValueType::Float, water.swellspeed), // FEAT-T19
+    SETTING_FIELD("water.farsun", ValueType::Float, water.farsun), // FEAT-T19
+    SETTING_FIELD("water.farchop", ValueType::Float, water.farchop), // FEAT-T19
+    SETTING_FIELD("water.farhaze", ValueType::Float, water.farhaze), // FEAT-T19
+    SETTING_FIELD("water.farfoam", ValueType::Float, water.farfoam), // FEAT-T21
+    SETTING_FIELD("water.farmix", ValueType::Float, water.farmix), // FEAT-T27
+    SETTING_FIELD("water.farlines", ValueType::Float, water.farlines), // FEAT-T28 FEAT-T29: legacy
+    SETTING_FIELD("water.farheight", ValueType::Float, water.farheight), // FEAT-T29
+    SETTING_FIELD("water.shorebend", ValueType::Float, water.shorebend), // FEAT-T30
+    SETTING_FIELD("water.shorewaves", ValueType::Float, water.shorewaves), // FEAT-T30
+    SETTING_FIELD("water.autorocks", ValueType::Bool, water.autorocks), // FEAT-T30
+    SETTING_FIELD("water.obstfoam", ValueType::Float, water.obstfoam), // FEAT-T30
+    SETTING_FIELD("water.obstblock", ValueType::Float, water.obstblock), // FEAT-T30
+    SETTING_FIELD("water.net", ValueType::Float, water.net), // FEAT-T33
+    SETTING_FIELD("water.quality", ValueType::Int, water.quality), // FEAT-T34
+    SETTING_FIELD("water.contact", ValueType::Float, water.contact), // FEAT-T34
+    SETTING_FIELD("water.detail", ValueType::Float, water.detail), // FEAT-T35
+    SETTING_FIELD("water.shorefoam", ValueType::Float, water.shorefoam), // FEAT-T35
+    SETTING_FIELD("water.rockfoam", ValueType::Float, water.rockfoam), // FEAT-T35
+    SETTING_FIELD("water.seafoam", ValueType::Float, water.seafoam), // FEAT-T35
+    SETTING_FIELD("water.spread", ValueType::Float, water.spread), // FEAT-T37
+    SETTING_FIELD("water.groups", ValueType::Float, water.groups), // FEAT-T37
+    SETTING_FIELD("water.twotone", ValueType::Float, water.twotone), // FEAT-T40
+    SETTING_FIELD("water.shorespeed", ValueType::Float, water.shorespeed), // FEAT-T43
+    SETTING_FIELD("water.mode", ValueType::Int, water.mode), // FEAT-T43
+    SETTING_FIELD("water.caustout", ValueType::Float, water.caustout), // FEAT-T7
+    SETTING_FIELD("water.cauheight", ValueType::Float, water.cauheight), // FEAT-T7
+    SETTING_FIELD("water.caureach", ValueType::Float, water.caureach), // FEAT-T7
+    SETTING_FIELD("water.causcale", ValueType::Float, water.causcale), // FEAT-T7
+
+    // FEAT-T9: volumetric clouds
+    SETTING_FIELD("clouds.on", ValueType::Bool, clouds.on),
+    SETTING_FIELD("clouds.coverage", ValueType::Float, clouds.coverage),
+    SETTING_FIELD("clouds.density", ValueType::Float, clouds.density),
+    SETTING_FIELD("clouds.base", ValueType::Float, clouds.base),
+    SETTING_FIELD("clouds.thickness", ValueType::Float, clouds.thickness),
+    SETTING_FIELD("clouds.speed", ValueType::Float, clouds.speed),
+    SETTING_FIELD("clouds.dir", ValueType::Float, clouds.dir),
+    SETTING_FIELD("clouds.softness", ValueType::Float, clouds.softness),
+    SETTING_FIELD("clouds.tint", ValueType::Float3, clouds.tint),
+    SETTING_FIELD("clouds.sunlight", ValueType::Float, clouds.sunlight),
+    SETTING_FIELD("clouds.hide", ValueType::Str, clouds.hide),
+
+    // FEAT-T10: time of day
+    SETTING_FIELD("tod.on", ValueType::Bool, tod.on),
+    SETTING_FIELD("tod.hour", ValueType::Float, tod.hour),
+    SETTING_FIELD("tod.moonlight", ValueType::Float, tod.moonlight),
+    SETTING_FIELD("tod.northyaw", ValueType::Float, tod.northyaw),
+    SETTING_FIELD("tod.lampnight", ValueType::Float, tod.lampnight),
+    SETTING_FIELD("tod.allow", ValueType::Bool, tod.allow), // FEAT-T11
+    SETTING_FIELD("tod.fixedhour", ValueType::Float, tod.fixedhour), // FEAT-T11
+
+    // FEAT-T12: per-zone weather allow flag
+    SETTING_FIELD("weather.allow", ValueType::Bool, weather.allow),
+
+    // FEAT-T13: ground reaction (snow/sand trails)
+    SETTING_FIELD("ground.type", ValueType::Int, ground.type),
+    SETTING_FIELD("ground.depth", ValueType::Float, ground.depth),
+    SETTING_FIELD("ground.recover", ValueType::Float, ground.recover),
+    SETTING_FIELD("ground.size", ValueType::Float, ground.size),
+    SETTING_FIELD("ground.sparkle", ValueType::Float, ground.sparkle),
+    SETTING_FIELD("ground.masklum", ValueType::Float, ground.masklum),
+    SETTING_FIELD("ground.masksat", ValueType::Float, ground.masksat),
+    SETTING_FIELD("ground.maskhue", ValueType::Float, ground.maskhue),
+
+    // FEAT-T14: reflective ground
+    SETTING_FIELD("ref.on", ValueType::Bool, ref.on),
+    SETTING_FIELD("ref.strength", ValueType::Float, ref.strength),
+    SETTING_FIELD("ref.fresnel", ValueType::Float, ref.fresnel),
+    SETTING_FIELD("ref.steps", ValueType::Int, ref.steps),
+    SETTING_FIELD("ref.rough", ValueType::Float, ref.rough),
+    SETTING_FIELD("ref.wetdark", ValueType::Float, ref.wetdark),
 };
 
 #undef SETTING_FIELD
@@ -354,6 +454,12 @@ static bool parseIniFile(const std::filesystem::path &path,
             values.push_back(f3[0]);
             values.push_back(f3[1]);
             values.push_back(f3[2]);
+        } else if (field->type == ValueType::Str) { // FEAT-T9
+            const std::string t = trimString(val);
+            const size_t n = std::min<size_t>(t.size(), 255u);
+            values.reserve(n);
+            for (size_t si = 0; si < n; ++si)
+                values.push_back(static_cast<float>(static_cast<unsigned char>(t[si])));
         }
 
         outOverrides.emplace_back(field, std::move(values));
@@ -375,6 +481,11 @@ static void applyField(RdEnhanceSettings &settings, const FieldAccessor *field, 
         dst[0] = vals[0];
         dst[1] = vals[1];
         dst[2] = vals[2];
+    } else if (field->type == ValueType::Str) { // FEAT-T9
+        const size_t n = std::min<size_t>(vals.size(), 255u);
+        for (size_t si = 0; si < n; ++si)
+            base[si] = static_cast<char>(static_cast<unsigned char>(vals[si]));
+        base[n] = '\0';
     }
 }
 
@@ -716,6 +827,8 @@ bool ps2xEnhanceSave(bool wholeLevel) {
         } else if (field.type == ValueType::Float3) {
             const float *f3 = reinterpret_cast<const float *>(base);
             out << f3[0] << "," << f3[1] << "," << f3[2];
+        } else if (field.type == ValueType::Str) { // FEAT-T9
+            out << base;
         }
         out << "\n";
     }

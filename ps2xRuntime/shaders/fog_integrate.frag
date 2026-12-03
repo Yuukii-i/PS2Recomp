@@ -30,6 +30,7 @@ layout(std140, set = 0, binding = 1) uniform FogIntegrateUniforms {
     vec4 uLampInfo;
     vec4 uLampPosRadius[32];
     vec4 uLampColor[32];
+    vec4 uFogvRes; // FEAT-T8: x = froxW, y = froxH, z = steps, w = 0
 };
 
 layout(location = 0) out vec4 oVol;
@@ -39,12 +40,21 @@ const float kNear = 2.0;
 
 void main()
 {
+    int fw = max(int(uFogvRes.x + 0.5), 32); // FEAT-T8
+    int fh = max(int(uFogvRes.y + 0.5), 18);
+    int steps = clamp(int(uFogvRes.z + 0.5), 8, 64);
     ivec2 pix = ivec2(gl_FragCoord.xy);
-    int tx = pix.x / 160;
-    int ty = pix.y / 90;
-    int cx = pix.x - tx * 160;
-    int cy = pix.y - ty * 90;
+    int tx = pix.x / fw;
+    int ty = pix.y / fh;
+    int cx = pix.x - tx * fw;
+    int cy = pix.y - ty * fh;
     int targetK = ty * 8 + tx;
+    if (targetK >= steps)
+    {
+        oVol = vec4(0.0, 0.0, 0.0, 1.0);
+        oVolNonHaze = vec4(0.0, 0.0, 0.0, 1.0);
+        return;
+    }
 
     float zFar = max(uCamPos.w, 10.0);
     float ratio = zFar / kNear;
@@ -57,9 +67,9 @@ void main()
     {
         int kx = k & 7;
         int ky = k >> 3;
-        ivec2 tc = ivec2(kx * 160 + cx, ky * 90 + cy);
-        float d0 = kNear * pow(ratio, float(k) / 64.0);
-        float d1 = kNear * pow(ratio, float(k + 1) / 64.0);
+        ivec2 tc = ivec2(kx * fw + cx, ky * fh + cy);
+        float d0 = kNear * pow(ratio, float(k) / float(steps));
+        float d1 = kNear * pow(ratio, float(k + 1) / float(steps));
         float ds = max(d1 - d0, 0.001);
 
         vec4 cell = texelFetch(uFogLight, tc, 0);

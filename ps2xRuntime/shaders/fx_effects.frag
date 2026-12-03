@@ -86,6 +86,26 @@ layout(std140, set = 0, binding = 6) uniform Settings {
     vec4 uBounceParams;     // FEAT-BOUNCE2: x = strength, y = sat, z = sky, w = fade (0..1)
     vec4 uReliefExtra;      // FEAT-RELIEF FEAT-RELIEF2: x = debugView8 (0/1), y = fade (0..1)
     vec4 uReliefParams;     // FEAT-RELIEF2: x = strength, y = cavity
+    vec4 uLampDir[32];      // FEAT-T1: xyz = normalized dir, w = type (0 point, 1 cone, 2 dir, 3 rect)
+    vec4 uLampShape[32];    // FEAT-T1: cone(cosOut, cosIn, soft, halfRad) / rect(w, h, soft, 0)
+    vec4 uGlowTint;         // FEAT-T3: rgb = glow.tint, w = glow.on (0/1)
+    vec4 uRimColor;         // FEAT-T3: rgb = rim color (or sky), w = rim.strength (0 when off)
+    vec4 uRimParam;         // FEAT-T3: x = rim.width, y = rim.sky (0/1)
+    vec4 uWaterCauBounds;   // FEAT-T7: xy = minXZ, zw = spanXZ
+    vec4 uWaterCauParam;    // FEAT-T7: x = caustout, y = cauheight, z = caureach, w = causcale
+    vec4 uWaterCauExtra;    // FEAT-T7: x = baseWaterY + offset, y = timeSec, z = valid (0/1)
+    vec4 uFogvRes;          // FEAT-T8: x = froxW, y = froxH, z = steps, w = 0
+    vec4 uCloudsInfo;       // FEAT-T9: x = on (0/1), y = 0, z = 0, w = 0
+    vec4 uTodSky;           // FEAT-T10: x = darkness, y = twilight, z = timeSec, w = tod.on (0/1)
+    vec4 uTodMoonDir;       // FEAT-T10: xyz = moonDir, w = moonlight
+    vec4 uWeather0;         // FEAT-T12: x = rainAmt, y = windAmt, z = wetAmt, w = lightningFlash
+    vec4 uWeather1;         // FEAT-T12: x = timeSec, y = windDirX, z = windDirZ, w = 0
+    vec4 uGround0;          // FEAT-T13: x = type (0,1,2), y = depth, z = sparkle, w = timeSec
+    vec4 uGround1;          // FEAT-T13: xy = originXZ, z = 600.0, w = 1/1024
+    vec4 uGroundMask;       // FEAT-T13: x = masklum, y = masksat, z = maskhue, w = 0
+    vec4 uRef0;             // FEAT-T14: x = strength (0 when off), y = fresnel, z = steps, w = rough
+    vec4 uRef1;             // FEAT-T14: x = wetdark, y = debugView12 (0/1), z = 0, w = 0
+    vec4 uGlossBounds;      // FEAT-T14: xy = minXZ, zw = spanXZ
 };
 
 layout(set = 0, binding = 7) uniform sampler2DShadow uSunMap; // FEAT-SCN4
@@ -103,6 +123,13 @@ layout(std430, set = 0, binding = 17) readonly buffer BounceGrid { // FEAT-BOUNC
 };
 layout(set = 0, binding = 18) uniform sampler2D uReliefTex; // FEAT-RELIEF
 layout(set = 0, binding = 19) uniform sampler2D uReliefGeoTex; // FEAT-RELIEF2
+layout(set = 0, binding = 20) uniform sampler2D uWaterHeight; // FEAT-T7
+layout(set = 0, binding = 21) uniform sampler2D uWaterShore; // FEAT-T7
+layout(set = 0, binding = 22) uniform sampler2D uWaterSparkle; // FEAT-T7
+layout(set = 0, binding = 23) uniform sampler2D uWaterWaveGrad; // FEAT-T7
+layout(set = 0, binding = 24) uniform sampler2D uCloudsTex; // FEAT-T9
+layout(set = 0, binding = 25) uniform sampler2D uGroundTrail; // FEAT-T13
+layout(set = 0, binding = 26) uniform sampler2D uGlossMap; // FEAT-T14
 
 layout(location = 0) out vec4 oColor;
 
@@ -718,6 +745,26 @@ void main()
         }
         return;
     }
+    if (uRef1.y > 0.5) // FEAT-T14: "Gloss map" debug view (12)
+    {
+        if (s.sky)
+        {
+            oColor = vec4(source.rgb * 0.25, 1.0);
+            return;
+        }
+        vec2 gUv = (s.world.xz - uGlossBounds.xy) / max(uGlossBounds.zw, vec2(1.0));
+        if (all(greaterThanEqual(gUv, vec2(0.0))) && all(lessThanEqual(gUv, vec2(1.0))))
+        {
+            float g = texture(uGlossMap, gUv).r;
+            vec3 dbg = mix(source.rgb * 0.35, vec3(0.15, 0.85, 1.0) * (0.35 + 0.65 * g), g);
+            oColor = vec4(dbg, 1.0);
+        }
+        else
+        {
+            oColor = vec4(source.rgb * 0.2, 1.0);
+        }
+        return;
+    }
 
     vec3 worldFactor = uWorldTint.rgb * (s.sky ? uWorldExtra.x : uWorldTint.w); // FEAT-NIGHT
     vec3 color = source.rgb * worldFactor;
@@ -797,21 +844,87 @@ void main()
         color *= mix(vec3(1.0), hemi * side, uFormSky.w);
     }
 
-    if (!s.sky && lampCount > 0)
+    if (!s.sky && lampCount > 0) // FEAT-LAMP FEAT-T1
     {
         vec3 lampSum = vec3(0.0);
         for (int i = 0; i < lampCount; ++i)
         {
-            vec3 v = uLampPosRadius[i].xyz - s.world;
+            vec3 lPos = uLampPosRadius[i].xyz;
             float r = uLampPosRadius[i].w;
-            float d = length(v);
-            if (d < r && d > 1e-5 && r > 1e-5)
+            if (r <= 1e-5)
+                continue;
+            int lType = int(uLampDir[i].w + 0.5);
+            vec3 lDir = normalize(uLampDir[i].xyz);
+            if (lType == 0) // Point light
             {
-                float t = d / r;
-                float f = 1.0 - t * t;
-                f *= f;
-                float k = max(dot(nShadeUse, v / d), 0.0) * 0.8 + 0.2;
-                lampSum += source.rgb * uLampColor[i].rgb * uLampColor[i].w * f * k;
+                vec3 v = lPos - s.world;
+                float d = length(v);
+                if (d < r && d > 1e-5)
+                {
+                    float t = d / r;
+                    float f = 1.0 - t * t;
+                    f *= f;
+                    float k = max(dot(nShadeUse, v / d), 0.0) * 0.8 + 0.2;
+                    lampSum += source.rgb * uLampColor[i].rgb * uLampColor[i].w * f * k;
+                }
+            }
+            else if (lType == 1) // Cone / spot light
+            {
+                vec3 v = lPos - s.world;
+                float d = length(v);
+                if (d < r && d > 1e-5)
+                {
+                    float t = d / r;
+                    float distF = 1.0 - t * t;
+                    distF *= distF;
+                    vec3 L = v / d;
+                    float cosTheta = dot(-L, lDir);
+                    float cosOut = uLampShape[i].x;
+                    float cosIn = max(uLampShape[i].y, cosOut + 1e-4);
+                    float spotF = smoothstep(cosOut, cosIn, cosTheta);
+                    float k = max(dot(nShadeUse, L), 0.0) * 0.85 + 0.15;
+                    lampSum += source.rgb * uLampColor[i].rgb * uLampColor[i].w * (distF * spotF) * k;
+                }
+            }
+            else if (lType == 2) // Directional patch light inside radius volume with soft edge
+            {
+                float d = length(lPos - s.world);
+                if (d < r)
+                {
+                    float soft = clamp(uLampShape[i].z, 0.01, 1.0);
+                    float volF = 1.0 - smoothstep(r * (1.0 - soft), r, d);
+                    float k = max(dot(nShadeUse, -lDir), 0.0) * 0.85 + 0.15;
+                    lampSum += source.rgb * uLampColor[i].rgb * uLampColor[i].w * volF * k;
+                }
+            }
+            else // Type 3: Rectangle area light facing lDir with soft edges
+            {
+                vec3 upRef = (abs(lDir.y) < 0.99) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+                vec3 rRight = normalize(cross(upRef, lDir));
+                vec3 rUp = cross(lDir, rRight);
+                vec3 rel = s.world - lPos;
+                float lx = dot(rel, rRight);
+                float ly = dot(rel, rUp);
+                float lz = dot(rel, lDir);
+                float hw = uLampShape[i].x * 0.5;
+                float hh = uLampShape[i].y * 0.5;
+                vec3 closestPt = lPos + rRight * clamp(lx, -hw, hw) + rUp * clamp(ly, -hh, hh);
+                vec3 toRect = closestPt - s.world;
+                float d = length(toRect);
+                if (d < r && lz > -4.0)
+                {
+                    float t = d / r;
+                    float distF = 1.0 - t * t;
+                    distF *= distF;
+                    float dx = max(abs(lx) - hw, 0.0);
+                    float dy = max(abs(ly) - hh, 0.0);
+                    float soft = clamp(uLampShape[i].z, 0.01, 1.0);
+                    float rectEdgeF = 1.0 - smoothstep(0.0, max(r * soft, 1.0), length(vec2(dx, dy)));
+                    float frontF = smoothstep(-4.0, 6.0, lz);
+                    vec3 L = (d > 1e-4) ? (toRect / d) : -lDir;
+                    float k = max(dot(nShadeUse, L), 0.0) * 0.85 + 0.15;
+                    lampSum += source.rgb * uLampColor[i].rgb * uLampColor[i].w * (distF * rectEdgeF * frontF) * k;
+                }
             }
         }
         color += lampSum;
@@ -878,33 +991,270 @@ void main()
         }
     }
 
-    float fog = 0.0; // FEAT-VOLFOG
-    if (uFogvInfo.x > 0.5) // FEAT-VOLFOG: trilinear froxel lookup; skips old distance fog
+    if (!s.sky && uGround0.x > 0.5) // FEAT-T13: snow/sand ground reaction trails & fluffy snow sparkle
     {
+        if (!hasNormal)
+        {
+            nSurf = normalAt(s, p);
+            hasNormal = true;
+        }
+        float upMask = smoothstep(0.45, 0.80, nSurf.y);
+        if (upMask > 0.001)
+        {
+            float lum = dot(source.rgb, vec3(0.299, 0.587, 0.114));
+            float maxC = max(max(source.rgb.r, source.rgb.g), source.rgb.b);
+            float minC = min(min(source.rgb.r, source.rgb.g), source.rgb.b);
+            float sat = (maxC > 1e-4) ? (maxC - minC) / maxC : 0.0;
+            bool isSnow = (uGround0.x < 1.5);
+            float colMask = 0.0;
+            if (isSnow)
+            {
+                colMask = smoothstep(uGroundMask.x - 0.10, uGroundMask.x + 0.10, lum) *
+                          (1.0 - smoothstep(uGroundMask.y - 0.08, uGroundMask.y + 0.08, sat));
+            }
+            else
+            {
+                float warm = source.rgb.r - source.rgb.b;
+                colMask = smoothstep(uGroundMask.x * 0.65 - 0.10, uGroundMask.x * 0.65 + 0.10, lum) *
+                          smoothstep(uGroundMask.z - 0.06, uGroundMask.z + 0.06, warm);
+            }
+            float gMask = upMask * colMask;
+            if (gMask > 0.001)
+            {
+                vec2 gUv = (s.world.xz - uGround1.xy) / max(uGround1.z, 1.0);
+                if (all(greaterThan(gUv, vec2(0.0))) && all(lessThan(gUv, vec2(1.0))))
+                {
+                    float winEdge = smoothstep(0.0, 0.06, min(min(gUv.x, 1.0 - gUv.x), min(gUv.y, 1.0 - gUv.y)));
+                    float tw = uGround1.w;
+                    float h = texture(uGroundTrail, gUv).r;
+                    float hL = texture(uGroundTrail, gUv - vec2(tw, 0.0)).r;
+                    float hR = texture(uGroundTrail, gUv + vec2(tw, 0.0)).r;
+                    float hD = texture(uGroundTrail, gUv - vec2(0.0, tw)).r;
+                    float hU = texture(uGroundTrail, gUv + vec2(0.0, tw)).r;
+                    vec2 grad = vec2(hR - hL, hU - hD) * 2.5;
+                    vec2 sun2 = (uSunDir.w > 0.5) ? normalize(uSunDir.xz + vec2(1e-4)) : normalize(vec2(0.6, 0.8));
+                    float slopeLen = length(grad);
+                    float rimLit = (slopeLen > 1e-4) ? dot(normalize(-grad), sun2) : 0.0;
+                    float dep = clamp(h * uGround0.y * gMask * winEdge, 0.0, 1.0);
+                    vec3 depTint = isSnow ? vec3(0.74, 0.84, 1.0) : vec3(0.76, 0.65, 0.52);
+                    color = mix(color, color * depTint * 0.62, dep * 0.72);
+                    float rimHi = max(rimLit, 0.0) * clamp(slopeLen * 1.4, 0.0, 1.0) * uGround0.y * gMask * winEdge;
+                    color += uSunColor.rgb * (rimHi * 0.22);
+                }
+                if (isSnow && uGround0.z > 0.001)
+                {
+                    color += vec3(0.06, 0.07, 0.09) * (gMask * uGround0.z * vShadow);
+                    vec3 spCell = floor(s.world * 3.8);
+                    float spH = fract(sin(dot(spCell, vec3(127.1, 311.7, 74.7))) * 43758.5453);
+                    if (spH > 0.965)
+                    {
+                        float glint = 0.5 + 0.5 * sin(uGround0.w * 4.5 + dot(viewDir, spCell) * 2.0 + spH * 50.0);
+                        float distFade = 1.0 - smoothstep(120.0, 520.0, s.dist);
+                        color += vec3(0.85, 0.92, 1.0) * (glint * uGround0.z * gMask * distFade * vShadow * 0.45);
+                    }
+                }
+            }
+        }
+    }
+
+    if (!s.sky && uWeather0.z > 0.001) // FEAT-T12: rain wet look (darker, more saturated, gloss boost)
+    {
+        if (!hasNormal)
+        {
+            nSurf = normalAt(s, p);
+            hasNormal = true;
+        }
+        float upWet = smoothstep(0.25, 0.85, nSurf.y) * clamp(uWeather0.z, 0.0, 1.0);
+        if (upWet > 0.001)
+        {
+            vec3 wetCol = pow(max(color, vec3(0.0)), vec3(1.18)) * 0.72;
+            color = mix(color, wetCol, upWet * 0.72);
+            vec3 lDir = (uSunDir.w > 0.5) ? normalize(uSunDir.xyz) : normalize(vec3(0.3, 0.9, 0.3));
+            vec3 hVec = normalize(lDir - viewDir);
+            float wetSpec = pow(max(dot(nSurf, hVec), 0.0), 40.0) * upWet * 0.35;
+            color += uSunColor.rgb * wetSpec;
+        }
+    }
+
+    if (!s.sky && (uRef0.x > 0.001 || uRef1.x > 0.001)) // FEAT-T14: reflective ground + wet darkening + SSR
+    {
+        if (!hasNormal)
+        {
+            nSurf = normalAt(s, p);
+            hasNormal = true;
+        }
+        float upMask = smoothstep(0.45, 0.80, nSurf.y);
+        vec2 gUv = (s.world.xz - uGlossBounds.xy) / max(uGlossBounds.zw, vec2(1.0));
+        float gloss = (all(greaterThanEqual(gUv, vec2(0.0))) && all(lessThanEqual(gUv, vec2(1.0))))
+                          ? texture(uGlossMap, gUv).r
+                          : 0.0;
+        if (uRef1.x > 0.001 && gloss > 0.001)
+            color *= (1.0 - gloss * clamp(uRef1.x, 0.0, 1.0) * upMask * 0.55);
+
+        float refMask = gloss * uRef0.x * upMask;
+        if (refMask > 0.002)
+        {
+            vec3 R = normalize(reflect(viewDir, nSurf));
+            vec2 uvMin = uViewport.xy * uTarget.zw;
+            vec2 uvMax = (uViewport.xy + uViewport.zw) * uTarget.zw;
+            int nSteps = clamp(int(uRef0.z + 0.5), 4, 32);
+            float stepLen = clamp(s.dist * 0.04, 2.5, 22.0);
+            float tPrev = 0.0;
+            float t = stepLen;
+            vec2 hitUv = vec2(0.0);
+            bool hit = false;
+            for (int i = 0; i < nSteps; ++i)
+            {
+                vec3 sp = s.world + R * t;
+                vec4 clip = uClipFromWorld * vec4(sp, 1.0);
+                if (clip.w <= 1e-4)
+                    break;
+                vec2 ndc = clip.xy / clip.w;
+                vec2 uv = ((ndc * 0.5 + 0.5) * uViewport.zw + uViewport.xy) * uTarget.zw;
+                if (uv.x < uvMin.x || uv.x > uvMax.x || uv.y < uvMin.y || uv.y > uvMax.y)
+                    break;
+                Surface scS = surfaceAt(uv * uTarget.xy);
+                if (!scS.sky)
+                {
+                    float rayD = dot(uCamRowW, vec4(sp, 1.0));
+                    if (rayD > scS.dist && (rayD - scS.dist) < stepLen * 2.5)
+                    {
+                        hit = true;
+                        hitUv = uv;
+                        break;
+                    }
+                }
+                tPrev = t;
+                stepLen *= 1.15;
+                t += stepLen;
+            }
+            vec3 skyCol = (uSunColor.rgb * 0.35 + uFogColor.rgb * 0.65 + vec3(0.18, 0.25, 0.36)) * worldFactor;
+            vec3 reflCol = skyCol;
+            if (hit)
+            {
+                float tLo = tPrev;
+                float tHi = t;
+                for (int j = 0; j < 4; ++j)
+                {
+                    float tMid = 0.5 * (tLo + tHi);
+                    vec3 sp = s.world + R * tMid;
+                    vec4 clip = uClipFromWorld * vec4(sp, 1.0);
+                    if (clip.w <= 1e-4) break;
+                    vec2 ndc = clip.xy / clip.w;
+                    vec2 uv = ((ndc * 0.5 + 0.5) * uViewport.zw + uViewport.xy) * uTarget.zw;
+                    Surface scS = surfaceAt(uv * uTarget.xy);
+                    float rayD = dot(uCamRowW, vec4(sp, 1.0));
+                    if (!scS.sky && rayD > scS.dist)
+                    {
+                        tHi = tMid;
+                        hitUv = uv;
+                    }
+                    else
+                    {
+                        tLo = tMid;
+                    }
+                }
+                vec2 edgeD = min(hitUv - uvMin, uvMax - hitUv) / max(uvMax - uvMin, vec2(1e-4));
+                float edgeFade = smoothstep(0.0, 0.08, min(edgeD.x, edgeD.y));
+                vec2 blurR = uTarget.zw * (clamp(uRef0.w, 0.0, 1.0) * 4.5);
+                vec3 ssr = texture(uColor, clamp(hitUv, uvMin, uvMax)).rgb;
+                if (uRef0.w > 0.01)
+                {
+                    ssr = ssr * 0.4 +
+                          texture(uColor, clamp(hitUv + vec2( blurR.x,  blurR.y), uvMin, uvMax)).rgb * 0.15 +
+                          texture(uColor, clamp(hitUv + vec2(-blurR.x,  blurR.y), uvMin, uvMax)).rgb * 0.15 +
+                          texture(uColor, clamp(hitUv + vec2( blurR.x, -blurR.y), uvMin, uvMax)).rgb * 0.15 +
+                          texture(uColor, clamp(hitUv + vec2(-blurR.x, -blurR.y), uvMin, uvMax)).rgb * 0.15;
+                }
+                reflCol = mix(skyCol, ssr * worldFactor, edgeFade);
+            }
+            float fresPow = mix(5.0, 1.5, clamp(uRef0.y, 0.0, 1.0));
+            float fres = mix(0.35, pow(1.0 - max(dot(nSurf, -viewDir), 0.0), fresPow), clamp(uRef0.y, 0.0, 1.0));
+            color = mix(color, reflCol, clamp(refMask * fres, 0.0, 0.85));
+        }
+    }
+
+    if (s.sky && uTodSky.w > 0.5 && (uTodSky.x > 0.001 || uTodSky.y > 0.001)) // FEAT-T10: stylised night/twilight sky
+    {
+        float dark = clamp(uTodSky.x, 0.0, 1.0);
+        float twi = clamp(uTodSky.y, 0.0, 1.0);
+        float skyH = clamp(viewDir.y, 0.0, 1.0);
+        vec3 duskHoriz = vec3(0.95, 0.45, 0.18) * twi * 0.75;
+        vec3 nightHoriz = vec3(0.06, 0.10, 0.24) * dark;
+        vec3 nightZenith = vec3(0.015, 0.025, 0.085);
+        vec3 stylSky = mix(duskHoriz + nightHoriz, nightZenith, pow(skyH, 0.55));
+        float skyBlend = clamp(max(dark * 0.92, twi * 0.42), 0.0, 1.0);
+        color = mix(color, stylSky, skyBlend);
+
+        float starVis = smoothstep(0.30, 0.85, dark) * smoothstep(0.04, 0.32, viewDir.y);
+        if (starVis > 0.001)
+        {
+            vec3 starCell = floor(viewDir * 140.0);
+            vec3 cellHash = fract(sin(vec3(
+                dot(starCell, vec3(127.1, 311.7, 74.7)),
+                dot(starCell, vec3(269.5, 183.3, 246.1)),
+                dot(starCell, vec3(113.5, 271.9, 124.6))
+            )) * 43758.5453);
+            if (cellHash.x > 0.91)
+            {
+                vec3 cellCenter = normalize(starCell + 0.25 + 0.5 * cellHash);
+                float starDist = length(viewDir - cellCenter) * 140.0;
+                float starDisc = 1.0 - smoothstep(0.08, 0.24, starDist);
+                float twinkle = 0.65 + 0.35 * sin(uTodSky.z * 2.6 + cellHash.y * 40.0);
+                vec3 starTint = mix(vec3(0.85, 0.92, 1.0), vec3(1.0, 0.94, 0.80), cellHash.z);
+                color += starTint * (starDisc * twinkle * starVis * 0.95);
+            }
+        }
+
+        if (dark > 0.05)
+        {
+            vec3 moonDir = normalize(uTodMoonDir.xyz);
+            float moonAng = acos(clamp(dot(viewDir, moonDir), -1.0, 1.0));
+            float moonDisc = 1.0 - smoothstep(0.026, 0.032, moonAng);
+            float moonGlow = exp(-moonAng / 0.14) * 0.35;
+            float moonFade = smoothstep(0.05, 0.55, dark) * smoothstep(-0.02, 0.10, viewDir.y);
+            vec3 moonCol = vec3(0.88, 0.94, 1.0);
+            color = mix(color, moonCol * 1.15, moonDisc * moonFade) + moonCol * (moonGlow * moonFade);
+        }
+    }
+
+    if (s.sky && uCloudsInfo.x > 0.5) // FEAT-T9: composite half-res volumetric clouds on sky before fog/bloom/grading
+    {
+        vec4 cl = texture(uCloudsTex, clamp(p * uTarget.zw, vec2(0.0), vec2(1.0)));
+        color = color * (1.0 - cl.a) + cl.rgb;
+    }
+
+    float fog = 0.0; // FEAT-VOLFOG
+    if (uFogvInfo.x > 0.5) // FEAT-VOLFOG FEAT-T8: trilinear froxel lookup; skips old distance fog
+    {
+        int fw = max(int(uFogvRes.x + 0.5), 32);
+        int fh = max(int(uFogvRes.y + 0.5), 18);
+        int steps = clamp(int(uFogvRes.z + 0.5), 8, 64);
         float zFar = max(uFogvInfo.y, 10.0);
         float sampleDist = s.sky ? zFar : min(raySurfDist, zFar);
         vec2 vpUv = clamp((p - uViewport.xy) / uViewport.zw, vec2(0.0), vec2(1.0));
-        vec2 fxy = vpUv * vec2(160.0, 90.0) - 0.5;
-        ivec2 c0 = ivec2(clamp(floor(fxy), vec2(0.0), vec2(159.0, 89.0)));
-        ivec2 c1 = ivec2(clamp(vec2(c0) + 1.0, vec2(0.0), vec2(159.0, 89.0)));
+        vec2 fxy = vpUv * vec2(float(fw), float(fh)) - 0.5;
+        ivec2 c0 = ivec2(clamp(floor(fxy), vec2(0.0), vec2(float(fw - 1), float(fh - 1))));
+        ivec2 c1 = ivec2(clamp(vec2(c0) + 1.0, vec2(0.0), vec2(float(fw - 1), float(fh - 1))));
         vec2 f2 = clamp(fxy - vec2(c0), vec2(0.0), vec2(1.0));
 
-        float kf = clamp(64.0 * log(max(sampleDist, 2.0) / 2.0) / log(zFar / 2.0) - 0.5, 0.0, 63.0);
+        float kf = clamp(float(steps) * log(max(sampleDist, 2.0) / 2.0) / log(zFar / 2.0) - 0.5, 0.0, float(steps - 1));
         int k0 = int(floor(kf));
-        int k1 = min(k0 + 1, 63);
+        int k1 = min(k0 + 1, steps - 1);
         float fk = kf - float(k0);
 
-        ivec2 t0 = ivec2(k0 & 7, k0 >> 3) * ivec2(160, 90);
+        ivec2 t0 = ivec2(k0 & 7, k0 >> 3) * ivec2(fw, fh);
         vec4 s0 = mix(mix(texelFetch(uFogVol, t0 + c0, 0), texelFetch(uFogVol, t0 + ivec2(c1.x, c0.y), 0), f2.x),
                       mix(texelFetch(uFogVol, t0 + ivec2(c0.x, c1.y), 0), texelFetch(uFogVol, t0 + c1, 0), f2.x), f2.y);
-        ivec2 t1 = ivec2(k1 & 7, k1 >> 3) * ivec2(160, 90);
+        ivec2 t1 = ivec2(k1 & 7, k1 >> 3) * ivec2(fw, fh);
         vec4 s1 = mix(mix(texelFetch(uFogVol, t1 + c0, 0), texelFetch(uFogVol, t1 + ivec2(c1.x, c0.y), 0), f2.x),
                       mix(texelFetch(uFogVol, t1 + ivec2(c0.x, c1.y), 0), texelFetch(uFogVol, t1 + c1, 0), f2.x), f2.y);
         vec4 fogVal = mix(s0, s1, fk);
 
         if (!s.sky && raySurfDist > zFar)
         {
-            ivec2 tEnd = ivec2(7 * 160, 7 * 90);
+            int endK = steps - 1;
+            ivec2 tEnd = ivec2(endK & 7, endK >> 3) * ivec2(fw, fh);
             vec4 endCell = mix(mix(texelFetch(uFogLightEnd, tEnd + c0, 0), texelFetch(uFogLightEnd, tEnd + ivec2(c1.x, c0.y), 0), f2.x),
                                mix(texelFetch(uFogLightEnd, tEnd + ivec2(c0.x, c1.y), 0), texelFetch(uFogLightEnd, tEnd + c1, 0), f2.x), f2.y);
             float extraDist = raySurfDist - zFar;
@@ -1322,9 +1672,166 @@ void main()
         }
     }
 
+    // FEAT-T7: water caustics / light refraction outside the water (cave walls, ceilings, shore walls)
+    if (!s.sky && uWaterCauParam.x > 0.0 && uWaterCauExtra.z > 0.5)
+    {
+        vec2 wUv = (s.world.xz - uWaterCauBounds.xy) / max(uWaterCauBounds.zw, vec2(1.0));
+        if (all(greaterThanEqual(wUv, vec2(0.0))) && all(lessThanEqual(wUv, vec2(1.0))))
+        {
+            float localWy = textureLod(uWaterHeight, wUv, 0.0).r + uWaterCauExtra.w;
+            float shoreD = textureLod(uWaterShore, wUv, 0.0).r;
+            float aboveH = s.world.y - localWy;
+            if (aboveH >= 0.0 && aboveH <= uWaterCauParam.y && shoreD <= uWaterCauParam.z)
+            {
+                if (!hasNormal)
+                {
+                    nSurf = normalAt(s, p);
+                    hasNormal = true;
+                    nShadeUse = nSurf;
+                }
+                float cTime = uWaterCauExtra.y;
+                vec2 cProj = (s.world.xz + vec2(s.world.y * 0.45, -s.world.y * 0.35)) * (0.0072 / max(uWaterCauParam.w, 0.1));
+                vec2 cWarp = ((texture(uWaterWaveGrad, cProj * 1.65 + vec2(cTime * 0.020, -cTime * 0.015)).rg - 0.5) * 3.0) * 0.065;
+                vec2 cUv = cProj + cWarp;
+                const mat2 rot38 = mat2(0.78801, 0.61566, -0.61566, 0.78801);
+                float c1 = texture(uWaterSparkle, cUv + vec2(cTime * 0.012, cTime * 0.008)).r;
+                float c2 = texture(uWaterSparkle, (rot38 * cUv) * 1.18 - vec2(cTime * 0.009, -cTime * 0.011)).r;
+                float causticNet = smoothstep(0.18, 0.85, c1 * 0.78 + c2 * 0.28);
+                float hFade = 1.0 - smoothstep(0.0, uWaterCauParam.y, aboveH);
+                float dFade = 1.0 - smoothstep(uWaterCauParam.z * 0.25, uWaterCauParam.z, shoreD);
+                float faceWater = clamp(0.65 - nShadeUse.y * 0.55, 0.15, 1.0);
+                color += vec3(0.72, 0.94, 1.0) * (causticNet * hFade * dFade * faceWater * vShadow * uWaterCauParam.x * 0.55);
+            }
+        }
+    }
+
+    // FEAT-T3: character edge light (rim) using character shadow map mask + silhouette depth edge
+    if (!s.sky && uRimColor.w > 0.0 && (uCharScenery.x > 0.5 || uCharFarScenery.x > 0.5))
+    {
+        float charMask = 0.0;
+        if (uCharScenery.x > 0.5)
+        {
+            vec4 chClip = uCharFromWorld * vec4(s.world, 1.0);
+            vec2 chUv = chClip.xy * 0.5 + 0.5;
+            if (all(greaterThan(chUv, vec2(0.0))) && all(lessThan(chUv, vec2(1.0))))
+            {
+                float cz = chClip.z * 0.5 + 0.5;
+                float cNear = texture(uCharMap, vec3(chUv, clamp(cz - 0.025, 0.0, 1.0)));
+                float cFar = texture(uCharMap, vec3(chUv, clamp(cz + 0.002, 0.0, 1.0)));
+                charMask = clamp(cNear - cFar, 0.0, 1.0);
+            }
+        }
+        else if (uCharFarScenery.x > 0.5)
+        {
+            vec4 chClip = uCharFarFromWorld * vec4(s.world, 1.0);
+            vec2 chUv = chClip.xy * 0.5 + 0.5;
+            if (all(greaterThan(chUv, vec2(0.0))) && all(lessThan(chUv, vec2(1.0))))
+            {
+                float cz = chClip.z * 0.5 + 0.5;
+                float cNear = texture(uCharFarMap, vec3(chUv, clamp(cz - 0.025, 0.0, 1.0)));
+                float cFar = texture(uCharFarMap, vec3(chUv, clamp(cz + 0.002, 0.0, 1.0)));
+                charMask = clamp(cNear - cFar, 0.0, 1.0);
+            }
+        }
+        if (charMask > 0.05)
+        {
+            float rw = max(uRimParam.x, 0.5);
+            vec2 vpMin = uViewport.xy + 0.5;
+            vec2 vpMax = uViewport.xy + uViewport.zw - 0.5;
+            float d0 = surfaceAt(clamp(p + vec2( rw,  0.0), vpMin, vpMax)).dist;
+            float d1 = surfaceAt(clamp(p + vec2(-rw,  0.0), vpMin, vpMax)).dist;
+            float d2 = surfaceAt(clamp(p + vec2( 0.0,  rw), vpMin, vpMax)).dist;
+            float d3 = surfaceAt(clamp(p + vec2( 0.0, -rw), vpMin, vpMax)).dist;
+            float maxJump = max(max(d0, d1), max(d2, d3)) - s.dist;
+            float silEdge = smoothstep(4.0, 22.0, maxJump);
+            if (!hasNormal)
+            {
+                nSurf = normalAt(s, p);
+                hasNormal = true;
+                nShadeUse = nSurf;
+            }
+            vec3 vDir = normalize(uCamPos.xyz - s.world);
+            float fresRim = pow(1.0 - max(dot(nShadeUse, vDir), 0.0), 2.5);
+            float edgeMask = max(silEdge, fresRim * 0.65);
+            float sunSide = (uSunDir.w > 0.5) ? smoothstep(-0.15, 0.55, dot(nShadeUse, normalize(uSunDir.xyz))) : 0.75;
+            float distFade = 1.0 - smoothstep(450.0, 1400.0, s.dist);
+            color += uRimColor.rgb * (uRimColor.w * charMask * edgeMask * sunSide * distFade);
+        }
+    }
+
     // Only the picture's detail is blurred; the darkening and fog above stay.
-    if (uBloom.x > 0.0) // FEAT-DOF1: old depthOfFieldDelta removed
-        color += bloomColor(p) * worldFactor; // FEAT-NIGHT
+    if (uBloom.x > 0.0) // FEAT-DOF1 FEAT-T3: old depthOfFieldDelta removed
+    {
+        vec3 bCol = bloomColor(p) * worldFactor; // FEAT-NIGHT
+        if (uGlowTint.w > 0.5)
+            bCol *= uGlowTint.rgb;
+        color += bCol;
+    }
+
+    if (uWeather0.x > 0.001) // FEAT-T12: 3 depth layers of hashed wind-slanted rain streaks
+    {
+        vec2 vpUv = (p - uViewport.xy) / max(uViewport.zw, vec2(1.0));
+        float rainAmt = clamp(uWeather0.x, 0.0, 1.0);
+        float wTime = uWeather1.x;
+        float slant = 0.14 + 0.12 * uWeather1.y;
+        float rainAccum = 0.0;
+        for (int l = 0; l < 3; ++l)
+        {
+            float fl = float(l);
+            float layerDist = (l == 0) ? 180.0 : ((l == 1) ? 450.0 : 950.0);
+            if (!s.sky && s.dist < layerDist)
+                continue;
+            float scaleX = mix(110.0, 220.0, fl * 0.5);
+            float scaleY = mix(8.0, 16.0, fl * 0.5);
+            float fallSpd = mix(4.2, 2.5, fl * 0.5);
+            vec2 ruv = vec2((vpUv.x + vpUv.y * slant) * scaleX + fl * 17.3,
+                            vpUv.y * scaleY - wTime * fallSpd + fl * 9.1);
+            vec2 cell = floor(ruv);
+            vec2 f = fract(ruv);
+            float h = fract(sin(dot(cell, vec2(127.1 + fl * 31.0, 311.7))) * 43758.5453);
+            if (h > 0.84)
+            {
+                float xOff = 0.25 + 0.5 * fract(h * 19.7);
+                float dx = abs(f.x - xOff);
+                float streak = (1.0 - smoothstep(0.02, 0.12, dx)) * smoothstep(0.0, 0.25, f.y) * (1.0 - smoothstep(0.65, 1.0, f.y));
+                float nearBoost = mix(1.0, 0.42, fl * 0.5);
+                rainAccum += streak * nearBoost;
+            }
+        }
+        color += vec3(0.72, 0.80, 0.90) * (clamp(rainAccum, 0.0, 1.0) * rainAmt * 0.38);
+    }
+
+    if (uWeather0.y > 0.001) // FEAT-T12: cartoon wind streaks (long thin curved white lines)
+    {
+        vec2 vpUv = (p - uViewport.xy) / max(uViewport.zw, vec2(1.0));
+        float windAmt = clamp(uWeather0.y, 0.0, 1.0);
+        float wTime = uWeather1.x;
+        float wAccum = 0.0;
+        for (int l = 0; l < 2; ++l)
+        {
+            float fl = float(l);
+            float spd = 0.55 + fl * 0.25;
+            float uShift = vpUv.x - wTime * spd + fl * 0.37;
+            float curveY = vpUv.y * (5.5 + fl * 2.5) + 0.22 * sin(uShift * 8.5 + fl * 2.1);
+            float row = floor(curveY);
+            float fy = fract(curveY);
+            float rh = fract(sin(row * 91.7 + fl * 17.3) * 43758.5453);
+            if (rh > 0.58)
+            {
+                float lineDist = abs(fy - (0.3 + 0.4 * fract(rh * 13.1)));
+                float thin = 1.0 - smoothstep(0.015, 0.055, lineDist);
+                float seg = fract(uShift * (1.2 + 0.6 * fract(rh * 7.3)) + rh * 5.0);
+                float dash = smoothstep(0.05, 0.25, seg) * (1.0 - smoothstep(0.55, 0.82, seg));
+                wAccum += thin * dash * 0.65;
+            }
+        }
+        color += vec3(0.95, 0.97, 1.0) * (clamp(wAccum, 0.0, 1.0) * windAmt * 0.35);
+    }
+
+    if (uWeather0.w > 0.001) // FEAT-T12: storm lightning flash
+    {
+        color += vec3(0.18, 0.22, 0.30) * (uWeather0.w * (s.sky ? 1.0 : 0.25));
+    }
 
     if (uGrade.x > 0.0)
         color = grading(color);
@@ -1563,6 +2070,109 @@ void main()
                     color = uLampColor[i].rgb;
                 else if (distPx <= rimR)
                     color = isSel ? vec3(1.0) : vec3(0.05);
+            }
+        }
+        // FEAT-T1: wire gizmo for selected non-point lamp (direction + shape)
+        if (selIdx >= 0 && selIdx < lampCount)
+        {
+            int lType = int(uLampDir[selIdx].w + 0.5);
+            if (lType != 0)
+            {
+                vec3 lPos = uLampPosRadius[selIdx].xyz;
+                float r = uLampPosRadius[selIdx].w;
+                vec3 dir = normalize(uLampDir[selIdx].xyz);
+                vec3 upRef = (abs(dir.y) < 0.99) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+                vec3 lRight = normalize(cross(upRef, dir));
+                vec3 lUp = cross(dir, lRight);
+                float gLen = min(max(r, 20.0), 160.0);
+                vec3 gCol = mix(uLampColor[selIdx].rgb, vec3(1.0, 0.95, 0.6), 0.5);
+
+                #define DRAW_LAMP_SEG(SEG_A, SEG_B, SEG_COL, SEG_THICK) \
+                { \
+                    vec3 _a = (SEG_A); \
+                    vec3 _b = (SEG_B); \
+                    vec4 _ca = uClipFromWorld * vec4(_a, 1.0); \
+                    vec4 _cb = uClipFromWorld * vec4(_b, 1.0); \
+                    if (_ca.w > 0.01 || _cb.w > 0.01) { \
+                        if (_ca.w <= 0.01) { \
+                            float _k = (0.01 - _ca.w) / (_cb.w - _ca.w); \
+                            _a = mix(_a, _b, _k); \
+                            _ca = mix(_ca, _cb, _k); \
+                        } else if (_cb.w <= 0.01) { \
+                            float _k = (0.01 - _cb.w) / (_ca.w - _cb.w); \
+                            _b = mix(_b, _a, _k); \
+                            _cb = mix(_cb, _ca, _k); \
+                        } \
+                        vec2 _sa = (_ca.xy / _ca.w * 0.5 + 0.5) * uViewport.zw + uViewport.xy; \
+                        vec2 _sb = (_cb.xy / _cb.w * 0.5 + 0.5) * uViewport.zw + uViewport.xy; \
+                        vec2 _ab = _sb - _sa; \
+                        float _ab2 = dot(_ab, _ab); \
+                        float _t2 = (_ab2 > 1e-4) ? clamp(dot(p - _sa, _ab) / _ab2, 0.0, 1.0) : 0.0; \
+                        float _dpx = length(p - (_sa + _ab * _t2)); \
+                        if (_dpx <= (SEG_THICK)) { \
+                            float _wa = 1.0 / _ca.w; \
+                            float _wb = 1.0 / _cb.w; \
+                            float _t3 = (_t2 * _wb) / mix(_wa, _wb, _t2); \
+                            vec3 _wp = mix(_a, _b, _t3); \
+                            float _segDist = dot(uCamRowW, vec4(_wp, 1.0)); \
+                            bool _behind = !s.sky && (_segDist > s.dist + 2.0); \
+                            float _alpha = _behind ? 0.25 : 0.90; \
+                            float _aa = 1.0 - smoothstep((SEG_THICK) - 0.8, (SEG_THICK), _dpx); \
+                            color = mix(color, (SEG_COL), _alpha * _aa); \
+                        } \
+                    } \
+                }
+
+                DRAW_LAMP_SEG(lPos, lPos + dir * gLen, vec3(1.0, 0.95, 0.55), 1.6);
+                if (lType == 1) // Cone wire gizmo
+                {
+                    float halfRad = clamp(uLampShape[selIdx].w, 0.02, 1.48);
+                    float coneR = gLen * tan(halfRad);
+                    vec3 baseC = lPos + dir * gLen;
+                    DRAW_LAMP_SEG(lPos, baseC + lRight * coneR, gCol, 1.3);
+                    DRAW_LAMP_SEG(lPos, baseC - lRight * coneR, gCol, 1.3);
+                    DRAW_LAMP_SEG(lPos, baseC + lUp * coneR, gCol, 1.3);
+                    DRAW_LAMP_SEG(lPos, baseC - lUp * coneR, gCol, 1.3);
+                    for (int k = 0; k < 8; ++k)
+                    {
+                        float a0 = float(k) * 0.78539816;
+                        float a1 = float(k + 1) * 0.78539816;
+                        vec3 p0 = baseC + (lRight * cos(a0) + lUp * sin(a0)) * coneR;
+                        vec3 p1 = baseC + (lRight * cos(a1) + lUp * sin(a1)) * coneR;
+                        DRAW_LAMP_SEG(p0, p1, gCol, 1.2);
+                    }
+                }
+                else if (lType == 2) // Directional patch gizmo (4 parallel rays)
+                {
+                    float off = min(r * 0.25, 35.0);
+                    vec3 c0 = lPos + lRight * off + lUp * off;
+                    vec3 c1 = lPos - lRight * off + lUp * off;
+                    vec3 c2 = lPos - lRight * off - lUp * off;
+                    vec3 c3 = lPos + lRight * off - lUp * off;
+                    DRAW_LAMP_SEG(c0, c0 + dir * gLen, gCol, 1.2);
+                    DRAW_LAMP_SEG(c1, c1 + dir * gLen, gCol, 1.2);
+                    DRAW_LAMP_SEG(c2, c2 + dir * gLen, gCol, 1.2);
+                    DRAW_LAMP_SEG(c3, c3 + dir * gLen, gCol, 1.2);
+                }
+                else // Type 3: Rectangle area gizmo
+                {
+                    float hw = uLampShape[selIdx].x * 0.5;
+                    float hh = uLampShape[selIdx].y * 0.5;
+                    vec3 c0 = lPos + lRight * hw + lUp * hh;
+                    vec3 c1 = lPos - lRight * hw + lUp * hh;
+                    vec3 c2 = lPos - lRight * hw - lUp * hh;
+                    vec3 c3 = lPos + lRight * hw - lUp * hh;
+                    DRAW_LAMP_SEG(c0, c1, gCol, 1.5);
+                    DRAW_LAMP_SEG(c1, c2, gCol, 1.5);
+                    DRAW_LAMP_SEG(c2, c3, gCol, 1.5);
+                    DRAW_LAMP_SEG(c3, c0, gCol, 1.5);
+                    float rayL = min(gLen, 60.0);
+                    DRAW_LAMP_SEG(c0, c0 + dir * rayL, gCol * 0.85, 1.1);
+                    DRAW_LAMP_SEG(c1, c1 + dir * rayL, gCol * 0.85, 1.1);
+                    DRAW_LAMP_SEG(c2, c2 + dir * rayL, gCol * 0.85, 1.1);
+                    DRAW_LAMP_SEG(c3, c3 + dir * rayL, gCol * 0.85, 1.1);
+                }
+                #undef DRAW_LAMP_SEG
             }
         }
     }

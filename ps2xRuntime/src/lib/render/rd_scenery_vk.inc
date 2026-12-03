@@ -23,6 +23,9 @@ struct RdSceneryVkState {
     size_t lastLoggedVerts = 0; // FEAT-SCN4
     size_t lastLoggedLines = 0; // FEAT-SCN4
     uint64_t uploadedGen = 0;
+    std::vector<uint32_t> pieceFirstTriIdx; // FEAT-T5
+    std::vector<uint32_t> pieceTriIdxCount; // FEAT-T5
+    std::vector<std::array<float, 3>> piecePivots; // FEAT-T5
 
     std::vector<RdSceneryRetiredBuf> retired;
     uint32_t lastTickCurFrame = UINT32_MAX; // FEAT-SCN5
@@ -197,13 +200,29 @@ bool sceneryEnsureBuffers()
     edgeKeys.reserve(totalTris * 3u);
     std::vector<uint32_t> triIndices; // FEAT-SCN4
     triIndices.reserve(totalTris * 3u); // FEAT-SCN4
+    std::vector<uint32_t> pFirstTri(scenery->pieces.size(), 0u); // FEAT-T5
+    std::vector<uint32_t> pTriCount(scenery->pieces.size(), 0u); // FEAT-T5
+    std::vector<std::array<float, 3>> pPivots(scenery->pieces.size(), {0.0f, 0.0f, 0.0f}); // FEAT-T5
 
     uint32_t baseVertex = 0;
-    for (const RdSceneryPiece &p : scenery->pieces)
+    for (size_t pi = 0; pi < scenery->pieces.size(); ++pi)
     {
+        const RdSceneryPiece &p = scenery->pieces[pi];
         const uint32_t pieceVerts = static_cast<uint32_t>(p.positions.size() / 3u);
         if (pieceVerts == 0 || p.indices.size() < 3u)
             continue;
+        float mnX = 1e30f, mnY = 1e30f, mnZ = 1e30f, mxX = -1e30f, mxZ = -1e30f;
+        for (uint32_t vi = 0; vi < pieceVerts; ++vi)
+        {
+            const float px = p.positions[vi * 3u + 0u];
+            const float py = p.positions[vi * 3u + 1u];
+            const float pz = p.positions[vi * 3u + 2u];
+            mnX = std::min(mnX, px); mxX = std::max(mxX, px);
+            mnY = std::min(mnY, py);
+            mnZ = std::min(mnZ, pz); mxZ = std::max(mxZ, pz);
+        }
+        pPivots[pi] = {0.5f * (mnX + mxX), mnY, 0.5f * (mnZ + mxZ)};
+        pFirstTri[pi] = static_cast<uint32_t>(triIndices.size());
         verts.insert(verts.end(), p.positions.begin(), p.positions.end());
 
         const size_t triCount = p.indices.size() / 3u;
@@ -229,6 +248,7 @@ bool sceneryEnsureBuffers()
                     edgeKeys.push_back((static_cast<uint64_t>(a) << 32u) | static_cast<uint64_t>(b));
             }
         }
+        pTriCount[pi] = static_cast<uint32_t>(triIndices.size()) - pFirstTri[pi];
         baseVertex += pieceVerts;
     }
 
@@ -275,6 +295,9 @@ bool sceneryEnsureBuffers()
     s_scn.indexCount = indices.size();
     s_scn.triIndexCount = triIndices.size(); // FEAT-SCN4
     s_scn.uploadedGen = gen;
+    s_scn.pieceFirstTriIdx = std::move(pFirstTri); // FEAT-T5
+    s_scn.pieceTriIdxCount = std::move(pTriCount); // FEAT-T5
+    s_scn.piecePivots = std::move(pPivots); // FEAT-T5
 
     const size_t lineCount = s_scn.indexCount / 2u; // FEAT-SCN4
     if (s_scn.vertexCount != s_scn.lastLoggedVerts || lineCount != s_scn.lastLoggedLines) // FEAT-SCN4
@@ -816,6 +839,37 @@ bool sceneryUpdateSunMap(const float camPos[3], const float camFwd[3], const flo
     vkCmdBindVertexBuffers(s_vk.cmd, 0, 1, &s_scn.vertexBuffer.buffer, &vbOffset);
     vkCmdBindIndexBuffer(s_vk.cmd, s_scn.triIndexBuffer.buffer, 0, VK_INDEX_TYPE_UINT32);
     vkCmdDrawIndexed(s_vk.cmd, static_cast<uint32_t>(s_scn.triIndexCount), 1, 0, 0, 0);
+    { // FEAT-T5: draw cloned scenery pieces into near sun shadow map
+        const RdLampSnapshot cloneSnap = ps2xLampsSnapshot();
+        for (const RdClone &cl : cloneSnap.clones)
+        {
+            size_t pi = 0;
+            if (!ps2xSceneryFindPieceIndex(cl.source, pi) || pi >= s_scn.pieceTriIdxCount.size() || s_scn.pieceTriIdxCount[pi] == 0u)
+                continue;
+            const float *piv = s_scn.piecePivots[pi].data();
+            const float yawRad = cl.yaw * (3.14159265358979323846f / 180.0f);
+            const float c = std::cos(yawRad) * cl.scale;
+            const float s = std::sin(yawRad) * cl.scale;
+            const float sc = cl.scale;
+            const float model[16] = {
+                c, 0.0f, -s, 0.0f,
+                0.0f, sc, 0.0f, 0.0f,
+                s, 0.0f, c, 0.0f,
+                cl.pos[0] - (c * piv[0] + s * piv[2]),
+                cl.pos[1] - sc * piv[1],
+                cl.pos[2] - (-s * piv[0] + c * piv[2]),
+                1.0f};
+            float mvp[16]{};
+            for (int col = 0; col < 4; ++col)
+                for (int row = 0; row < 4; ++row)
+                    mvp[col * 4 + row] = s_scn.sunFromWorld[0 * 4 + row] * model[col * 4 + 0] +
+                                         s_scn.sunFromWorld[1 * 4 + row] * model[col * 4 + 1] +
+                                         s_scn.sunFromWorld[2 * 4 + row] * model[col * 4 + 2] +
+                                         s_scn.sunFromWorld[3 * 4 + row] * model[col * 4 + 3];
+            vkCmdPushConstants(s_vk.cmd, s_scn.sunPipeLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, 64u, mvp);
+            vkCmdDrawIndexed(s_vk.cmd, s_scn.pieceTriIdxCount[pi], 1, s_scn.pieceFirstTriIdx[pi], 0, 0);
+        }
+    }
     vkCmdEndRendering(s_vk.cmd);
 
     imageBarrier(s_vk.cmd, s_scn.sunDepthImage, VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1,
@@ -995,6 +1049,37 @@ bool sceneryUpdateFarMap(const float camPos[3], const float sunDir[3]) // FIX-SC
     vkCmdBindVertexBuffers(s_vk.cmd, 0, 1, &s_scn.vertexBuffer.buffer, &vbOffset);
     vkCmdBindIndexBuffer(s_vk.cmd, s_scn.triIndexBuffer.buffer, 0, VK_INDEX_TYPE_UINT32);
     vkCmdDrawIndexed(s_vk.cmd, static_cast<uint32_t>(s_scn.triIndexCount), 1, 0, 0, 0);
+    { // FEAT-T5: draw cloned scenery pieces into far sun shadow map
+        const RdLampSnapshot cloneSnap = ps2xLampsSnapshot();
+        for (const RdClone &cl : cloneSnap.clones)
+        {
+            size_t pi = 0;
+            if (!ps2xSceneryFindPieceIndex(cl.source, pi) || pi >= s_scn.pieceTriIdxCount.size() || s_scn.pieceTriIdxCount[pi] == 0u)
+                continue;
+            const float *piv = s_scn.piecePivots[pi].data();
+            const float yawRad = cl.yaw * (3.14159265358979323846f / 180.0f);
+            const float c = std::cos(yawRad) * cl.scale;
+            const float s = std::sin(yawRad) * cl.scale;
+            const float sc = cl.scale;
+            const float model[16] = {
+                c, 0.0f, -s, 0.0f,
+                0.0f, sc, 0.0f, 0.0f,
+                s, 0.0f, c, 0.0f,
+                cl.pos[0] - (c * piv[0] + s * piv[2]),
+                cl.pos[1] - sc * piv[1],
+                cl.pos[2] - (-s * piv[0] + c * piv[2]),
+                1.0f};
+            float mvp[16]{};
+            for (int col = 0; col < 4; ++col)
+                for (int row = 0; row < 4; ++row)
+                    mvp[col * 4 + row] = s_scn.farFromWorld[0 * 4 + row] * model[col * 4 + 0] +
+                                         s_scn.farFromWorld[1 * 4 + row] * model[col * 4 + 1] +
+                                         s_scn.farFromWorld[2 * 4 + row] * model[col * 4 + 2] +
+                                         s_scn.farFromWorld[3 * 4 + row] * model[col * 4 + 3];
+            vkCmdPushConstants(s_vk.cmd, s_scn.sunPipeLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, 64u, mvp);
+            vkCmdDrawIndexed(s_vk.cmd, s_scn.pieceTriIdxCount[pi], 1, s_scn.pieceFirstTriIdx[pi], 0, 0);
+        }
+    }
     vkCmdEndRendering(s_vk.cmd);
 
     imageBarrier(s_vk.cmd, s_scn.farDepthImage, VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1,
@@ -2047,6 +2132,437 @@ void sceneryDestroy()
     s_scn.dummyLayoutInit = false; // FEAT-SCN4
     s_scn.pipelineSamples = VK_SAMPLE_COUNT_1_BIT;
     s_scn.pipelineFormat = VK_FORMAT_UNDEFINED;
+}
+
+// FEAT-T5: cloned scenery piece colour+depth rendering
+struct CloneVert
+{
+    float pos[3];
+    float uv[2];
+    float normal[3];
+};
+
+struct ClonePush
+{
+    float mvp[16];
+    float tint[4];
+    float localSun[4];
+};
+static_assert(sizeof(ClonePush) == 96u, "ClonePush std140");
+
+struct CloneBatch
+{
+    int16_t texIdx = -1;
+    uint32_t firstVert = 0;
+    uint32_t vertCount = 0;
+};
+
+struct ClonePieceGpu
+{
+    BufferCopy vb{};
+    float pivot[3] = {0.0f, 0.0f, 0.0f};
+    std::vector<CloneBatch> batches;
+};
+
+struct CloneTexGpu
+{
+    VkImage img = VK_NULL_HANDLE;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+};
+
+struct RdCloneVkState
+{
+    VkDescriptorSetLayout setLayout = VK_NULL_HANDLE;
+    VkPipelineLayout pipeLayout = VK_NULL_HANDLE;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    VkPipeline pipelineMsaa = VK_NULL_HANDLE;
+    VkSampleCountFlagBits msaaSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkDescriptorPool descPool = VK_NULL_HANDLE;
+    CloneTexGpu whiteTex{};
+    uint64_t cachedGen = 0;
+    std::unordered_map<int16_t, CloneTexGpu> texCache;
+    std::unordered_map<size_t, ClonePieceGpu> pieceCache;
+    std::unordered_set<std::string> loggedMissing;
+};
+RdCloneVkState s_clones;
+
+void cloneDestroyTex(CloneTexGpu &t)
+{
+    if (t.view != VK_NULL_HANDLE) vkDestroyImageView(s_vk.device, t.view, nullptr);
+    if (t.img != VK_NULL_HANDLE) vkDestroyImage(s_vk.device, t.img, nullptr);
+    if (t.mem != VK_NULL_HANDLE) vkFreeMemory(s_vk.device, t.mem, nullptr);
+    t = CloneTexGpu{};
+}
+
+void cloneClearSceneCache()
+{
+    for (auto &kv : s_clones.pieceCache)
+        sceneryDestroyBuffer(kv.second.vb);
+    s_clones.pieceCache.clear();
+    for (auto &kv : s_clones.texCache)
+        cloneDestroyTex(kv.second);
+    s_clones.texCache.clear();
+    if (s_clones.descPool != VK_NULL_HANDLE)
+        vkResetDescriptorPool(s_vk.device, s_clones.descPool, 0);
+    s_clones.whiteTex.set = VK_NULL_HANDLE;
+    s_clones.loggedMissing.clear();
+}
+
+bool cloneEnsurePipeline(bool useMsaa)
+{
+    const VkSampleCountFlagBits samples = useMsaa ? s_vk.msaaSamples : VK_SAMPLE_COUNT_1_BIT;
+    VkPipeline &targetPipe = useMsaa ? s_clones.pipelineMsaa : s_clones.pipeline;
+    if (useMsaa && s_clones.msaaSamples != samples && s_clones.pipelineMsaa != VK_NULL_HANDLE)
+    {
+        vkDestroyPipeline(s_vk.device, s_clones.pipelineMsaa, nullptr);
+        s_clones.pipelineMsaa = VK_NULL_HANDLE;
+    }
+    if (targetPipe != VK_NULL_HANDLE && s_clones.descPool != VK_NULL_HANDLE)
+        return true;
+
+    if (s_clones.setLayout == VK_NULL_HANDLE)
+    {
+        const VkDescriptorSetLayoutBinding b{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+        const VkDescriptorSetLayoutCreateInfo dci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 1, &b};
+        if (vkCreateDescriptorSetLayout(s_vk.device, &dci, nullptr, &s_clones.setLayout) != VK_SUCCESS)
+            return false;
+    }
+    if (s_clones.pipeLayout == VK_NULL_HANDLE)
+    {
+        const VkPushConstantRange pcr{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(ClonePush)};
+        const VkPipelineLayoutCreateInfo pci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &s_clones.setLayout, 1, &pcr};
+        if (vkCreatePipelineLayout(s_vk.device, &pci, nullptr, &s_clones.pipeLayout) != VK_SUCCESS)
+            return false;
+    }
+    if (s_clones.descPool == VK_NULL_HANDLE)
+    {
+        const VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 256u};
+        const VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 256u, 1, &ps};
+        if (vkCreateDescriptorPool(s_vk.device, &dpci, nullptr, &s_clones.descPool) != VK_SUCCESS)
+            return false;
+    }
+    if (s_clones.whiteTex.img == VK_NULL_HANDLE)
+    {
+        if (!createImageAndView(1u, 1u, VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_1_BIT,
+                                VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                                VK_IMAGE_ASPECT_COLOR_BIT, s_clones.whiteTex.img, s_clones.whiteTex.mem, s_clones.whiteTex.view))
+            return false;
+        BufferCopy stg{};
+        if (createHostBuffer(4u, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, stg) && stg.mapped)
+        {
+            const uint8_t white[4] = {255u, 255u, 255u, 255u};
+            std::memcpy(stg.mapped, white, 4u);
+            imageBarrier(s_vk.cmd, s_clones.whiteTex.img, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                         VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                         VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            VkBufferImageCopy reg{};
+            reg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            reg.imageExtent = {1u, 1u, 1u};
+            vkCmdCopyBufferToImage(s_vk.cmd, stg.buffer, s_clones.whiteTex.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &reg);
+            imageBarrier(s_vk.cmd, s_clones.whiteTex.img, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                         VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            sceneryDestroyBuffer(stg);
+        }
+    }
+
+    const std::filesystem::path shaderDir = getExeDir() / "shaders";
+    const VkShaderModule vert = createShaderModuleFromFile(shaderDir / "clone.vert.spv");
+    const VkShaderModule frag = createShaderModuleFromFile(shaderDir / "clone.frag.spv");
+    bool ok = (vert != VK_NULL_HANDLE && frag != VK_NULL_HANDLE);
+    if (ok)
+    {
+        VkPipelineShaderStageCreateInfo stages[2]{};
+        stages[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, vert, "main", nullptr};
+        stages[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, frag, "main", nullptr};
+        const VkVertexInputBindingDescription bind{0, sizeof(CloneVert), VK_VERTEX_INPUT_RATE_VERTEX};
+        const VkVertexInputAttributeDescription attrs[3] = {
+            {0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(CloneVert, pos)},
+            {1, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(CloneVert, uv)},
+            {2, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(CloneVert, normal)}};
+        const VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO, nullptr, 0, 1, &bind, 3, attrs};
+        const VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, nullptr, 0, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_FALSE};
+        const VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, nullptr, 0, 1, nullptr, 1, nullptr};
+        VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+        rs.polygonMode = VK_POLYGON_MODE_FILL;
+        rs.cullMode = VK_CULL_MODE_NONE;
+        rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+        rs.lineWidth = 1.0f;
+        VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+        ms.rasterizationSamples = samples;
+        VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+        ds.depthTestEnable = VK_TRUE;
+        ds.depthWriteEnable = VK_TRUE;
+        ds.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
+        VkPipelineColorBlendAttachmentState cbAtt{};
+        cbAtt.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+        const VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, nullptr, 0, VK_FALSE, VK_LOGIC_OP_COPY, 1, &cbAtt, {0, 0, 0, 0}};
+        const VkDynamicState dynS[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+        const VkPipelineDynamicStateCreateInfo dyn{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, nullptr, 0, 2, dynS};
+        const VkFormat cFmt = VK_FORMAT_R8G8B8A8_UNORM;
+        const VkPipelineRenderingCreateInfo rend{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, nullptr, 0, 1, &cFmt, VK_FORMAT_D32_SFLOAT, VK_FORMAT_UNDEFINED};
+        VkGraphicsPipelineCreateInfo gpci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &rend};
+        gpci.stageCount = 2; gpci.pStages = stages; gpci.pVertexInputState = &vi; gpci.pInputAssemblyState = &ia;
+        gpci.pViewportState = &vp; gpci.pRasterizationState = &rs; gpci.pMultisampleState = &ms;
+        gpci.pDepthStencilState = &ds; gpci.pColorBlendState = &cb; gpci.pDynamicState = &dyn; gpci.layout = s_clones.pipeLayout;
+        ok = (vkCreateGraphicsPipelines(s_vk.device, VK_NULL_HANDLE, 1, &gpci, nullptr, &targetPipe) == VK_SUCCESS);
+        if (ok && useMsaa)
+            s_clones.msaaSamples = samples;
+    }
+    if (vert != VK_NULL_HANDLE) vkDestroyShaderModule(s_vk.device, vert, nullptr);
+    if (frag != VK_NULL_HANDLE) vkDestroyShaderModule(s_vk.device, frag, nullptr);
+    return ok;
+}
+
+VkDescriptorSet cloneGetTexSet(const RdScenery &scn, int16_t texIdx)
+{
+    const VkSampler samp = getOrCreateSampler(SamplerKey{rdgfx::TextureFilter::Linear, rdgfx::TextureFilter::Linear,
+                                                         rdgfx::TextureWrap::Repeat, rdgfx::TextureWrap::Repeat});
+    auto allocAndWrite = [&](VkImageView view, VkDescriptorSet &outSet) -> bool {
+        const VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, s_clones.descPool, 1, &s_clones.setLayout};
+        if (vkAllocateDescriptorSets(s_vk.device, &dsai, &outSet) != VK_SUCCESS)
+            return false;
+        const VkDescriptorImageInfo dii{samp, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        const VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, outSet, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &dii, nullptr, nullptr};
+        vkUpdateDescriptorSets(s_vk.device, 1, &w, 0, nullptr);
+        return true;
+    };
+    if (texIdx < 0 || static_cast<size_t>(texIdx) >= scn.textures.size() || !scn.textures[texIdx] ||
+        scn.textures[texIdx]->width == 0u || scn.textures[texIdx]->height == 0u ||
+        scn.textures[texIdx]->rgb.size() < static_cast<size_t>(scn.textures[texIdx]->width) * scn.textures[texIdx]->height * 3u)
+    {
+        if (s_clones.whiteTex.set == VK_NULL_HANDLE)
+            allocAndWrite(s_clones.whiteTex.view, s_clones.whiteTex.set);
+        return s_clones.whiteTex.set;
+    }
+    auto it = s_clones.texCache.find(texIdx);
+    if (it != s_clones.texCache.end() && it->second.set != VK_NULL_HANDLE)
+        return it->second.set;
+    const RdSceneryTexture &tex = *scn.textures[texIdx];
+    CloneTexGpu gpu{};
+    if (!createImageAndView(tex.width, tex.height, VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_1_BIT,
+                            VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                            VK_IMAGE_ASPECT_COLOR_BIT, gpu.img, gpu.mem, gpu.view))
+        return VK_NULL_HANDLE;
+    const size_t pxCount = static_cast<size_t>(tex.width) * tex.height;
+    BufferCopy stg{};
+    if (!createHostBuffer(pxCount * 4u, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, stg) || !stg.mapped)
+    {
+        sceneryDestroyBuffer(stg);
+        cloneDestroyTex(gpu);
+        return VK_NULL_HANDLE;
+    }
+    uint8_t *dst = static_cast<uint8_t *>(stg.mapped);
+    for (size_t i = 0; i < pxCount; ++i)
+    {
+        dst[i * 4u + 0u] = tex.rgb[i * 3u + 0u];
+        dst[i * 4u + 1u] = tex.rgb[i * 3u + 1u];
+        dst[i * 4u + 2u] = tex.rgb[i * 3u + 2u];
+        dst[i * 4u + 3u] = 255u;
+    }
+    imageBarrier(s_vk.cmd, gpu.img, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                 VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                 VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    VkBufferImageCopy reg{};
+    reg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    reg.imageExtent = {tex.width, tex.height, 1u};
+    vkCmdCopyBufferToImage(s_vk.cmd, stg.buffer, gpu.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &reg);
+    imageBarrier(s_vk.cmd, gpu.img, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                 VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                 VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    sceneryDestroyBuffer(stg);
+    if (!allocAndWrite(gpu.view, gpu.set))
+    {
+        cloneDestroyTex(gpu);
+        return VK_NULL_HANDLE;
+    }
+    s_clones.texCache[texIdx] = gpu;
+    return gpu.set;
+}
+
+const ClonePieceGpu *cloneEnsurePieceGpu(const RdScenery &scn, size_t pi)
+{
+    auto it = s_clones.pieceCache.find(pi);
+    if (it != s_clones.pieceCache.end())
+        return &it->second;
+    if (pi >= scn.pieces.size())
+        return nullptr;
+    const RdSceneryPiece &pc = scn.pieces[pi];
+    const size_t nv = pc.positions.size() / 3u;
+    const size_t nTris = pc.indices.size() / 3u;
+    if (nv == 0u || nTris == 0u)
+        return nullptr;
+
+    std::unordered_map<int16_t, std::vector<CloneVert>> byTex;
+    float mnX = 1e30f, mnY = 1e30f, mnZ = 1e30f, mxX = -1e30f, mxZ = -1e30f;
+    for (size_t vi = 0; vi < nv; ++vi)
+    {
+        const float px = pc.positions[vi * 3u + 0u];
+        const float py = pc.positions[vi * 3u + 1u];
+        const float pz = pc.positions[vi * 3u + 2u];
+        mnX = std::min(mnX, px); mxX = std::max(mxX, px);
+        mnY = std::min(mnY, py);
+        mnZ = std::min(mnZ, pz); mxZ = std::max(mxZ, pz);
+    }
+    for (size_t ti = 0; ti < nTris; ++ti)
+    {
+        const uint32_t i0 = pc.indices[ti * 3u + 0u];
+        const uint32_t i1 = pc.indices[ti * 3u + 1u];
+        const uint32_t i2 = pc.indices[ti * 3u + 2u];
+        if (i0 >= nv || i1 >= nv || i2 >= nv)
+            continue;
+        const float *p0 = &pc.positions[i0 * 3u];
+        const float *p1 = &pc.positions[i1 * 3u];
+        const float *p2 = &pc.positions[i2 * 3u];
+        const float e1[3] = {p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]};
+        const float e2[3] = {p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]};
+        float nx = e1[1] * e2[2] - e1[2] * e2[1];
+        float ny = e1[2] * e2[0] - e1[0] * e2[2];
+        float nz = e1[0] * e2[1] - e1[1] * e2[0];
+        const float nl = std::sqrt(nx * nx + ny * ny + nz * nz);
+        if (nl > 1e-6f) { nx /= nl; ny /= nl; nz /= nl; }
+        else { nx = 0.0f; ny = 1.0f; nz = 0.0f; }
+        const bool hasUv = (ti * 6u + 5u < pc.uvs.size());
+        const int16_t texIdx = (ti < pc.triTex.size()) ? pc.triTex[ti] : -1;
+        auto &vec = byTex[texIdx];
+        const float *pts[3] = {p0, p1, p2};
+        for (int k = 0; k < 3; ++k)
+        {
+            CloneVert cv{};
+            cv.pos[0] = pts[k][0]; cv.pos[1] = pts[k][1]; cv.pos[2] = pts[k][2];
+            cv.uv[0] = hasUv ? pc.uvs[ti * 6u + k * 2u + 0u] : 0.0f;
+            cv.uv[1] = hasUv ? pc.uvs[ti * 6u + k * 2u + 1u] : 0.0f;
+            cv.normal[0] = nx; cv.normal[1] = ny; cv.normal[2] = nz;
+            vec.push_back(cv);
+        }
+    }
+    ClonePieceGpu pg{};
+    pg.pivot[0] = 0.5f * (mnX + mxX);
+    pg.pivot[1] = mnY;
+    pg.pivot[2] = 0.5f * (mnZ + mxZ);
+    std::vector<CloneVert> flat;
+    for (auto &kv : byTex)
+    {
+        if (kv.second.empty()) continue;
+        CloneBatch b;
+        b.texIdx = kv.first;
+        b.firstVert = static_cast<uint32_t>(flat.size());
+        b.vertCount = static_cast<uint32_t>(kv.second.size());
+        flat.insert(flat.end(), kv.second.begin(), kv.second.end());
+        pg.batches.push_back(b);
+    }
+    if (flat.empty())
+        return nullptr;
+    const VkDeviceSize bytes = static_cast<VkDeviceSize>(flat.size() * sizeof(CloneVert));
+    if (!createHostBuffer(bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, pg.vb) || !pg.vb.mapped)
+    {
+        sceneryDestroyBuffer(pg.vb);
+        return nullptr;
+    }
+    std::memcpy(pg.vb.mapped, flat.data(), static_cast<size_t>(bytes));
+    auto res = s_clones.pieceCache.emplace(pi, std::move(pg));
+    return &res.first->second;
+}
+
+void sceneryDrawClones(const RdEnhanceFrame &frame, bool useMsaa) // FEAT-T5
+{
+    const RdLampSnapshot snap = ps2xLampsSnapshot();
+    if (snap.clones.empty())
+        return;
+    uint64_t gen = 0;
+    const std::shared_ptr<const RdScenery> scn = ps2xSceneryCurrent(gen);
+    if (!scn)
+        return;
+    if (gen != s_clones.cachedGen)
+    {
+        cloneClearSceneCache();
+        s_clones.cachedGen = gen;
+    }
+    double clipD[4][4], invD[4][4];
+    if (!enhBuildMatrices(frame, clipD, invD) || !cloneEnsurePipeline(useMsaa))
+        return;
+
+    const RdEnhanceSettings enhS = ps2xEnhanceSettings();
+    const float sl = std::sqrt(enhS.sunDir[0] * enhS.sunDir[0] + enhS.sunDir[1] * enhS.sunDir[1] + enhS.sunDir[2] * enhS.sunDir[2]);
+    const float sunOk = (sl > 1e-4f) ? 1.0f : 0.0f;
+    const float sdx = (sl > 1e-4f) ? (enhS.sunDir[0] / sl) : 0.3f;
+    const float sdy = (sl > 1e-4f) ? (enhS.sunDir[1] / sl) : 0.9f;
+    const float sdz = (sl > 1e-4f) ? (enhS.sunDir[2] / sl) : 0.3f;
+
+    float clipCol[16];
+    for (int c = 0; c < 4; ++c)
+        for (int r = 0; r < 4; ++r)
+            clipCol[c * 4 + r] = static_cast<float>(clipD[r][c]);
+
+    ensureRenderPass(false, 0.0f, 0.0f, 0.0f, 1.0f);
+    vkCmdBindPipeline(s_vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, useMsaa ? s_clones.pipelineMsaa : s_clones.pipeline);
+    const VkViewport vp = s_vk.enh3dViewport;
+    const VkRect2D sc{{std::max(0, static_cast<int32_t>(vp.x)), std::max(0, static_cast<int32_t>(vp.y))},
+                      {static_cast<uint32_t>(std::max(1.0f, vp.width)), static_cast<uint32_t>(std::max(1.0f, vp.height))}};
+    vkCmdSetViewport(s_vk.cmd, 0, 1, &vp);
+    vkCmdSetScissor(s_vk.cmd, 0, 1, &sc);
+
+    for (const RdClone &cl : snap.clones)
+    {
+        size_t pi = 0;
+        if (!ps2xSceneryFindPieceIndex(cl.source, pi))
+        {
+            const std::string missKey = snap.stage + "|" + cl.source;
+            if (s_clones.loggedMissing.insert(missKey).second)
+                ps2xSafeLog("[clone] missing source '%s' in stage '%s'\n", cl.source.c_str(), snap.stage.c_str());
+            continue;
+        }
+        const ClonePieceGpu *pg = cloneEnsurePieceGpu(*scn, pi);
+        if (!pg)
+            continue;
+        const float yawRad = cl.yaw * (3.14159265358979323846f / 180.0f);
+        const float cosY = std::cos(yawRad);
+        const float sinY = std::sin(yawRad);
+        const float c = cosY * cl.scale;
+        const float s = sinY * cl.scale;
+        const float scVal = cl.scale;
+        const float model[16] = {
+            c, 0.0f, -s, 0.0f,
+            0.0f, scVal, 0.0f, 0.0f,
+            s, 0.0f, c, 0.0f,
+            cl.pos[0] - (c * pg->pivot[0] + s * pg->pivot[2]),
+            cl.pos[1] - scVal * pg->pivot[1],
+            cl.pos[2] - (-s * pg->pivot[0] + c * pg->pivot[2]),
+            1.0f};
+        ClonePush push{};
+        for (int col = 0; col < 4; ++col)
+            for (int row = 0; row < 4; ++row)
+                push.mvp[col * 4 + row] = clipCol[0 * 4 + row] * model[col * 4 + 0] +
+                                          clipCol[1 * 4 + row] * model[col * 4 + 1] +
+                                          clipCol[2 * 4 + row] * model[col * 4 + 2] +
+                                          clipCol[3 * 4 + row] * model[col * 4 + 3];
+        push.tint[0] = cl.tint[0];
+        push.tint[1] = cl.tint[1];
+        push.tint[2] = cl.tint[2];
+        push.localSun[0] = cosY * sdx - sinY * sdz;
+        push.localSun[1] = sdy;
+        push.localSun[2] = sinY * sdx + cosY * sdz;
+        push.localSun[3] = sunOk;
+
+        const VkDeviceSize vbOff = 0;
+        vkCmdBindVertexBuffers(s_vk.cmd, 0, 1, &pg->vb.buffer, &vbOff);
+        for (const CloneBatch &b : pg->batches)
+        {
+            const VkDescriptorSet texSet = cloneGetTexSet(*scn, b.texIdx);
+            if (texSet == VK_NULL_HANDLE)
+                continue;
+            push.tint[3] = (b.texIdx >= 0) ? 1.0f : 0.0f;
+            vkCmdBindDescriptorSets(s_vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_clones.pipeLayout, 0, 1, &texSet, 0, nullptr);
+            vkCmdPushConstants(s_vk.cmd, s_clones.pipeLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push), &push);
+            vkCmdDraw(s_vk.cmd, b.vertCount, 1, b.firstVert, 0);
+        }
+    }
+    enhEndRendering();
+    invalidateCommandBufferState();
 }
 
 } // namespace // FIX-SCN3

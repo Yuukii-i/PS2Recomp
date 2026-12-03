@@ -9,6 +9,7 @@ extern bool g_ps2Ft2On; extern "C" void ps2_ft2_ev(uint32_t type, uint64_t arg);
 #include "render/rd_scenery.h" // FEAT-SCN1
 #include "render/rd_bounce.h" // FEAT-BOUNCE
 #include "dev/free_cam.h" // FEAT-FREECAM
+#include "platform/ps2x_discord.h" // FEAT-DRP
 #include "ps2_runtime.h"
 void ps2xAn1DumpAll(); // PROBE-AN1c
 extern void ps2xEeGfxDecompInstall(PS2Runtime &); // DECOMP-BM
@@ -2028,6 +2029,7 @@ PS2Runtime::~PS2Runtime()
         }
 
         m_loadedModules.clear();
+        ps2xDiscordStop(); // FEAT-DRP
     }
     catch (const std::exception &e)
     {
@@ -8457,6 +8459,7 @@ void PS2Runtime::run()
         std::quick_exit(0);
     } // PROBE-FR1
     m_stopRequested.store(false, std::memory_order_relaxed);
+    ps2xDiscordStart(); // FEAT-DRP
     ps2_stubs::resetSifState();
     resetIop();
     ps2_stubs::resetAudioStubState();
@@ -10163,6 +10166,7 @@ void PS2Runtime::run()
 
     ps2xSceneryShutdown(); // FEAT-SCN1
     ps2xBounceShutdown(); // FEAT-BOUNCE
+    ps2xDiscordStop(); // FEAT-DRP
     RUNTIME_LOG("[run] exiting loop");
 }
 

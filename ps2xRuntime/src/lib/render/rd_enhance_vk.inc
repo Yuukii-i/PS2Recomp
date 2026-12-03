@@ -96,8 +96,28 @@ struct EnhFxUniforms // FEAT-ENH4: std140, matches shaders/fx_effects.frag
     float bounceParams[4];      // FEAT-BOUNCE2: x = strength, y = sat, z = sky, w = fade (0..1)
     float reliefExtra[4];       // FEAT-RELIEF FEAT-RELIEF2: x = debugView8 (0/1), y = fade (0..1)
     float reliefParams[4];      // FEAT-RELIEF2: x = strength, y = cavity
+    float lampDir[32][4];       // FEAT-T1: xyz = normalized dir, w = type (0 point, 1 cone, 2 dir, 3 rect)
+    float lampShape[32][4];     // FEAT-T1: cone(cosOut, cosIn, soft, halfRad) / rect(w, h, soft, 0)
+    float glowTint[4];          // FEAT-T3: rgb = glow.tint, w = glow.on (0/1)
+    float rimColor[4];          // FEAT-T3: rgb = rim color (or sky), w = rim.strength (0 when off)
+    float rimParam[4];          // FEAT-T3: x = rim.width, y = rim.sky (0/1), z = 0, w = 0
+    float waterCauBounds[4];    // FEAT-T7: xy = minXZ, zw = spanXZ
+    float waterCauParam[4];     // FEAT-T7: x = caustout (0 when off), y = cauheight, z = caureach, w = causcale
+    float waterCauExtra[4];     // FEAT-T7: x = baseWaterY + offset, y = timeSec, z = valid (0/1), w = offset
+    float fogvRes[4];           // FEAT-T8: x = froxW, y = froxH, z = steps, w = 0
+    float cloudsInfo[4];        // FEAT-T9: x = on (0/1), y = 0, z = 0, w = 0
+    float todSky[4];            // FEAT-T10: x = darkness, y = twilight, z = timeSec, w = tod.on (0/1)
+    float todMoonDir[4];        // FEAT-T10: xyz = moonDir, w = moonlight
+    float weather0[4];          // FEAT-T12: x = rainAmt, y = windAmt, z = wetAmt, w = lightningFlash
+    float weather1[4];          // FEAT-T12: x = timeSec, y = windDirX, z = windDirZ, w = 0
+    float ground0[4];           // FEAT-T13: x = type (0,1,2), y = depth, z = sparkle, w = timeSec
+    float ground1[4];           // FEAT-T13: xy = originXZ, z = 600.0, w = 1/1024
+    float groundMask[4];        // FEAT-T13: x = masklum, y = masksat, z = maskhue, w = 0
+    float ref0[4];              // FEAT-T14: x = strength (0 when off), y = fresnel, z = steps, w = rough
+    float ref1[4];              // FEAT-T14: x = wetdark, y = debugView12 (0/1), z = 0, w = 0
+    float glossBounds[4];       // FEAT-T14: xy = minXZ, zw = spanXZ
 };
-static_assert(sizeof(EnhFxUniforms) == (6 * 16 + 534 * 4) * sizeof(float), "std140 layout"); // FEAT-ENH4 FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FEAT-LIGHT1 FEAT-ATMO FIX-SHAFT2 FEAT-LAMP FEAT-NIGHT FEAT-PICK FEAT-BEAM FEAT-MIST FEAT-GLOW FEAT-FORM FIX-PREVIEW FEAT-GRASS2 FEAT-OURSUN FEAT-SHAPE FEAT-AREA FEAT-AREA2 FEAT-BEAMDRAFT FEAT-VOLFOG FEAT-BEAMRAYS FEAT-BOUNCE FEAT-BOUNCE2 FEAT-RELIEF FEAT-RELIEF2
+static_assert(sizeof(EnhFxUniforms) == (6 * 16 + 616 * 4) * sizeof(float), "std140 layout"); // FEAT-ENH4 FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FEAT-LIGHT1 FEAT-ATMO FIX-SHAFT2 FEAT-LAMP FEAT-NIGHT FEAT-PICK FEAT-BEAM FEAT-MIST FEAT-GLOW FEAT-FORM FIX-PREVIEW FEAT-GRASS2 FEAT-OURSUN FEAT-SHAPE FEAT-AREA FEAT-AREA2 FEAT-BEAMDRAFT FEAT-VOLFOG FEAT-BEAMRAYS FEAT-BOUNCE FEAT-BOUNCE2 FEAT-RELIEF FEAT-RELIEF2 FEAT-T1 FEAT-T3 FEAT-T7 FEAT-T8 FEAT-T9 FEAT-T10 FEAT-T12 FEAT-T13 FEAT-T14
 
 struct EnhVolFogUniforms // FEAT-VOLFOG: std140, matches shaders/fog_light.frag & shaders/fog_integrate.frag
 {
@@ -126,8 +146,9 @@ struct EnhVolFogUniforms // FEAT-VOLFOG: std140, matches shaders/fog_light.frag 
     float lampInfo[4];         // FEAT-VOLFOG2
     float lampPosRadius[32][4];// FEAT-VOLFOG2
     float lampColor[32][4];    // FEAT-VOLFOG2
+    float fogvRes[4];          // FEAT-T8: x = froxW, y = froxH, z = steps, w = 0
 };
-static_assert(sizeof(EnhVolFogUniforms) == (4 * 16 + 368 * 4) * sizeof(float), "EnhVolFogUniforms std140 layout"); // FEAT-VOLFOG FEAT-VOLFOG2
+static_assert(sizeof(EnhVolFogUniforms) == (4 * 16 + 369 * 4) * sizeof(float), "EnhVolFogUniforms std140 layout"); // FEAT-VOLFOG FEAT-VOLFOG2 FEAT-T8
 
 struct EnhShistUniforms // FIX-SCN22: std140, matches shaders/fx_shist.frag
 {
@@ -157,6 +178,21 @@ struct EnhBloomPush // FIX-ATMO2: matches shaders/fx_bloom.frag
     float bloom[4];
 };
 static_assert(sizeof(EnhBloomPush) <= 128, "EnhBloomPush must fit in 128 bytes"); // FIX-ATMO2
+
+struct EnhCloudUniforms // FEAT-T9: std140, matches shaders/clouds.frag
+{
+    float worldFromNdc[16];
+    float camPos[4];       // xyz = camPos, w = timeSec
+    float viewport[4];     // x, y, width, height
+    float target[4];       // fullW, fullH, halfW, halfH
+    float sunDir[4];       // xyz = toward sun, w = valid (>0.5)
+    float sunColor[4];     // rgb = sunColor, w = sunlight
+    float cloudParam0[4];  // x = coverage, y = density, z = base, w = thickness
+    float cloudParam1[4];  // x = speed, y = dirRad, z = softness, w = 0
+    float cloudTint[4];    // rgb = tint, w = 0
+    float skyAmbient[4];   // rgb = sky ambient, w = 0
+};
+static_assert(sizeof(EnhCloudUniforms) == (16 + 9 * 4) * sizeof(float), "std140 layout"); // FEAT-T9
 
 struct EnhFx // FEAT-ENH4: created on first use, destroyed with the other post targets
 {
@@ -207,9 +243,51 @@ struct EnhFx // FEAT-ENH4: created on first use, destroyed with the other post t
     VkPipeline bloomUpPipe = VK_NULL_HANDLE;
     VkDescriptorPool bloomDescPool = VK_NULL_HANDLE;
     std::vector<VkDescriptorSet> bloomSets; // 9 sets per frame in flight
+    // FEAT-T9: half-res volumetric clouds + 64^3 tileable 3D noise
+    VkImage cloudNoiseImg = VK_NULL_HANDLE;
+    VkDeviceMemory cloudNoiseMem = VK_NULL_HANDLE;
+    VkImageView cloudNoiseView = VK_NULL_HANDLE;
+    VkSampler cloudNoiseSampler = VK_NULL_HANDLE;
+    VkImage cloudsImg = VK_NULL_HANDLE;
+    VkDeviceMemory cloudsMem = VK_NULL_HANDLE;
+    VkImageView cloudsView = VK_NULL_HANDLE;
+    uint32_t cloudsW = 0;
+    uint32_t cloudsH = 0;
+    std::vector<BufferCopy> cloudUbos;
+    VkDescriptorSetLayout cloudsSetLayout = VK_NULL_HANDLE;
+    VkPipelineLayout cloudsPipeLayout = VK_NULL_HANDLE;
+    VkPipeline cloudsPipeline = VK_NULL_HANDLE;
+    VkDescriptorPool cloudsDescPool = VK_NULL_HANDLE;
+    std::vector<VkDescriptorSet> cloudsSets;
+    // FEAT-T13: 1024x1024 R16F ping-pong character ground trail height field
+    static constexpr uint32_t kGroundTrailSize = 1024u;
+    VkImage groundTrailImg[2] = {};
+    VkDeviceMemory groundTrailMem[2] = {};
+    VkImageView groundTrailView[2] = {};
+    bool groundTrailInit[2] = {};
+    uint32_t groundTrailWriteIdx = 0u;
+    float groundTrailOriginX = 0.0f;
+    float groundTrailOriginZ = 0.0f;
+    bool hasGroundTrailOrigin = false;
+    bool hasPrevGroundChar = false;
+    float prevGroundCharX = 0.0f;
+    float prevGroundCharZ = 0.0f;
+    std::chrono::steady_clock::time_point prevGroundTp{};
+    VkDescriptorSetLayout groundTrailSetLayout = VK_NULL_HANDLE;
+    VkPipelineLayout groundTrailPipeLayout = VK_NULL_HANDLE;
+    VkPipeline groundTrailPipeline = VK_NULL_HANDLE;
+    VkDescriptorPool groundTrailDescPool = VK_NULL_HANDLE;
+    std::vector<VkDescriptorSet> groundTrailSets;
+    // FEAT-T14: 256x256 R8 paintable gloss mask
+    static constexpr uint32_t kGlossSize = 256u;
+    VkImage glossImg = VK_NULL_HANDLE;
+    VkDeviceMemory glossMem = VK_NULL_HANDLE;
+    VkImageView glossView = VK_NULL_HANDLE;
+    BufferCopy glossStaging{};
+    bool glossInit = false;
     // FEAT-VOLFOG: 160x90x64 froxel atlases (8x8 tiles in 1280x720 RGBA16F)
-    static constexpr uint32_t kFogAtlasW = 1280u;
-    static constexpr uint32_t kFogAtlasH = 720u;
+    static constexpr uint32_t kFogAtlasW = 2560u; // FEAT-T8: max 320x180x64
+    static constexpr uint32_t kFogAtlasH = 1440u;
     VkImage fogLightImg[2] = {};
     VkDeviceMemory fogLightMem[2] = {};
     VkImageView fogLightView[2] = {};
@@ -483,6 +561,54 @@ void enhDestroyEffects()
         if (fx.bloomMem[i] != VK_NULL_HANDLE)
             vkFreeMemory(s_vk.device, fx.bloomMem[i], nullptr);
     }
+    if (fx.cloudsPipeline != VK_NULL_HANDLE) // FEAT-T9
+        vkDestroyPipeline(s_vk.device, fx.cloudsPipeline, nullptr);
+    if (fx.cloudsPipeLayout != VK_NULL_HANDLE)
+        vkDestroyPipelineLayout(s_vk.device, fx.cloudsPipeLayout, nullptr);
+    if (fx.cloudsDescPool != VK_NULL_HANDLE)
+        vkDestroyDescriptorPool(s_vk.device, fx.cloudsDescPool, nullptr);
+    if (fx.cloudsSetLayout != VK_NULL_HANDLE)
+        vkDestroyDescriptorSetLayout(s_vk.device, fx.cloudsSetLayout, nullptr);
+    for (BufferCopy &b : fx.cloudUbos)
+        enhDestroyBuffer(b);
+    if (fx.cloudsView != VK_NULL_HANDLE)
+        vkDestroyImageView(s_vk.device, fx.cloudsView, nullptr);
+    if (fx.cloudsImg != VK_NULL_HANDLE)
+        vkDestroyImage(s_vk.device, fx.cloudsImg, nullptr);
+    if (fx.cloudsMem != VK_NULL_HANDLE)
+        vkFreeMemory(s_vk.device, fx.cloudsMem, nullptr);
+    if (fx.cloudNoiseSampler != VK_NULL_HANDLE)
+        vkDestroySampler(s_vk.device, fx.cloudNoiseSampler, nullptr);
+    if (fx.cloudNoiseView != VK_NULL_HANDLE)
+        vkDestroyImageView(s_vk.device, fx.cloudNoiseView, nullptr);
+    if (fx.cloudNoiseImg != VK_NULL_HANDLE)
+        vkDestroyImage(s_vk.device, fx.cloudNoiseImg, nullptr);
+    if (fx.cloudNoiseMem != VK_NULL_HANDLE)
+        vkFreeMemory(s_vk.device, fx.cloudNoiseMem, nullptr);
+    if (fx.groundTrailPipeline != VK_NULL_HANDLE) // FEAT-T13
+        vkDestroyPipeline(s_vk.device, fx.groundTrailPipeline, nullptr);
+    if (fx.groundTrailPipeLayout != VK_NULL_HANDLE)
+        vkDestroyPipelineLayout(s_vk.device, fx.groundTrailPipeLayout, nullptr);
+    if (fx.groundTrailDescPool != VK_NULL_HANDLE)
+        vkDestroyDescriptorPool(s_vk.device, fx.groundTrailDescPool, nullptr);
+    if (fx.groundTrailSetLayout != VK_NULL_HANDLE)
+        vkDestroyDescriptorSetLayout(s_vk.device, fx.groundTrailSetLayout, nullptr);
+    for (int i = 0; i < 2; ++i)
+    {
+        if (fx.groundTrailView[i] != VK_NULL_HANDLE)
+            vkDestroyImageView(s_vk.device, fx.groundTrailView[i], nullptr);
+        if (fx.groundTrailImg[i] != VK_NULL_HANDLE)
+            vkDestroyImage(s_vk.device, fx.groundTrailImg[i], nullptr);
+        if (fx.groundTrailMem[i] != VK_NULL_HANDLE)
+            vkFreeMemory(s_vk.device, fx.groundTrailMem[i], nullptr);
+    }
+    enhDestroyBuffer(fx.glossStaging); // FEAT-T14
+    if (fx.glossView != VK_NULL_HANDLE)
+        vkDestroyImageView(s_vk.device, fx.glossView, nullptr);
+    if (fx.glossImg != VK_NULL_HANDLE)
+        vkDestroyImage(s_vk.device, fx.glossImg, nullptr);
+    if (fx.glossMem != VK_NULL_HANDLE)
+        vkFreeMemory(s_vk.device, fx.glossMem, nullptr);
     if (fx.fogLightPipeline != VK_NULL_HANDLE) // FEAT-VOLFOG
         vkDestroyPipeline(s_vk.device, fx.fogLightPipeline, nullptr);
     if (fx.fogLightPipeLayout != VK_NULL_HANDLE)
@@ -2137,7 +2263,14 @@ bool enhAnyEffect(const RdEnhanceSettings &s)
            (s.form.strength > 0.0f) || // FEAT-FORM
            (s.skySun.on) || // FEAT-OURSUN
            (s.fogv.on) || // FEAT-VOLFOG
-           (s.water.on); // FEAT-WATER2
+           (s.water.on) || // FEAT-WATER2
+           (s.clouds.on) || // FEAT-T9
+           (s.tod.on) || // FEAT-T10
+           (ps2xWeatherMode() != 0 && s.weather.allow) || // FEAT-T12
+           (s.ground.type > 0) || // FEAT-T13
+           (s.ref.on) || // FEAT-T14
+           (s.glow.on && s.glow.strength > 0.0f) || // FEAT-T3
+           (s.rim.on && s.rim.strength > 0.0f); // FEAT-T3
 }
 
 // False: no usable camera this frame.
@@ -2187,6 +2320,7 @@ bool enhBuildFxUniforms(const RdEnhanceFrame &frame, const RdEnhanceSettings &s,
         focal2 += v * v;
     }
     u.camPos[3] = static_cast<float>(std::sqrt(focal2));
+    ps2xEnhSetCameraPos(u.camPos); // FEAT-T4
 
     u.viewport[0] = s_vk.enh3dViewport.x;
     u.viewport[1] = s_vk.enh3dViewport.y;
@@ -2231,9 +2365,34 @@ bool enhBuildFxUniforms(const RdEnhanceFrame &frame, const RdEnhanceSettings &s,
     u.dof[1] = s.dof.focus;
     u.dof[2] = s.dof.range;
     u.dof[3] = s.dof.blur;
-    u.bloom[0] = s.bloom.on ? s.bloom.strength : 0.0f;
-    u.bloom[1] = s.bloom.threshold;
-    u.bloom[2] = s.bloom.radius;
+    if (s.glow.on) // FEAT-T3: selective glow reuses 5-mip bloom chain; keeps old bloom unchanged when glow.on = 0
+    {
+        u.bloom[0] = std::max(s.glow.strength, 0.0f);
+        u.bloom[1] = std::max(s.glow.threshold, 0.0f);
+        u.bloom[2] = std::clamp(s.glow.softness, 0.1f, 4.0f) * 1.5f;
+        u.glowTint[0] = s.glow.tint[0];
+        u.glowTint[1] = s.glow.tint[1];
+        u.glowTint[2] = s.glow.tint[2];
+        u.glowTint[3] = 1.0f;
+    }
+    else
+    {
+        u.bloom[0] = s.bloom.on ? s.bloom.strength : 0.0f;
+        u.bloom[1] = s.bloom.threshold;
+        u.bloom[2] = s.bloom.radius;
+        u.glowTint[0] = 1.0f;
+        u.glowTint[1] = 1.0f;
+        u.glowTint[2] = 1.0f;
+        u.glowTint[3] = 0.0f;
+    }
+    u.rimColor[0] = s.rim.sky ? s.water.sky[0] : s.rim.color[0]; // FEAT-T3
+    u.rimColor[1] = s.rim.sky ? s.water.sky[1] : s.rim.color[1];
+    u.rimColor[2] = s.rim.sky ? s.water.sky[2] : s.rim.color[2];
+    u.rimColor[3] = (s.rim.on && s.rim.strength > 0.0f) ? s.rim.strength : 0.0f;
+    u.rimParam[0] = std::clamp(s.rim.width, 0.5f, 6.0f);
+    u.rimParam[1] = s.rim.sky ? 1.0f : 0.0f;
+    u.rimParam[2] = 0.0f;
+    u.rimParam[3] = 0.0f;
     u.grade[0] = s.grade.on ? s.grade.strength : 0.0f;
     u.grade[1] = s.grade.exposure;
     u.grade[2] = s.grade.contrast;
@@ -2248,7 +2407,7 @@ bool enhBuildFxUniforms(const RdEnhanceFrame &frame, const RdEnhanceSettings &s,
     u.lightSun[3] = s.light.on ? s.light.strength : 0.0f; // FEAT-LIGHT1
     u.fogSun[3] = std::clamp(s.fog.sunAmount, 0.0f, 1.0f); // FEAT-ATMO
     u.fogSunParam[0] = std::max(s.fog.sunPower, 1.0f);     // FEAT-ATMO
-    u.fogSunParam[1] = std::max(s.bloom.knee, 0.0f);       // FEAT-ATMO
+    u.fogSunParam[1] = s.glow.on ? std::max(s.glow.knee, 0.0f) : std::max(s.bloom.knee, 0.0f); // FEAT-ATMO FEAT-T3
     u.fogSunParam[2] = std::clamp(s.grade.shoulder, 0.0f, 1.0f); // FEAT-ATMO
     u.rays[3] = s.rays.on ? std::max(s.rays.strength, 0.0f) : 0.0f; // FEAT-ATMO
     u.raysParam[0] = std::max(s.rays.distance, 0.0f);      // FEAT-ATMO
@@ -2294,6 +2453,197 @@ bool enhBuildFxUniforms(const RdEnhanceFrame &frame, const RdEnhanceSettings &s,
     u.skySun[2] = s.skySun.color[2];                       // FEAT-OURSUN
     u.skySun[3] = s.skySun.on ? (std::clamp(s.skySun.size, 0.2f, 10.0f) * (3.14159265358979323846f / 180.0f)) : 0.0f; // FEAT-OURSUN
     u.skySunExtra[0] = std::clamp(s.skySun.glow, 0.0f, 2.0f); // FEAT-OURSUN
+    return true;
+}
+
+bool enhCreateCloudNoise3D(EnhFx &fx) // FEAT-T9: 64^3 tileable RGBA8 3D noise
+{
+    constexpr uint32_t N = 64u;
+    auto hash3 = [](int x, int y, int z, int seed) -> float {
+        uint32_t h = static_cast<uint32_t>(x * 374761393 + y * 668265263 + z * 2147483647 + seed * 1597334677);
+        h = (h ^ (h >> 13u)) * 1274126177u;
+        h ^= (h >> 16u);
+        return static_cast<float>(h & 0x00FFFFFFu) / 16777216.0f;
+    };
+    auto tileVal = [&](float fx0, float fy0, float fz0, int period, int seed) -> float {
+        const float px = fx0 * static_cast<float>(period);
+        const float py = fy0 * static_cast<float>(period);
+        const float pz = fz0 * static_cast<float>(period);
+        const int x0 = static_cast<int>(std::floor(px));
+        const int y0 = static_cast<int>(std::floor(py));
+        const int z0 = static_cast<int>(std::floor(pz));
+        const float tx = px - static_cast<float>(x0);
+        const float ty = py - static_cast<float>(y0);
+        const float tz = pz - static_cast<float>(z0);
+        const float ux = tx * tx * (3.0f - 2.0f * tx);
+        const float uy = ty * ty * (3.0f - 2.0f * ty);
+        const float uz = tz * tz * (3.0f - 2.0f * tz);
+        auto wrap = [&](int v) -> int {
+            const int r = v % period;
+            return (r < 0) ? (r + period) : r;
+        };
+        const int ax0 = wrap(x0), ax1 = wrap(x0 + 1);
+        const int ay0 = wrap(y0), ay1 = wrap(y0 + 1);
+        const int az0 = wrap(z0), az1 = wrap(z0 + 1);
+        const float c000 = hash3(ax0, ay0, az0, seed), c100 = hash3(ax1, ay0, az0, seed);
+        const float c010 = hash3(ax0, ay1, az0, seed), c110 = hash3(ax1, ay1, az0, seed);
+        const float c001 = hash3(ax0, ay0, az1, seed), c101 = hash3(ax1, ay0, az1, seed);
+        const float c011 = hash3(ax0, ay1, az1, seed), c111 = hash3(ax1, ay1, az1, seed);
+        const float x00 = c000 + (c100 - c000) * ux;
+        const float x10 = c010 + (c110 - c010) * ux;
+        const float x01 = c001 + (c101 - c001) * ux;
+        const float x11 = c011 + (c111 - c011) * ux;
+        const float y0v = x00 + (x10 - x00) * uy;
+        const float y1v = x01 + (x11 - x01) * uy;
+        return y0v + (y1v - y0v) * uz;
+    };
+    auto tileWorley = [&](float fx0, float fy0, float fz0, int period, int seed) -> float {
+        const float px = fx0 * static_cast<float>(period);
+        const float py = fy0 * static_cast<float>(period);
+        const float pz = fz0 * static_cast<float>(period);
+        const int cx = static_cast<int>(std::floor(px));
+        const int cy = static_cast<int>(std::floor(py));
+        const int cz = static_cast<int>(std::floor(pz));
+        float minD2 = 1e9f;
+        for (int dz = -1; dz <= 1; ++dz)
+        {
+            for (int dy = -1; dy <= 1; ++dy)
+            {
+                for (int dx = -1; dx <= 1; ++dx)
+                {
+                    const int nx = cx + dx, ny = cy + dy, nz = cz + dz;
+                    const int wx = ((nx % period) + period) % period;
+                    const int wy = ((ny % period) + period) % period;
+                    const int wz = ((nz % period) + period) % period;
+                    const float jx = static_cast<float>(nx) + hash3(wx, wy, wz, seed);
+                    const float jy = static_cast<float>(ny) + hash3(wx, wy, wz, seed + 17);
+                    const float jz = static_cast<float>(nz) + hash3(wx, wy, wz, seed + 53);
+                    const float ddx = px - jx, ddy = py - jy, ddz = pz - jz;
+                    const float d2 = ddx * ddx + ddy * ddy + ddz * ddz;
+                    if (d2 < minD2) minD2 = d2;
+                }
+            }
+        }
+        return std::clamp(1.0f - std::sqrt(minD2), 0.0f, 1.0f);
+    };
+
+    const VkDeviceSize byteSize = static_cast<VkDeviceSize>(N) * N * N * 4u;
+    BufferCopy staging{};
+    if (!createHostBuffer(byteSize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, staging) || !staging.mapped)
+        return false;
+
+    uint8_t *dst = reinterpret_cast<uint8_t *>(staging.mapped);
+    for (uint32_t z = 0; z < N; ++z)
+    {
+        const float fz = (static_cast<float>(z) + 0.5f) / static_cast<float>(N);
+        for (uint32_t y = 0; y < N; ++y)
+        {
+            const float fy = (static_cast<float>(y) + 0.5f) / static_cast<float>(N);
+            for (uint32_t x = 0; x < N; ++x)
+            {
+                const float fx0 = (static_cast<float>(x) + 0.5f) / static_cast<float>(N);
+                const float fbm = 0.55f * tileVal(fx0, fy, fz, 4, 1) +
+                                  0.30f * tileVal(fx0, fy, fz, 8, 2) +
+                                  0.15f * tileVal(fx0, fy, fz, 16, 3);
+                const float wor = tileWorley(fx0, fy, fz, 6, 4);
+                const float r = std::clamp(0.55f * fbm + 0.45f * wor, 0.0f, 1.0f);
+                const float g = std::clamp(0.65f * tileVal(fx0, fy, fz, 8, 5) + 0.35f * tileWorley(fx0, fy, fz, 10, 6), 0.0f, 1.0f);
+                const float b = std::clamp(tileVal(fx0, fy, fz, 16, 7), 0.0f, 1.0f);
+                const float a = std::clamp(tileVal(fx0, fy, fz, 24, 8), 0.0f, 1.0f);
+                const size_t idx = ((static_cast<size_t>(z) * N + y) * N + x) * 4u;
+                dst[idx + 0] = static_cast<uint8_t>(std::lround(r * 255.0f));
+                dst[idx + 1] = static_cast<uint8_t>(std::lround(g * 255.0f));
+                dst[idx + 2] = static_cast<uint8_t>(std::lround(b * 255.0f));
+                dst[idx + 3] = static_cast<uint8_t>(std::lround(a * 255.0f));
+            }
+        }
+    }
+
+    VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ici.imageType = VK_IMAGE_TYPE_3D;
+    ici.format = VK_FORMAT_R8G8B8A8_UNORM;
+    ici.extent = {N, N, N};
+    ici.mipLevels = 1;
+    ici.arrayLayers = 1;
+    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ici.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (vkCreateImage(s_vk.device, &ici, nullptr, &fx.cloudNoiseImg) != VK_SUCCESS)
+    {
+        enhDestroyBuffer(staging);
+        return false;
+    }
+    VkMemoryRequirements req{};
+    vkGetImageMemoryRequirements(s_vk.device, fx.cloudNoiseImg, &req);
+    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    mai.allocationSize = req.size;
+    mai.memoryTypeIndex = findMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (vkAllocateMemory(s_vk.device, &mai, nullptr, &fx.cloudNoiseMem) != VK_SUCCESS ||
+        vkBindImageMemory(s_vk.device, fx.cloudNoiseImg, fx.cloudNoiseMem, 0) != VK_SUCCESS)
+    {
+        enhDestroyBuffer(staging);
+        return false;
+    }
+
+    VkImageViewCreateInfo ivci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    ivci.image = fx.cloudNoiseImg;
+    ivci.viewType = VK_IMAGE_VIEW_TYPE_3D;
+    ivci.format = VK_FORMAT_R8G8B8A8_UNORM;
+    ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    if (vkCreateImageView(s_vk.device, &ivci, nullptr, &fx.cloudNoiseView) != VK_SUCCESS)
+    {
+        enhDestroyBuffer(staging);
+        return false;
+    }
+
+    VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+    sci.magFilter = VK_FILTER_LINEAR;
+    sci.minFilter = VK_FILTER_LINEAR;
+    sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+    sci.addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    sci.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    sci.maxLod = 1.0f;
+    if (vkCreateSampler(s_vk.device, &sci, nullptr, &fx.cloudNoiseSampler) != VK_SUCCESS)
+    {
+        enhDestroyBuffer(staging);
+        return false;
+    }
+
+    VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    cbai.commandPool = s_vk.uploadPool;
+    cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cbai.commandBufferCount = 1;
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    if (vkAllocateCommandBuffers(s_vk.device, &cbai, &cmd) != VK_SUCCESS)
+    {
+        enhDestroyBuffer(staging);
+        return false;
+    }
+    VkCommandBufferBeginInfo cbbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(cmd, &cbbi);
+    imageBarrier(cmd, fx.cloudNoiseImg, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                 VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+                 VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                 VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    VkBufferImageCopy region{};
+    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.imageExtent = {N, N, N};
+    vkCmdCopyBufferToImage(cmd, staging.buffer, fx.cloudNoiseImg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+    imageBarrier(cmd, fx.cloudNoiseImg, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                 VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                 VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    vkEndCommandBuffer(cmd);
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &cmd;
+    vkQueueSubmit(s_vk.queue, 1, &si, VK_NULL_HANDLE);
+    vkQueueWaitIdle(s_vk.queue);
+    vkFreeCommandBuffers(s_vk.device, s_vk.uploadPool, 1, &cmd);
+    enhDestroyBuffer(staging);
     return true;
 }
 
@@ -2354,6 +2704,30 @@ bool enhCreateEffects()
         return false;
     fx.fogVolNonHazeInit = false;
 
+    fx.cloudsW = std::max(1u, s_vk.targetW / 2u); // FEAT-T9
+    fx.cloudsH = std::max(1u, s_vk.targetH / 2u);
+    if (!createImageAndView(fx.cloudsW, fx.cloudsH, VK_FORMAT_R16G16B16A16_SFLOAT, VK_SAMPLE_COUNT_1_BIT,
+                            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                            VK_IMAGE_ASPECT_COLOR_BIT, fx.cloudsImg, fx.cloudsMem, fx.cloudsView) ||
+        !enhCreateCloudNoise3D(fx))
+        return false;
+
+    for (int i = 0; i < 2; ++i) // FEAT-T13: 1024x1024 R16F ground trail ping-pong
+    {
+        if (!createImageAndView(EnhFx::kGroundTrailSize, EnhFx::kGroundTrailSize, VK_FORMAT_R16_SFLOAT, VK_SAMPLE_COUNT_1_BIT,
+                                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                VK_IMAGE_ASPECT_COLOR_BIT, fx.groundTrailImg[i], fx.groundTrailMem[i], fx.groundTrailView[i]))
+            return false;
+        fx.groundTrailInit[i] = false;
+    }
+
+    if (!createImageAndView(EnhFx::kGlossSize, EnhFx::kGlossSize, VK_FORMAT_R8_UNORM, VK_SAMPLE_COUNT_1_BIT, // FEAT-T14
+                            VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                            VK_IMAGE_ASPECT_COLOR_BIT, fx.glossImg, fx.glossMem, fx.glossView) ||
+        !createHostBuffer(EnhFx::kGlossSize * EnhFx::kGlossSize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, fx.glossStaging))
+        return false;
+    fx.glossInit = false;
+
     // 0: colour copy, 1: depth, 2..5: downsampled colour, 6: settings, 7: near sun map, 8: char map, 9: far sun map, 10: far char map, 11: shadow history, 12: bloom, 13: grass mask, 14: volfog integrated, 15: volfog light end, 16: volfog non-haze, 17: bounce probes, 18: surface relief, 19: relief geo normal
     constexpr uint32_t kImages = 2 + kEnhLevels;
     constexpr uint32_t kUboBinding = kImages; // 6
@@ -2370,7 +2744,14 @@ bool enhCreateEffects()
     constexpr uint32_t kBounceBinding = kImages + 11; // 17 FEAT-BOUNCE
     constexpr uint32_t kReliefBinding = kImages + 12; // 18 FEAT-RELIEF
     constexpr uint32_t kReliefGeoBinding = kImages + 13; // 19 FEAT-RELIEF2
-    VkDescriptorSetLayoutBinding bindings[kImages + 14]{}; // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22 FIX-ATMO2 FEAT-GRASSMASK FEAT-VOLFOG FEAT-VOLFOG2 FEAT-BOUNCE FEAT-RELIEF FEAT-RELIEF2
+    constexpr uint32_t kWaterHeightBinding = kImages + 14; // 20 FEAT-T7
+    constexpr uint32_t kWaterShoreBinding = kImages + 15; // 21 FEAT-T7
+    constexpr uint32_t kWaterSparkleBinding = kImages + 16; // 22 FEAT-T7
+    constexpr uint32_t kWaterWaveBinding = kImages + 17; // 23 FEAT-T7
+    constexpr uint32_t kCloudsBinding = kImages + 18; // 24 FEAT-T9
+    constexpr uint32_t kGroundTrailBinding = kImages + 19; // 25 FEAT-T13
+    constexpr uint32_t kGlossBinding = kImages + 20; // 26 FEAT-T14
+    VkDescriptorSetLayoutBinding bindings[kImages + 21]{}; // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22 FIX-ATMO2 FEAT-GRASSMASK FEAT-VOLFOG FEAT-VOLFOG2 FEAT-BOUNCE FEAT-RELIEF FEAT-RELIEF2 FEAT-T7 FEAT-T9 FEAT-T13 FEAT-T14
     for (uint32_t i = 0; i < kImages; ++i)
         bindings[i] = {i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
     bindings[kUboBinding] = {kUboBinding, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
@@ -2387,9 +2768,16 @@ bool enhCreateEffects()
     bindings[kBounceBinding] = {kBounceBinding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}; // FEAT-BOUNCE
     bindings[kReliefBinding] = {kReliefBinding, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}; // FEAT-RELIEF
     bindings[kReliefGeoBinding] = {kReliefGeoBinding, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}; // FEAT-RELIEF2
+    bindings[kWaterHeightBinding] = {kWaterHeightBinding, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}; // FEAT-T7
+    bindings[kWaterShoreBinding] = {kWaterShoreBinding, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}; // FEAT-T7
+    bindings[kWaterSparkleBinding] = {kWaterSparkleBinding, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}; // FEAT-T7
+    bindings[kWaterWaveBinding] = {kWaterWaveBinding, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}; // FEAT-T7
+    bindings[kCloudsBinding] = {kCloudsBinding, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}; // FEAT-T9
+    bindings[kGroundTrailBinding] = {kGroundTrailBinding, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}; // FEAT-T13
+    bindings[kGlossBinding] = {kGlossBinding, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}; // FEAT-T14
     VkDescriptorSetLayoutCreateInfo dslci{};
     dslci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-    dslci.bindingCount = kImages + 14; // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22 FIX-ATMO2 FEAT-GRASSMASK FEAT-VOLFOG FEAT-VOLFOG2 FEAT-BOUNCE FEAT-RELIEF FEAT-RELIEF2
+    dslci.bindingCount = kImages + 21; // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22 FIX-ATMO2 FEAT-GRASSMASK FEAT-VOLFOG FEAT-VOLFOG2 FEAT-BOUNCE FEAT-RELIEF FEAT-RELIEF2 FEAT-T7 FEAT-T9 FEAT-T13 FEAT-T14
     dslci.pBindings = bindings;
     if (vkCreateDescriptorSetLayout(s_vk.device, &dslci, nullptr, &fx.setLayout) != VK_SUCCESS)
         return false;
@@ -2402,7 +2790,7 @@ bool enhCreateEffects()
         return false;
 
     const VkDescriptorPoolSize poolSizes[3] = {
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, (kImages + 12u) * s_vk.framesInFlight}, // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22 FIX-ATMO2 FEAT-GRASSMASK FEAT-VOLFOG FEAT-VOLFOG2 FEAT-RELIEF FEAT-RELIEF2
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, (kImages + 19u) * s_vk.framesInFlight}, // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22 FIX-ATMO2 FEAT-GRASSMASK FEAT-VOLFOG FEAT-VOLFOG2 FEAT-RELIEF FEAT-RELIEF2 FEAT-T7 FEAT-T9 FEAT-T13 FEAT-T14
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, s_vk.framesInFlight},
         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, s_vk.framesInFlight}}; // FEAT-BOUNCE
     VkDescriptorPoolCreateInfo dpci{};
@@ -2458,9 +2846,12 @@ bool enhCreateEffects()
         const VkDescriptorImageInfo fogVolNhInitImg{nearest, fx.fogVolNonHazeView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}; // FEAT-VOLFOG2
         const VkDescriptorBufferInfo ubo{fx.ubos[f].buffer, 0, sizeof(EnhFxUniforms)};
         const VkDescriptorBufferInfo bounceInit{fx.bounceDummyBuf.buffer, 0, VK_WHOLE_SIZE}; // FEAT-BOUNCE
+        const VkDescriptorImageInfo cloudsInitImg{linear, fx.cloudsView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}; // FEAT-T9
+        const VkDescriptorImageInfo groundTrailInitImg{linear, fx.groundTrailView[0], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}; // FEAT-T13
+        const VkDescriptorImageInfo glossInitImg{linear, fx.glossView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}; // FEAT-T14
 
-        VkWriteDescriptorSet writes[kImages + 14]{}; // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22 FIX-ATMO2 FEAT-GRASSMASK FEAT-VOLFOG FEAT-VOLFOG2 FEAT-BOUNCE FEAT-RELIEF FEAT-RELIEF2
-        for (uint32_t i = 0; i <= kImages + 13; ++i) // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22 FIX-ATMO2 FEAT-GRASSMASK FEAT-VOLFOG FEAT-VOLFOG2 FEAT-BOUNCE FEAT-RELIEF FEAT-RELIEF2
+        VkWriteDescriptorSet writes[kImages + 21]{}; // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22 FIX-ATMO2 FEAT-GRASSMASK FEAT-VOLFOG FEAT-VOLFOG2 FEAT-BOUNCE FEAT-RELIEF FEAT-RELIEF2 FEAT-T7 FEAT-T9 FEAT-T13 FEAT-T14
+        for (uint32_t i = 0; i <= kImages + 20; ++i) // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22 FIX-ATMO2 FEAT-GRASSMASK FEAT-VOLFOG FEAT-VOLFOG2 FEAT-BOUNCE FEAT-RELIEF FEAT-RELIEF2 FEAT-T7 FEAT-T9 FEAT-T13 FEAT-T14
         {
             writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             writes[i].dstSet = fx.sets[f];
@@ -2536,13 +2927,28 @@ bool enhCreateEffects()
                 writes[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
                 writes[i].pImageInfo = &grassMaskImg;
             }
-            else // FEAT-RELIEF2: kReliefGeoBinding
+            else if (i == kCloudsBinding) // FEAT-T9
+            {
+                writes[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                writes[i].pImageInfo = &cloudsInitImg;
+            }
+            else if (i == kGroundTrailBinding) // FEAT-T13
+            {
+                writes[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                writes[i].pImageInfo = &groundTrailInitImg;
+            }
+            else if (i == kGlossBinding) // FEAT-T14
+            {
+                writes[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                writes[i].pImageInfo = &glossInitImg;
+            }
+            else // FEAT-RELIEF2 FEAT-T7: kReliefGeoBinding and kWater*Binding
             {
                 writes[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
                 writes[i].pImageInfo = &grassMaskImg;
             }
         }
-        vkUpdateDescriptorSets(s_vk.device, kImages + 14, writes, 0, nullptr); // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22 FIX-ATMO2 FEAT-GRASSMASK FEAT-VOLFOG FEAT-VOLFOG2 FEAT-BOUNCE FEAT-RELIEF FEAT-RELIEF2
+        vkUpdateDescriptorSets(s_vk.device, kImages + 21, writes, 0, nullptr); // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22 FIX-ATMO2 FEAT-GRASSMASK FEAT-VOLFOG FEAT-VOLFOG2 FEAT-BOUNCE FEAT-RELIEF FEAT-RELIEF2 FEAT-T7 FEAT-T9 FEAT-T13 FEAT-T14
     }
 
     // FIX-SCN22: shadow history pass descriptor layout, pool, sets, and RG16F pipeline
@@ -2653,6 +3059,74 @@ bool enhCreateEffects()
 
     // No depth attachment: the depth image is sampled while this pipeline draws.
     const bool ms = s_vk.msaaSamples > VK_SAMPLE_COUNT_1_BIT;
+
+    // FEAT-T9: half-res volumetric clouds descriptor layout, pool, sets, and RGBA16F pipeline
+    {
+        const VkDescriptorSetLayoutBinding cb[3] = {
+            {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            {2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
+        VkDescriptorSetLayoutCreateInfo cdsl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 3, cb};
+        if (vkCreateDescriptorSetLayout(s_vk.device, &cdsl, nullptr, &fx.cloudsSetLayout) != VK_SUCCESS)
+            return false;
+        VkPipelineLayoutCreateInfo cpl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &fx.cloudsSetLayout, 0, nullptr};
+        if (vkCreatePipelineLayout(s_vk.device, &cpl, nullptr, &fx.cloudsPipeLayout) != VK_SUCCESS)
+            return false;
+        const VkDescriptorPoolSize cpools[2] = {
+            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2u * s_vk.framesInFlight},
+            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, s_vk.framesInFlight}};
+        VkDescriptorPoolCreateInfo cdp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, s_vk.framesInFlight, 2, cpools};
+        if (vkCreateDescriptorPool(s_vk.device, &cdp, nullptr, &fx.cloudsDescPool) != VK_SUCCESS)
+            return false;
+        fx.cloudUbos.assign(s_vk.framesInFlight, BufferCopy{});
+        fx.cloudsSets.assign(s_vk.framesInFlight, VK_NULL_HANDLE);
+        for (uint32_t f = 0; f < s_vk.framesInFlight; ++f)
+        {
+            if (!createHostBuffer(sizeof(EnhCloudUniforms),
+                                  VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, fx.cloudUbos[f]))
+                return false;
+            VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, fx.cloudsDescPool, 1, &fx.cloudsSetLayout};
+            if (vkAllocateDescriptorSets(s_vk.device, &dsai, &fx.cloudsSets[f]) != VK_SUCCESS)
+                return false;
+            const VkDescriptorImageInfo nImg{fx.cloudNoiseSampler, fx.cloudNoiseView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            const VkDescriptorImageInfo dImg{nearest, s_vk.depthView, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
+            const VkDescriptorBufferInfo cUbo{fx.cloudUbos[f].buffer, 0, sizeof(EnhCloudUniforms)};
+            const VkWriteDescriptorSet cw[3] = {
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, fx.cloudsSets[f], 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &nImg, nullptr, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, fx.cloudsSets[f], 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &dImg, nullptr, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, fx.cloudsSets[f], 2, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &cUbo, nullptr}};
+            vkUpdateDescriptorSets(s_vk.device, 3, cw, 0, nullptr);
+        }
+        if (!enhLoadPipeline(ms ? "clouds_ms.frag.spv" : "clouds.frag.spv", fx.cloudsPipeLayout,
+                             VK_FORMAT_UNDEFINED, fx.cloudsPipeline, &bloomFmt, 1u))
+            return false;
+    }
+
+    // FEAT-T13: 1024x1024 R16F ground trail descriptor layout, pool, sets, and pipeline
+    {
+        const VkDescriptorSetLayoutBinding gtb{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+        const VkDescriptorSetLayoutCreateInfo gtdsl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 1, &gtb};
+        if (vkCreateDescriptorSetLayout(s_vk.device, &gtdsl, nullptr, &fx.groundTrailSetLayout) != VK_SUCCESS)
+            return false;
+        const VkPushConstantRange gtpcr{VK_SHADER_STAGE_FRAGMENT_BIT, 0, 64u};
+        const VkPipelineLayoutCreateInfo gtpl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &fx.groundTrailSetLayout, 1, &gtpcr};
+        if (vkCreatePipelineLayout(s_vk.device, &gtpl, nullptr, &fx.groundTrailPipeLayout) != VK_SUCCESS)
+            return false;
+        const VkDescriptorPoolSize gtps{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, s_vk.framesInFlight};
+        const VkDescriptorPoolCreateInfo gtdp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, s_vk.framesInFlight, 1, &gtps};
+        if (vkCreateDescriptorPool(s_vk.device, &gtdp, nullptr, &fx.groundTrailDescPool) != VK_SUCCESS)
+            return false;
+        fx.groundTrailSets.assign(s_vk.framesInFlight, VK_NULL_HANDLE);
+        for (uint32_t f = 0; f < s_vk.framesInFlight; ++f)
+        {
+            VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, fx.groundTrailDescPool, 1, &fx.groundTrailSetLayout};
+            if (vkAllocateDescriptorSets(s_vk.device, &dsai, &fx.groundTrailSets[f]) != VK_SUCCESS)
+                return false;
+        }
+        const VkFormat gtFmt = VK_FORMAT_R16_SFLOAT;
+        if (!enhLoadPipeline("ground_trail.frag.spv", fx.groundTrailPipeLayout, VK_FORMAT_UNDEFINED, fx.groundTrailPipeline, &gtFmt, 1u))
+            return false;
+    }
     const VkFormat shistFmt = VK_FORMAT_R16G16_SFLOAT;
     if (!enhLoadPipeline(ms ? "fx_shist_ms.frag.spv" : "fx_shist.frag.spv", fx.shistPipeLayout,
                          VK_FORMAT_UNDEFINED, fx.shistPipeline, &shistFmt, 1u))
@@ -3083,12 +3557,16 @@ void enhRunVolFog(const EnhFxUniforms &u, const RdEnhanceSettings &s, const RdLa
         };
         float d0[3]{}, d1[3]{};
         float cw = 0.0125f;
-        if (unprojDir(0.0f, 0.0f, d0) && unprojDir(2.0f / 160.0f, 0.0f, d1))
+        if (unprojDir(0.0f, 0.0f, d0) && unprojDir(2.0f / std::max(u.fogvRes[0], 1.0f), 0.0f, d1))
         {
             const float dx = d1[0] - d0[0], dy = d1[1] - d0[1], dz = d1[2] - d0[2];
             cw = std::max(std::sqrt(dx * dx + dy * dy + dz * dz), 1e-5f);
         }
         vu.extra[3] = cw;
+        vu.fogvRes[0] = u.fogvRes[0]; // FEAT-T8
+        vu.fogvRes[1] = u.fogvRes[1];
+        vu.fogvRes[2] = u.fogvRes[2];
+        vu.fogvRes[3] = 0.0f;
     }
 
     // FEAT-VOLFOG2 FEAT-VOLFOG3: extract 6 frustum planes for puff & lamp culling
@@ -3222,8 +3700,10 @@ void enhRunVolFog(const EnhFxUniforms &u, const RdEnhanceSettings &s, const RdLa
     fw[3].pImageInfo = &prevNhImg;
     vkUpdateDescriptorSets(s_vk.device, 4, fw, 0, nullptr);
 
-    const VkViewport fogVp{0.0f, 0.0f, static_cast<float>(EnhFx::kFogAtlasW), static_cast<float>(EnhFx::kFogAtlasH), 0.0f, 1.0f};
-    const VkRect2D fogSc{{0, 0}, {EnhFx::kFogAtlasW, EnhFx::kFogAtlasH}};
+    const uint32_t fogAtlasW = static_cast<uint32_t>(std::clamp(u.fogvRes[0], 32.0f, 320.0f)) * 8u; // FEAT-T8
+    const uint32_t fogAtlasH = static_cast<uint32_t>(std::clamp(u.fogvRes[1], 18.0f, 180.0f)) * 8u;
+    const VkViewport fogVp{0.0f, 0.0f, static_cast<float>(fogAtlasW), static_cast<float>(fogAtlasH), 0.0f, 1.0f};
+    const VkRect2D fogSc{{0, 0}, {fogAtlasW, fogAtlasH}};
 
     VkRenderingAttachmentInfo atts[2]{};
     atts[0].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
@@ -3410,12 +3890,821 @@ void enhRunBloom(const EnhFxUniforms &u) // FIX-ATMO2: 5-level bright+downsample
     }
 }
 
+void enhRunClouds(const EnhFxUniforms &u, const RdEnhanceSettings &s, float fxTime) // FEAT-T9
+{
+    EnhFx &fx = s_enh.fx;
+    EnhCloudUniforms cu{};
+    std::memcpy(cu.worldFromNdc, u.worldFromNdc, sizeof(cu.worldFromNdc));
+    cu.camPos[0] = u.camPos[0];
+    cu.camPos[1] = u.camPos[1];
+    cu.camPos[2] = u.camPos[2];
+    cu.camPos[3] = fxTime;
+    std::memcpy(cu.viewport, u.viewport, sizeof(cu.viewport));
+    cu.target[0] = static_cast<float>(s_vk.targetW);
+    cu.target[1] = static_cast<float>(s_vk.targetH);
+    cu.target[2] = static_cast<float>(fx.cloudsW);
+    cu.target[3] = static_cast<float>(fx.cloudsH);
+    std::memcpy(cu.sunDir, u.sunDir, sizeof(cu.sunDir));
+    cu.sunColor[0] = u.sunColor[0];
+    cu.sunColor[1] = u.sunColor[1];
+    cu.sunColor[2] = u.sunColor[2];
+    cu.sunColor[3] = std::max(s.clouds.sunlight, 0.0f);
+    cu.cloudParam0[0] = std::clamp(s.clouds.coverage, 0.0f, 1.0f);
+    cu.cloudParam0[1] = std::max(s.clouds.density, 0.0f);
+    cu.cloudParam0[2] = s.clouds.base;
+    cu.cloudParam0[3] = std::max(s.clouds.thickness, 10.0f);
+    cu.cloudParam1[0] = s.clouds.speed;
+    cu.cloudParam1[1] = s.clouds.dir * (3.14159265358979323846f / 180.0f);
+    cu.cloudParam1[2] = std::clamp(s.clouds.softness, 0.0f, 1.0f);
+    cu.cloudTint[0] = s.clouds.tint[0];
+    cu.cloudTint[1] = s.clouds.tint[1];
+    cu.cloudTint[2] = s.clouds.tint[2];
+    cu.cloudTint[3] = 1.0f;
+    cu.skyAmbient[0] = u.fogColor[0] * 0.6f + u.sunColor[0] * 0.25f + 0.15f;
+    cu.skyAmbient[1] = u.fogColor[1] * 0.6f + u.sunColor[1] * 0.25f + 0.18f;
+    cu.skyAmbient[2] = u.fogColor[2] * 0.6f + u.sunColor[2] * 0.25f + 0.25f;
+    cu.skyAmbient[3] = 1.0f;
+
+    const BufferCopy &ubo = fx.cloudUbos[s_vk.curFrame];
+    if (ubo.mapped)
+        std::memcpy(ubo.mapped, &cu, sizeof(cu));
+
+    imageBarrier(s_vk.cmd, fx.cloudsImg, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                 VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0,
+                 VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                 VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+
+    VkRenderingAttachmentInfo att{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+    att.imageView = fx.cloudsView;
+    att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    att.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+    ri.renderArea = {{0, 0}, {fx.cloudsW, fx.cloudsH}};
+    ri.layerCount = 1;
+    ri.colorAttachmentCount = 1;
+    ri.pColorAttachments = &att;
+
+    const VkViewport vp{0.0f, 0.0f, static_cast<float>(fx.cloudsW), static_cast<float>(fx.cloudsH), 0.0f, 1.0f};
+    const VkRect2D sc{{0, 0}, {fx.cloudsW, fx.cloudsH}};
+    vkCmdBeginRendering(s_vk.cmd, &ri);
+    vkCmdBindPipeline(s_vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, fx.cloudsPipeline);
+    vkCmdSetViewport(s_vk.cmd, 0, 1, &vp);
+    vkCmdSetScissor(s_vk.cmd, 0, 1, &sc);
+    vkCmdBindDescriptorSets(s_vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, fx.cloudsPipeLayout, 0, 1,
+                            &fx.cloudsSets[s_vk.curFrame], 0, nullptr);
+    vkCmdDraw(s_vk.cmd, 3, 1, 0, 0);
+    vkCmdEndRendering(s_vk.cmd);
+
+    imageBarrier(s_vk.cmd, fx.cloudsImg, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                 VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                 VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+                 VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+}
+
+void enhRunGroundTrail(const RdEnhanceSettings &s, float &outOriginX, float &outOriginZ, uint32_t &outActiveIdx) // FEAT-T13
+{
+    EnhFx &fx = s_enh.fx;
+    for (int i = 0; i < 2; ++i)
+    {
+        if (!fx.groundTrailInit[i] && fx.groundTrailImg[i] != VK_NULL_HANDLE)
+        {
+            imageBarrier(s_vk.cmd, fx.groundTrailImg[i], VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                         VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+                         VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                         VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            const VkClearColorValue zero{};
+            const VkImageSubresourceRange sub{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            vkCmdClearColorImage(s_vk.cmd, fx.groundTrailImg[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &sub);
+            imageBarrier(s_vk.cmd, fx.groundTrailImg[i], VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                         VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            fx.groundTrailInit[i] = true;
+        }
+    }
+
+    const auto nowTp = std::chrono::steady_clock::now();
+    float dt = fx.hasPrevGroundChar ? std::chrono::duration<float>(nowTp - fx.prevGroundTp).count() : (1.0f / 60.0f);
+    dt = std::clamp(dt, 1e-4f, 0.1f);
+    fx.prevGroundTp = nowTp;
+
+    RdGrassPusher pushers[64];
+    const size_t np = ps2xSceneryGrassPushers(pushers, 64);
+    int charIdx = -1;
+    for (size_t pi = 0; pi < np; ++pi)
+    {
+        if (pushers[pi].isPlayer) { charIdx = static_cast<int>(pi); break; }
+    }
+    if (charIdx < 0 && np > 0u) charIdx = 0;
+
+    float cx = 0.0f, cy = 0.0f, cz = 0.0f, speed = 0.0f;
+    bool active = (charIdx >= 0);
+    if (active)
+    {
+        cx = pushers[charIdx].x;
+        cy = pushers[charIdx].y;
+        cz = pushers[charIdx].z;
+        if (fx.hasPrevGroundChar)
+        {
+            const float dx = cx - fx.prevGroundCharX;
+            const float dz = cz - fx.prevGroundCharZ;
+            speed = std::sqrt(dx * dx + dz * dz) / dt;
+        }
+        fx.prevGroundCharX = cx;
+        fx.prevGroundCharZ = cz;
+        fx.hasPrevGroundChar = true;
+    }
+
+    constexpr float kWinWorld = 600.0f;
+    constexpr float kTexelWorld = kWinWorld / static_cast<float>(EnhFx::kGroundTrailSize);
+    float shiftX = 0.0f, shiftZ = 0.0f;
+    if (active)
+    {
+        const float newOX = std::floor((cx - kWinWorld * 0.5f) / kTexelWorld) * kTexelWorld;
+        const float newOZ = std::floor((cz - kWinWorld * 0.5f) / kTexelWorld) * kTexelWorld;
+        if (!fx.hasGroundTrailOrigin)
+        {
+            fx.groundTrailOriginX = newOX;
+            fx.groundTrailOriginZ = newOZ;
+            fx.hasGroundTrailOrigin = true;
+        }
+        else
+        {
+            shiftX = std::round((newOX - fx.groundTrailOriginX) / kTexelWorld);
+            shiftZ = std::round((newOZ - fx.groundTrailOriginZ) / kTexelWorld);
+            fx.groundTrailOriginX = newOX;
+            fx.groundTrailOriginZ = newOZ;
+        }
+    }
+
+    const uint32_t rRead = 1u - fx.groundTrailWriteIdx;
+    const uint32_t rWrite = fx.groundTrailWriteIdx;
+    const VkSampler nearest = getOrCreateSampler(SamplerKey{rdgfx::TextureFilter::Nearest, rdgfx::TextureFilter::Nearest,
+                                                            rdgfx::TextureWrap::Clamp, rdgfx::TextureWrap::Clamp});
+    const VkDescriptorImageInfo prevImg{nearest, fx.groundTrailView[rRead], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    const VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, fx.groundTrailSets[s_vk.curFrame], 0, 0, 1,
+                                 VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &prevImg, nullptr, nullptr};
+    vkUpdateDescriptorSets(s_vk.device, 1, &w, 0, nullptr);
+
+    imageBarrier(s_vk.cmd, fx.groundTrailImg[rWrite], VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                 VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0,
+                 VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    VkRenderingAttachmentInfo att{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+    att.imageView = fx.groundTrailView[rWrite];
+    att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    att.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+    ri.renderArea = {{0, 0}, {EnhFx::kGroundTrailSize, EnhFx::kGroundTrailSize}};
+    ri.layerCount = 1;
+    ri.colorAttachmentCount = 1;
+    ri.pColorAttachments = &att;
+    const VkViewport vp{0.0f, 0.0f, static_cast<float>(EnhFx::kGroundTrailSize), static_cast<float>(EnhFx::kGroundTrailSize), 0.0f, 1.0f};
+    const VkRect2D sc{{0, 0}, {EnhFx::kGroundTrailSize, EnhFx::kGroundTrailSize}};
+    vkCmdBeginRendering(s_vk.cmd, &ri);
+    vkCmdBindPipeline(s_vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, fx.groundTrailPipeline);
+    vkCmdBindDescriptorSets(s_vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, fx.groundTrailPipeLayout, 0, 1,
+                            &fx.groundTrailSets[s_vk.curFrame], 0, nullptr);
+    vkCmdSetViewport(s_vk.cmd, 0, 1, &vp);
+    vkCmdSetScissor(s_vk.cmd, 0, 1, &sc);
+    const float push[16] = {
+        fx.groundTrailOriginX, fx.groundTrailOriginZ, shiftX, shiftZ,
+        cx, cy, cz, active ? 1.0f : 0.0f,
+        static_cast<float>(s.ground.type), std::max(s.ground.size, 0.1f), std::max(s.ground.recover, 0.0f), dt,
+        speed, 0.0f, 0.0f, 0.0f};
+    vkCmdPushConstants(s_vk.cmd, fx.groundTrailPipeLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push), push);
+    vkCmdDraw(s_vk.cmd, 3, 1, 0, 0);
+    vkCmdEndRendering(s_vk.cmd);
+
+    imageBarrier(s_vk.cmd, fx.groundTrailImg[rWrite], VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                 VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                 VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+                 VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+
+    outOriginX = fx.groundTrailOriginX;
+    outOriginZ = fx.groundTrailOriginZ;
+    outActiveIdx = rWrite;
+    fx.groundTrailWriteIdx = 1u - fx.groundTrailWriteIdx;
+}
+
+namespace // FEAT-T14: 256x256 R8 paintable gloss mask + <zone>.gloss persistence
+{
+std::mutex s_glossMutex;
+std::vector<uint8_t> s_glossCpu(EnhFx::kGlossSize * EnhFx::kGlossSize, 0u);
+float s_glossMinX = -5000.0f;
+float s_glossMinZ = -5000.0f;
+float s_glossSpanX = 10000.0f;
+float s_glossSpanZ = 10000.0f;
+std::string s_glossStage;
+bool s_glossDirtyGpu = true;
+bool s_glossUnsaved = false;
+RdGlossBrush s_glossBrush{};
+
+std::filesystem::path enhGlossPathForStage(const std::string &stage)
+{
+    const char *envDir = std::getenv("PS2X_ENHANCE_DIR");
+    std::filesystem::path dir = (envDir && envDir[0]) ? std::filesystem::path(envDir) : std::filesystem::path("enhance");
+    return dir / (stage + ".gloss");
+}
+
+void enhComputeGlossBoundsLocked()
+{
+    uint64_t scnGen = 0;
+    const std::shared_ptr<const RdScenery> scn = ps2xSceneryCurrent(scnGen);
+    if (!scn || scn->pieces.empty())
+    {
+        s_glossMinX = -5000.0f;
+        s_glossMinZ = -5000.0f;
+        s_glossSpanX = 10000.0f;
+        s_glossSpanZ = 10000.0f;
+        return;
+    }
+    float minX = 1e30f, maxX = -1e30f, minZ = 1e30f, maxZ = -1e30f;
+    bool any = false;
+    for (const RdSceneryPiece &pc : scn->pieces)
+    {
+        const size_t nv = pc.positions.size() / 3u;
+        for (size_t i = 0; i < nv; ++i)
+        {
+            const float x = pc.positions[i * 3u + 0u];
+            const float z = pc.positions[i * 3u + 2u];
+            if (!std::isfinite(x) || !std::isfinite(z)) continue;
+            if (x < minX) minX = x;
+            if (x > maxX) maxX = x;
+            if (z < minZ) minZ = z;
+            if (z > maxZ) maxZ = z;
+            any = true;
+        }
+    }
+    if (any)
+    {
+        s_glossMinX = minX - 20.0f;
+        s_glossMinZ = minZ - 20.0f;
+        s_glossSpanX = std::max(maxX - minX + 40.0f, 100.0f);
+        s_glossSpanZ = std::max(maxZ - minZ + 40.0f, 100.0f);
+    }
+}
+
+void enhEnsureGlossStage(const std::string &stage)
+{
+    std::lock_guard<std::mutex> lock(s_glossMutex);
+    if (stage == s_glossStage)
+        return;
+    s_glossStage = stage;
+    enhComputeGlossBoundsLocked();
+    std::fill(s_glossCpu.begin(), s_glossCpu.end(), uint8_t{0});
+    s_glossUnsaved = false;
+    if (!stage.empty())
+    {
+        const std::filesystem::path p = enhGlossPathForStage(stage);
+        std::ifstream f(p, std::ios::binary);
+        if (f.is_open())
+        {
+            f.read(reinterpret_cast<char *>(s_glossCpu.data()), static_cast<std::streamsize>(s_glossCpu.size()));
+        }
+    }
+    s_glossDirtyGpu = true;
+}
+
+void enhPaintGlossDisk(float wx, float wz, float radius, float strength, bool erase)
+{
+    std::lock_guard<std::mutex> lock(s_glossMutex);
+    if (s_glossSpanX <= 1.0f || s_glossSpanZ <= 1.0f) return;
+    constexpr uint32_t N = EnhFx::kGlossSize;
+    const float r = std::max(radius, 5.0f);
+    const float cx = (wx - s_glossMinX) / s_glossSpanX * static_cast<float>(N);
+    const float cz = (wz - s_glossMinZ) / s_glossSpanZ * static_cast<float>(N);
+    const float rx = r / s_glossSpanX * static_cast<float>(N);
+    const float rz = r / s_glossSpanZ * static_cast<float>(N);
+    const int x0 = std::max(0, static_cast<int>(std::floor(cx - rx - 1.0f)));
+    const int x1 = std::min(static_cast<int>(N) - 1, static_cast<int>(std::ceil(cx + rx + 1.0f)));
+    const int z0 = std::max(0, static_cast<int>(std::floor(cz - rz - 1.0f)));
+    const int z1 = std::min(static_cast<int>(N) - 1, static_cast<int>(std::ceil(cz + rz + 1.0f)));
+    const float str = std::clamp(strength, 0.0f, 1.0f);
+    for (int iz = z0; iz <= z1; ++iz)
+    {
+        const float pxZ = s_glossMinZ + (static_cast<float>(iz) + 0.5f) / static_cast<float>(N) * s_glossSpanZ;
+        for (int ix = x0; ix <= x1; ++ix)
+        {
+            const float pxX = s_glossMinX + (static_cast<float>(ix) + 0.5f) / static_cast<float>(N) * s_glossSpanX;
+            const float d = std::sqrt((pxX - wx) * (pxX - wx) + (pxZ - wz) * (pxZ - wz));
+            if (d > r) continue;
+            const float falloff = 1.0f - (d / r);
+            const float w = falloff * falloff * str;
+            const size_t idx = static_cast<size_t>(iz) * N + static_cast<size_t>(ix);
+            const float cur = static_cast<float>(s_glossCpu[idx]) / 255.0f;
+            const float target = erase ? 0.0f : 1.0f;
+            const float next = cur + (target - cur) * w;
+            s_glossCpu[idx] = static_cast<uint8_t>(std::clamp(std::lround(next * 255.0f), 0l, 255l));
+        }
+    }
+    s_glossDirtyGpu = true;
+    s_glossUnsaved = true;
+}
+
+void enhUploadGlossIfNeeded()
+{
+    EnhFx &fx = s_enh.fx;
+    if (fx.glossImg == VK_NULL_HANDLE || !fx.glossStaging.mapped)
+        return;
+    bool need = false;
+    {
+        std::lock_guard<std::mutex> lock(s_glossMutex);
+        if (!fx.glossInit || s_glossDirtyGpu)
+        {
+            std::memcpy(fx.glossStaging.mapped, s_glossCpu.data(), s_glossCpu.size());
+            s_glossDirtyGpu = false;
+            need = true;
+        }
+    }
+    if (!need) return;
+    imageBarrier(s_vk.cmd, fx.glossImg, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                 fx.glossInit ? VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT : VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+                 VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                 fx.glossInit ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED,
+                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    VkBufferImageCopy reg{};
+    reg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    reg.imageExtent = {EnhFx::kGlossSize, EnhFx::kGlossSize, 1};
+    vkCmdCopyBufferToImage(s_vk.cmd, fx.glossStaging.buffer, fx.glossImg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &reg);
+    imageBarrier(s_vk.cmd, fx.glossImg, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                 VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                 VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    fx.glossInit = true;
+}
+} // namespace
+
+RdGlossBrush ps2xGlossBrushGet() { std::lock_guard<std::mutex> lock(s_glossMutex); return s_glossBrush; } // FEAT-T14
+void ps2xGlossBrushSet(const RdGlossBrush &b) { std::lock_guard<std::mutex> lock(s_glossMutex); s_glossBrush = b; }
+void ps2xGlossFill(uint8_t value) // FEAT-T14
+{
+    std::lock_guard<std::mutex> lock(s_glossMutex);
+    std::fill(s_glossCpu.begin(), s_glossCpu.end(), value);
+    s_glossDirtyGpu = true;
+    s_glossUnsaved = true;
+}
+void ps2xGlossPresetWetShore() // FEAT-T14
+{
+    float bounds[4]{};
+    uint32_t sSize = 0u;
+    std::vector<float> distGrid;
+    if (!waterCopyShoreGrid(bounds, sSize, distGrid) || sSize == 0u)
+        return;
+    std::lock_guard<std::mutex> lock(s_glossMutex);
+    constexpr uint32_t N = EnhFx::kGlossSize;
+    for (uint32_t iz = 0; iz < N; ++iz)
+    {
+        const float wz = s_glossMinZ + (static_cast<float>(iz) + 0.5f) / static_cast<float>(N) * s_glossSpanZ;
+        const float sz = std::clamp((wz - bounds[1]) / std::max(bounds[3], 1.0f), 0.0f, 1.0f) * static_cast<float>(sSize - 1u);
+        const uint32_t z0 = static_cast<uint32_t>(sz);
+        for (uint32_t ix = 0; ix < N; ++ix)
+        {
+            const float wx = s_glossMinX + (static_cast<float>(ix) + 0.5f) / static_cast<float>(N) * s_glossSpanX;
+            const float sx = std::clamp((wx - bounds[0]) / std::max(bounds[2], 1.0f), 0.0f, 1.0f) * static_cast<float>(sSize - 1u);
+            const uint32_t x0 = static_cast<uint32_t>(sx);
+            const float d = distGrid[static_cast<size_t>(z0) * sSize + x0];
+            const float g = std::clamp(1.0f - d / 140.0f, 0.0f, 1.0f);
+            s_glossCpu[static_cast<size_t>(iz) * N + ix] = static_cast<uint8_t>(std::lround(g * 255.0f));
+        }
+    }
+    s_glossDirtyGpu = true;
+    s_glossUnsaved = true;
+}
+bool ps2xGlossSave() // FEAT-T14
+{
+    std::lock_guard<std::mutex> lock(s_glossMutex);
+    if (s_glossStage.empty()) return false;
+    const std::filesystem::path p = enhGlossPathForStage(s_glossStage);
+    std::error_code ec;
+    std::filesystem::create_directories(p.parent_path(), ec);
+    std::ofstream f(p, std::ios::binary | std::ios::trunc);
+    if (!f.is_open()) return false;
+    f.write(reinterpret_cast<const char *>(s_glossCpu.data()), static_cast<std::streamsize>(s_glossCpu.size()));
+    if (!f.good()) return false;
+    s_glossUnsaved = false;
+    return true;
+}
+bool ps2xGlossUnsaved() { std::lock_guard<std::mutex> lock(s_glossMutex); return s_glossUnsaved; } // FEAT-T14
+
+struct EnhTodEval // FEAT-T10 FEAT-T11
+{
+    bool active = false;
+    float darkness = 0.0f;
+    float twilight = 0.0f;
+    float moonDir[3] = {0.0f, 1.0f, 0.0f};
+    float moonlight = 0.22f;
+};
+
+namespace
+{
+std::atomic<float> s_todCycleHour{12.0f}; // FEAT-T11
+std::atomic<bool> s_todCycleInit{false};
+std::atomic<float> s_todRandHour{12.0f}; // FEAT-T11
+std::atomic<float> s_todEffectiveHour{12.0f}; // FEAT-T11
+std::mutex s_todClockMutex;
+bool s_todHasClockTime = false;
+std::chrono::steady_clock::time_point s_todClockLast{};
+std::chrono::steady_clock::time_point s_todLastSave{};
+std::atomic<int> s_weatherRandType{0}; // FEAT-T12
+std::mutex s_weatherMutex;
+bool s_lightningInit = false;
+double s_lightningCooldown = 12.0;
+float s_lightningFlash = 0.0f;
+std::chrono::steady_clock::time_point s_lightningLastTp{};
+} // namespace
+
+void ps2xWeatherOnStageChanged(const char *stage) // FEAT-T12
+{
+    if (!stage || stage[0] == '\0')
+        return;
+    if (ps2xWeatherMode() == 2)
+    {
+        const uint64_t ticks = static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+        uint32_t h = 2166136261u ^ static_cast<uint32_t>(ticks ^ (ticks >> 32));
+        for (const char *p = stage; *p; ++p)
+            h = (h ^ static_cast<uint8_t>(*p)) * 16777619u;
+        h ^= h >> 15;
+        h *= 0x85EBCA6Bu;
+        h ^= h >> 13;
+        s_weatherRandType.store(static_cast<int>(h % 5u), std::memory_order_relaxed);
+    }
+}
+
+int ps2xWeatherEffectiveType(bool zoneAllow) // FEAT-T12
+{
+    if (!zoneAllow)
+        return 0;
+    const int mode = ps2xWeatherMode();
+    if (mode == 0)
+        return 0;
+    if (mode == 2)
+        return s_weatherRandType.load(std::memory_order_relaxed);
+    return ps2xWeatherType();
+}
+
+float ps2xWeatherEffectiveIntensity(bool zoneAllow) // FEAT-T12
+{
+    if (!zoneAllow || ps2xWeatherMode() == 0)
+        return 0.0f;
+    return std::clamp(ps2xWeatherIntensity(), 0.0f, 1.0f);
+}
+
+struct EnhWeatherEval // FEAT-T12
+{
+    int type = 0;
+    float rainAmt = 0.0f;
+    float windAmt = 0.0f;
+    float wetAmt = 0.0f;
+    float lightningFlash = 0.0f;
+};
+
+void enhApplyWeatherLayer(RdEnhanceSettings &s, EnhWeatherEval &out) // FEAT-T12
+{
+    out = EnhWeatherEval{};
+    const int wType = ps2xWeatherEffectiveType(s.weather.allow);
+    const float w = ps2xWeatherEffectiveIntensity(s.weather.allow);
+    out.type = wType;
+    if (wType == 0 || w <= 0.001f)
+        return;
+
+    const bool isCloudy = (wType == 1 || wType == 2 || wType == 4);
+    const bool isRain = (wType == 2 || wType == 4);
+    const bool isWindy = (wType == 3 || wType == 4);
+    const bool isStorm = (wType == 4);
+
+    if (isCloudy)
+    {
+        const float sunMul = 1.0f - 0.50f * w;
+        s.sunColor[0] *= sunMul;
+        s.sunColor[1] *= sunMul;
+        s.sunColor[2] *= sunMul;
+        s.world.brightness *= (1.0f - 0.18f * w);
+        const float grey[3] = {0.72f, 0.76f, 0.82f};
+        for (int c = 0; c < 3; ++c)
+        {
+            s.world.tint[c] = s.world.tint[c] * (1.0f - 0.35f * w) + grey[c] * (0.35f * w);
+            s.fog.color[c] = s.fog.color[c] * (1.0f - 0.45f * w) + grey[c] * (0.45f * w);
+            s.fogv.color[c] = s.fogv.color[c] * (1.0f - 0.45f * w) + grey[c] * (0.45f * w);
+        }
+        s.clouds.coverage = std::clamp(s.clouds.coverage + 0.30f * w, 0.0f, 1.0f);
+    }
+
+    if (isRain)
+    {
+        out.rainAmt = w;
+        out.wetAmt = w;
+        if (s.fog.on)
+            s.fog.strength = std::clamp(s.fog.strength + 0.18f * w, 0.0f, 1.0f);
+        if (s.fogv.on)
+            s.fogv.density += 0.0015f * w;
+        s.shafts.strength *= (1.0f - 0.65f * w);
+        s.rays.strength *= (1.0f - 0.65f * w);
+    }
+
+    if (isWindy)
+    {
+        out.windAmt = w;
+        s.wind.strength *= (1.0f + 0.85f * w);
+        s.wind.speed *= (1.0f + 0.75f * w);
+    }
+
+    if (isStorm)
+    {
+        std::lock_guard<std::mutex> lock(s_weatherMutex);
+        const auto now = std::chrono::steady_clock::now();
+        if (!s_lightningInit)
+        {
+            s_lightningInit = true;
+            s_lightningLastTp = now;
+            s_lightningCooldown = 10.0;
+        }
+        const double dt = std::clamp(std::chrono::duration<double>(now - s_lightningLastTp).count(), 0.0, 0.25);
+        s_lightningLastTp = now;
+        s_lightningCooldown -= dt;
+        if (s_lightningCooldown <= 0.0)
+        {
+            s_lightningFlash = 0.85f * w;
+            const uint64_t tTicks = static_cast<uint64_t>(now.time_since_epoch().count());
+            s_lightningCooldown = 8.0 + static_cast<double>(tTicks % 12000u) * 0.001; // 8..20 s
+        }
+        s_lightningFlash = std::max(0.0f, s_lightningFlash - static_cast<float>(dt) * 4.5f);
+        out.lightningFlash = s_lightningFlash;
+        if (out.lightningFlash > 0.001f)
+        {
+            s.world.brightness += out.lightningFlash * 0.65f;
+            s.sunColor[0] += out.lightningFlash * 0.75f;
+            s.sunColor[1] += out.lightningFlash * 0.85f;
+            s.sunColor[2] += out.lightningFlash * 1.00f;
+        }
+    }
+    else
+    {
+        std::lock_guard<std::mutex> lock(s_weatherMutex);
+        s_lightningFlash = 0.0f;
+    }
+}
+
+void ps2xTodOnStageChanged(const char *stage) // FEAT-T11
+{
+    if (!stage || stage[0] == '\0')
+        return;
+    const int mode = ps2xTodMode();
+    if (mode == 2)
+    {
+        const float dayWeight = std::clamp(ps2xTodRandDay(), 0.0f, 1.0f);
+        static uint32_t s_rngState = 0x12345678u;
+        const uint64_t ticks = static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+        uint32_t hStage = 2166136261u;
+        for (const char *p = stage; *p; ++p)
+            hStage = (hStage ^ static_cast<uint8_t>(*p)) * 16777619u;
+        s_rngState ^= static_cast<uint32_t>(ticks ^ (ticks >> 32)) ^ hStage;
+        if (s_rngState == 0u) s_rngState = 0x9E3779B9u;
+        auto nextU01 = [&]() -> float {
+            s_rngState ^= s_rngState << 13;
+            s_rngState ^= s_rngState >> 17;
+            s_rngState ^= s_rngState << 5;
+            return static_cast<float>(s_rngState & 0x00FFFFFFu) / 16777216.0f;
+        };
+        float picked = 12.0f;
+        if (nextU01() < dayWeight)
+        {
+            picked = 6.0f + nextU01() * 12.0f;
+        }
+        else
+        {
+            picked = std::fmod(18.0f + nextU01() * 12.0f, 24.0f);
+        }
+        s_todRandHour.store(picked, std::memory_order_relaxed);
+    }
+    else if (mode == 3)
+    {
+        ps2xTodSaveConfig();
+    }
+}
+
+float ps2xTodCurrentHour() // FEAT-T11
+{
+    return s_todEffectiveHour.load(std::memory_order_relaxed);
+}
+
+void ps2xTodSetCurrentHour(float hour) // FEAT-T11
+{
+    float h = std::fmod(hour, 24.0f);
+    if (h < 0.0f) h += 24.0f;
+    const int mode = ps2xTodMode();
+    if (mode == 0)
+    {
+        RdEnhanceSettings s = ps2xEnhanceSettings();
+        s.tod.hour = h;
+        ps2xEnhanceSetSettings(s);
+    }
+    else if (mode == 1)
+    {
+        s_todCycleInit.store(true, std::memory_order_relaxed);
+        s_todCycleHour.store(h, std::memory_order_relaxed);
+    }
+    else if (mode == 2)
+    {
+        s_todRandHour.store(h, std::memory_order_relaxed);
+    }
+    else if (mode == 3)
+    {
+        ps2xTodSetClockHour(h);
+        ps2xTodSaveConfig();
+    }
+    s_todEffectiveHour.store(h, std::memory_order_relaxed);
+}
+
+void enhApplyTodLayer(RdEnhanceSettings &s, EnhTodEval &out) // FEAT-T10 FEAT-T11
+{
+    out = EnhTodEval{};
+    if (!s.tod.on)
+        return;
+
+    const int mode = ps2xTodMode();
+    const float cycleMin = std::max(ps2xTodCycleMin(), 0.1f);
+    const float hoursPerSec = 24.0f / (cycleMin * 60.0f);
+    {
+        std::lock_guard<std::mutex> lock(s_todClockMutex);
+        const auto now = std::chrono::steady_clock::now();
+        if (!s_todHasClockTime)
+        {
+            s_todHasClockTime = true;
+            s_todClockLast = now;
+            s_todLastSave = now;
+        }
+        const double dt = std::clamp(std::chrono::duration<double>(now - s_todClockLast).count(), 0.0, 0.25);
+        s_todClockLast = now;
+        if (!s_todCycleInit.exchange(true, std::memory_order_relaxed))
+        {
+            s_todCycleHour.store(s.tod.hour, std::memory_order_relaxed);
+        }
+        if (mode == 1)
+        {
+            float ch = std::fmod(s_todCycleHour.load(std::memory_order_relaxed) + static_cast<float>(dt) * hoursPerSec, 24.0f);
+            if (ch < 0.0f) ch += 24.0f;
+            s_todCycleHour.store(ch, std::memory_order_relaxed);
+        }
+        else if (mode == 3)
+        {
+            float ch = std::fmod(ps2xTodClockHour() + static_cast<float>(dt) * hoursPerSec, 24.0f);
+            if (ch < 0.0f) ch += 24.0f;
+            ps2xTodSetClockHour(ch);
+            if (std::chrono::duration<double>(now - s_todLastSave).count() >= 10.0)
+            {
+                s_todLastSave = now;
+                ps2xTodSaveConfig();
+            }
+        }
+    }
+
+    float effHour = s.tod.hour;
+    if (!s.tod.allow)
+    {
+        effHour = s.tod.fixedhour;
+    }
+    else if (mode == 1)
+    {
+        effHour = s_todCycleHour.load(std::memory_order_relaxed);
+    }
+    else if (mode == 2)
+    {
+        effHour = s_todRandHour.load(std::memory_order_relaxed);
+    }
+    else if (mode == 3)
+    {
+        effHour = ps2xTodClockHour();
+    }
+
+    constexpr float kPi = 3.14159265358979323846f;
+    float h = std::fmod(effHour, 24.0f);
+    if (h < 0.0f)
+        h += 24.0f;
+    s_todEffectiveHour.store(h, std::memory_order_relaxed);
+
+    const float sunPhase = (h - 6.0f) / 12.0f * kPi;
+    const float sinPhase = std::sin(sunPhase);
+    const float elevSin = sinPhase * 0.92f;
+    const float az = sunPhase + s.tod.northyaw * (kPi / 180.0f);
+    const float elevCos = std::sqrt(std::max(1.0f - elevSin * elevSin, 0.0f));
+    const float sx = elevCos * std::cos(az);
+    const float sy = elevSin;
+    const float sz = elevCos * std::sin(az);
+
+    float mx = -sx;
+    float my = std::max(-sy, 0.12f);
+    float mz = -sz;
+    const float mLen = std::sqrt(mx * mx + my * my + mz * mz);
+    if (mLen > 1e-5f)
+    {
+        mx /= mLen;
+        my /= mLen;
+        mz /= mLen;
+    }
+
+    auto smoothstep = [](float e0, float e1, float x) -> float {
+        const float t = std::clamp((x - e0) / (e1 - e0), 0.0f, 1.0f);
+        return t * t * (3.0f - 2.0f * t);
+    };
+    const float daylight = smoothstep(-0.08f, 0.25f, sinPhase);
+    const float darkness = 1.0f - daylight;
+    const float horizonWarm = smoothstep(-0.15f, 0.12f, sinPhase) * (1.0f - smoothstep(0.12f, 0.72f, sinPhase));
+
+    out.active = true;
+    out.darkness = darkness;
+    out.twilight = horizonWarm;
+    out.moonDir[0] = mx;
+    out.moonDir[1] = my;
+    out.moonDir[2] = mz;
+    out.moonlight = std::clamp(s.tod.moonlight, 0.0f, 1.0f);
+
+    if (daylight > 0.05f)
+    {
+        float dsx = sx, dsy = std::max(sy, 0.05f), dsz = sz;
+        const float dLen = std::sqrt(dsx * dsx + dsy * dsy + dsz * dsz);
+        if (dLen > 1e-5f)
+        {
+            dsx /= dLen;
+            dsy /= dLen;
+            dsz /= dLen;
+        }
+        s.sunDir[0] = dsx;
+        s.sunDir[1] = dsy;
+        s.sunDir[2] = dsz;
+    }
+    else
+    {
+        s.sunDir[0] = mx;
+        s.sunDir[1] = my;
+        s.sunDir[2] = mz;
+    }
+
+    const float warmR = 1.00f * horizonWarm + 1.00f * (1.0f - horizonWarm);
+    const float warmG = 0.52f * horizonWarm + 0.98f * (1.0f - horizonWarm);
+    const float warmB = 0.22f * horizonWarm + 0.95f * (1.0f - horizonWarm);
+    const float moonR = 0.45f * out.moonlight;
+    const float moonG = 0.62f * out.moonlight;
+    const float moonB = 0.95f * out.moonlight;
+    s.sunColor[0] = warmR * daylight + moonR * darkness;
+    s.sunColor[1] = warmG * daylight + moonG * darkness;
+    s.sunColor[2] = warmB * daylight + moonB * darkness;
+    s.fogv.sunColor[0] = s.sunColor[0];
+    s.fogv.sunColor[1] = s.sunColor[1];
+    s.fogv.sunColor[2] = s.sunColor[2];
+
+    struct TodKey
+    {
+        float hour;
+        float worldTint[3];
+        float worldBright;
+        float skyBright;
+        float fogTint[3];
+        float expMul;
+        float satMul;
+    };
+    static constexpr TodKey kKeys[5] = {
+        {0.0f, {0.42f, 0.52f, 0.82f}, 0.22f, 0.25f, {0.35f, 0.45f, 0.75f}, 0.82f, 0.80f},
+        {6.0f, {1.05f, 0.82f, 0.72f}, 0.85f, 0.85f, {1.00f, 0.78f, 0.65f}, 0.95f, 1.05f},
+        {12.0f, {1.00f, 1.00f, 1.00f}, 1.00f, 1.00f, {1.00f, 1.00f, 1.00f}, 1.00f, 1.00f},
+        {18.0f, {1.08f, 0.72f, 0.56f}, 0.78f, 0.80f, {1.00f, 0.68f, 0.52f}, 0.92f, 1.08f},
+        {24.0f, {0.42f, 0.52f, 0.82f}, 0.22f, 0.25f, {0.35f, 0.45f, 0.75f}, 0.82f, 0.80f}};
+
+    int idx = 0;
+    while (idx < 3 && h > kKeys[idx + 1].hour)
+        ++idx;
+    const TodKey &a = kKeys[idx];
+    const TodKey &b = kKeys[idx + 1];
+    const float span = std::max(b.hour - a.hour, 1e-4f);
+    const float u = smoothstep(0.0f, 1.0f, (h - a.hour) / span);
+    auto lerp = [&](float x, float y) { return x + (y - x) * u; };
+
+    for (int c = 0; c < 3; ++c)
+    {
+        const float wt = lerp(a.worldTint[c], b.worldTint[c]);
+        const float ft = lerp(a.fogTint[c], b.fogTint[c]);
+        s.world.tint[c] *= wt;
+        s.fog.color[c] *= ft;
+        s.fogv.color[c] *= ft;
+    }
+    s.world.brightness *= (lerp(a.worldBright, b.worldBright) + 0.25f * out.moonlight * darkness);
+    s.world.sky *= lerp(a.skyBright, b.skyBright);
+    s.grade.exposure *= lerp(a.expMul, b.expMul);
+    s.grade.saturation *= lerp(a.satMul, b.satMul);
+}
+
 // True: the effects were drawn. False: nothing was recorded, the caller draws the plain composite.
 bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome *outGap = nullptr)
 {
     static std::string s_loggedStage;
     const std::string stage = ps2xEnhanceStageName();
-    const RdEnhanceSettings settings = ps2xEnhanceSettings();
+    RdEnhanceSettings settings = ps2xEnhanceSettings();
+    EnhTodEval todEval{}; // FEAT-T10
+    enhApplyTodLayer(settings, todEval);
+    EnhWeatherEval weatherEval{}; // FEAT-T12
+    enhApplyWeatherLayer(settings, weatherEval);
     const int debugView = ps2xEnhanceDebugView(); // FIX-SCN16
     RdLampSnapshot lampSnap = ps2xLampsSnapshot(); // FEAT-LAMP
     const bool freeCamOn = ps2xFreeCamActive(); // FEAT-LAMP FEAT-PICK
@@ -3453,7 +4742,7 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
         const std::shared_ptr<const RdScenery> bScn = ps2xSceneryCurrent(bScnGen);
         ps2xBounceUpdate(bounceWanted, stage, bScn, bSunDir, settings.sunColor);
     }
-    if (stage.empty() || (!enhAnyEffect(settings) && !hasLamps && debugView != 6 && debugView != 7 && debugView != 8 && !settings.bounce.on && s_enh.fx.bounceFade <= 0.0f && !settings.relief.on && s_enh.fx.reliefFade <= 0.0f)) // FIX-SCN16 FEAT-LAMP FEAT-BOUNCE FEAT-BOUNCE2 FEAT-RELIEF FEAT-RELIEF2
+    if (stage.empty() || (!enhAnyEffect(settings) && !hasLamps && debugView != 6 && debugView != 7 && debugView != 8 && debugView != 12 && !settings.bounce.on && s_enh.fx.bounceFade <= 0.0f && !settings.relief.on && s_enh.fx.reliefFade <= 0.0f)) // FIX-SCN16 FEAT-LAMP FEAT-BOUNCE FEAT-BOUNCE2 FEAT-RELIEF FEAT-RELIEF2 FEAT-T14
     {
         s_loggedStage.clear();
         if (outGap) *outGap = kFxGapOther; // FIX-SCN17
@@ -3911,6 +5200,20 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
                     }
                 }
             }
+            else if (ps2xGlossBrushGet().active && hitValid) // FEAT-T14 FEAT-T15: gloss paint brush
+            {
+                const RdGlossBrush gb = ps2xGlossBrushGet();
+                u.brushPreview[0] = hitPt[0];
+                u.brushPreview[1] = hitPt[1];
+                u.brushPreview[2] = hitPt[2];
+                u.brushPreview[3] = gb.radius;
+                u.lampPreview[0] = hitPt[0];
+                u.lampPreview[1] = hitPt[1];
+                u.lampPreview[2] = hitPt[2];
+                u.lampPreview[3] = (gb.mode == 1) ? 3.0f : 2.0f;
+                if (pressed || held)
+                    enhPaintGlossDisk(hitPt[0], hitPt[2], gb.radius, gb.strength, gb.mode == 1);
+            }
             else
             {
                 s_hasLastPaint = false;
@@ -4210,6 +5513,16 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
     u.skySunExtra[1] = (freeCamOn && ps2xShowOurSun()) ? 1.0f : 0.0f;      // FEAT-OURSUN
     const double fxSec = std::chrono::duration<double>(std::chrono::steady_clock::now() - s_mistT0).count();
     const float fxTime = static_cast<float>(std::fmod(fxSec, 10000.0));
+    struct ResolvedLamp // FEAT-T4 FEAT-T15
+    {
+        RdLamp lamp;
+        bool hasDir = false;
+        float dir[3] = {0.0f, -1.0f, 0.0f};
+        int origStaticIdx = -1;
+        float camDistSq = 0.0f;
+    };
+    std::vector<ResolvedLamp> resolvedLamps;
+    uint32_t nLamps = 0;
     { // FEAT-LAMP FEAT-GLOW
         auto lampHash1 = [](float n) -> float {
             const float x = std::sin(n * 127.1f + 311.7f) * 43758.5453f;
@@ -4221,14 +5534,120 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
             const float u0 = f * f * (3.0f - 2.0f * f);
             return lampHash1(i0) * (1.0f - u0) + lampHash1(i0 + 1.0f) * u0;
         };
-        const uint32_t nLamps = std::min<uint32_t>(static_cast<uint32_t>(lampSnap.lamps.size()), kRdMaxLamps);
+        resolvedLamps.reserve(lampSnap.lamps.size() + lampSnap.attachedLamps.size() * 2u);
+        for (size_t i = 0; i < lampSnap.lamps.size(); ++i)
+        {
+            const RdLamp &l = lampSnap.lamps[i];
+            const float dx = l.pos[0] - u.camPos[0];
+            const float dy = l.pos[1] - u.camPos[1];
+            const float dz = l.pos[2] - u.camPos[2];
+            resolvedLamps.push_back(ResolvedLamp{l, false, {0.0f, -1.0f, 0.0f}, static_cast<int>(i), dx * dx + dy * dy + dz * dz});
+        }
+        if (!lampSnap.attachedLamps.empty())
+        {
+            auto matchObjPattern = [](const char *name, const std::string &pat) -> bool {
+                if (pat.empty() || !name || !name[0]) return false;
+                auto low = [](char ch) -> char {
+                    const unsigned char uc = static_cast<unsigned char>(ch);
+                    return (uc >= 'A' && uc <= 'Z') ? static_cast<char>(uc + ('a' - 'A')) : ch;
+                };
+                if (pat.find('*') != std::string::npos)
+                {
+                    const char *s = name;
+                    const char *p = pat.c_str();
+                    const char *star = nullptr;
+                    const char *ss = s;
+                    while (*s)
+                    {
+                        if (*p == '*') { star = p++; ss = s; }
+                        else if (low(*p) == low(*s)) { ++p; ++s; }
+                        else if (star) { p = star + 1; s = ++ss; }
+                        else return false;
+                    }
+                    while (*p == '*') ++p;
+                    return *p == '\0';
+                }
+                std::string ns, ps;
+                for (const char *c = name; *c; ++c) ns.push_back(low(*c));
+                for (char c : pat) ps.push_back(low(c));
+                return ns.find(ps) != std::string::npos;
+            };
+            static thread_local std::vector<RdNamedObject> s_tmpObjs(256u);
+            const size_t nObjs = ps2xSceneryNamedObjects(s_tmpObjs.data(), s_tmpObjs.size());
+            constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
+            for (const RdAttachedLamp &al : lampSnap.attachedLamps)
+            {
+                const float yawR = al.yaw * kDegToRad;
+                const float pitchR = std::clamp(al.pitch, -89.9f, 89.9f) * kDegToRad;
+                const float cp = std::cos(pitchR);
+                const float ldx = cp * std::sin(yawR);
+                const float ldy = std::sin(pitchR);
+                const float ldz = cp * std::cos(yawR);
+                for (size_t oi = 0; oi < nObjs; ++oi)
+                {
+                    const RdNamedObject &obj = s_tmpObjs[oi];
+                    if (!matchObjPattern(obj.name, al.pattern))
+                        continue;
+                    RdLamp rl;
+                    const float (&W)[4][4] = obj.matrix;
+                    rl.pos[0] = W[0][0] * al.offset[0] + W[1][0] * al.offset[1] + W[2][0] * al.offset[2] + W[3][0];
+                    rl.pos[1] = W[0][1] * al.offset[0] + W[1][1] * al.offset[1] + W[2][1] * al.offset[2] + W[3][1];
+                    rl.pos[2] = W[0][2] * al.offset[0] + W[1][2] * al.offset[1] + W[2][2] * al.offset[2] + W[3][2];
+                    for (int c = 0; c < 3; ++c) { rl.color[c] = al.color[c]; rl.color2[c] = al.color2[c]; }
+                    rl.intensity = al.intensity;
+                    rl.radius = al.radius;
+                    rl.glow = al.glow;
+                    rl.glowSize = al.glowSize;
+                    rl.flicker = al.flicker;
+                    rl.type = al.type;
+                    rl.yaw = al.yaw;
+                    rl.pitch = al.pitch;
+                    rl.coneAngle = al.coneAngle;
+                    rl.softness = al.softness;
+                    rl.width = al.width;
+                    rl.height = al.height;
+                    rl.showBeam = al.showBeam;
+                    rl.anim = al.anim;
+                    rl.animSpeed = al.animSpeed;
+                    rl.animAmount = al.animAmount;
+                    rl.animSeed = al.animSeed;
+                    float wdx = W[0][0] * ldx + W[1][0] * ldy + W[2][0] * ldz;
+                    float wdy = W[0][1] * ldx + W[1][1] * ldy + W[2][1] * ldz;
+                    float wdz = W[0][2] * ldx + W[1][2] * ldy + W[2][2] * ldz;
+                    const float wLen = std::sqrt(wdx * wdx + wdy * wdy + wdz * wdz);
+                    if (wLen > 1e-6f) { wdx /= wLen; wdy /= wLen; wdz /= wLen; }
+                    else { wdx = ldx; wdy = ldy; wdz = ldz; }
+                    const float cdx = rl.pos[0] - u.camPos[0];
+                    const float cdy = rl.pos[1] - u.camPos[1];
+                    const float cdz = rl.pos[2] - u.camPos[2];
+                    resolvedLamps.push_back(ResolvedLamp{rl, true, {wdx, wdy, wdz}, -1, cdx * cdx + cdy * cdy + cdz * cdz});
+                }
+            }
+        }
+        if (resolvedLamps.size() > kRdMaxLamps)
+        {
+            std::sort(resolvedLamps.begin(), resolvedLamps.end(), [](const ResolvedLamp &a, const ResolvedLamp &b) {
+                return a.camDistSq < b.camDistSq;
+            });
+            resolvedLamps.resize(kRdMaxLamps);
+        }
+        int selMapped = -1;
+        for (size_t i = 0; i < resolvedLamps.size(); ++i)
+        {
+            if (resolvedLamps[i].origStaticIdx == lampSnap.selected && lampSnap.selected >= 0)
+            {
+                selMapped = static_cast<int>(i);
+                break;
+            }
+        }
+        nLamps = static_cast<uint32_t>(resolvedLamps.size()); // FEAT-T15
         u.lampInfo[0] = static_cast<float>(nLamps);
         u.lampInfo[1] = freeCamOn ? 1.0f : 0.0f;
-        u.lampInfo[2] = static_cast<float>(lampSnap.selected);
+        u.lampInfo[2] = static_cast<float>(selMapped);
         u.lampInfo[3] = 0.0f;
         for (uint32_t i = 0; i < nLamps; ++i)
         {
-            const RdLamp &l = lampSnap.lamps[i];
+            const RdLamp &l = resolvedLamps[i].lamp;
             const float fl = std::clamp(l.flicker, 0.0f, 1.0f);
             const float fi = static_cast<float>(i);
             const float n1 = lampNoise1D(fxTime * 9.0f + fi * 17.3f);
@@ -4242,14 +5661,131 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
             u.lampPosRadius[i][1] = l.pos[1] + jy;
             u.lampPosRadius[i][2] = l.pos[2] + jz;
             u.lampPosRadius[i][3] = l.radius;
-            u.lampColor[i][0] = l.color[0];
-            u.lampColor[i][1] = l.color[1];
-            u.lampColor[i][2] = l.color[2];
-            u.lampColor[i][3] = l.intensity * flickerMul;
-            u.lampGlow[i][0] = std::max(l.glow, 0.0f);
+            // FEAT-T2: per-lamp real-time animation presets
+            float animMul = 1.0f;
+            float animCol[3] = {l.color[0], l.color[1], l.color[2]};
+            const int animMode = std::clamp(l.anim, static_cast<int>(kLampAnimSteady), static_cast<int>(kLampAnimStrobe));
+            if (animMode != kLampAnimSteady)
+            {
+                const float amt = std::clamp(l.animAmount, 0.0f, 1.0f);
+                const float spd = std::max(l.animSpeed, 0.05f);
+                const float seed = l.animSeed + fi * 1.73f;
+                const float t = fxTime * spd + seed * 13.7f;
+                if (animMode == kLampAnimCandle)
+                {
+                    const float cn = 0.6f * lampNoise1D(t * 5.5f) + 0.4f * lampNoise1D(t * 14.3f + 19.1f);
+                    animMul = 1.0f - amt * 0.55f * (1.0f - cn);
+                }
+                else if (animMode == kLampAnimBroken)
+                {
+                    const float blockIdx = std::floor(t * 0.65f);
+                    const float blockFrac = (t * 0.65f) - blockIdx;
+                    const float bh = lampHash1(blockIdx + seed * 7.3f);
+                    const float darkDur = 0.15f + 0.50f * lampHash1(blockIdx + 3.1f);
+                    if (bh < 0.28f * amt && blockFrac < darkDur)
+                    {
+                        animMul = 1.0f - amt * 0.95f;
+                    }
+                    else
+                    {
+                        const float buzz = lampHash1(std::floor(t * 28.0f) + seed * 11.1f);
+                        const float win = lampNoise1D(t * 3.2f + 41.0f);
+                        if (win > 0.72f && buzz < 0.35f * amt)
+                            animMul = 1.0f - amt * 0.85f;
+                        else
+                            animMul = 1.0f - amt * 0.12f * (1.0f - buzz);
+                    }
+                }
+                else if (animMode == kLampAnimPulse)
+                {
+                    const float s01 = 0.5f + 0.5f * std::sin(t * 3.14159265f);
+                    animMul = 1.0f - amt * (1.0f - s01);
+                }
+                else if (animMode == kLampAnimMagic)
+                {
+                    const float blend = (0.5f + 0.5f * std::sin(t * 0.9f)) * amt;
+                    for (int c = 0; c < 3; ++c)
+                        animCol[c] = l.color[c] + (l.color2[c] - l.color[c]) * blend;
+                    const float shim = lampNoise1D(t * 4.5f + 23.0f);
+                    animMul = 1.0f - amt * 0.25f * (1.0f - shim);
+                }
+                else if (animMode == kLampAnimStrobe)
+                {
+                    const float ph = t * 4.0f - std::floor(t * 4.0f);
+                    animMul = (ph < 0.5f) ? 1.0f : (1.0f - amt);
+                }
+            }
+            u.lampColor[i][0] = animCol[0];
+            u.lampColor[i][1] = animCol[1];
+            u.lampColor[i][2] = animCol[2];
+            float todLampMul = 1.0f; // FEAT-T10
+            if (todEval.active)
+            {
+                todLampMul *= (1.0f + todEval.darkness * std::clamp(settings.tod.lampnight, 0.0f, 2.0f) * 2.0f);
+                if (l.nightOnly)
+                    todLampMul *= std::clamp((todEval.darkness - 0.15f) / 0.50f, 0.0f, 1.0f);
+            }
+            else if (l.nightOnly)
+            {
+                todLampMul = 0.0f;
+            }
+            if (weatherEval.lightningFlash > 0.001f) // FEAT-T12: optional storm lamp flash
+                todLampMul += weatherEval.lightningFlash * 0.5f;
+            u.lampColor[i][3] = l.intensity * flickerMul * animMul * todLampMul;
+            u.lampGlow[i][0] = std::max(l.glow, 0.0f) * (l.nightOnly ? todLampMul : 1.0f);
             u.lampGlow[i][1] = std::max(l.glowSize, 1.0f);
             u.lampGlow[i][2] = 0.0f;
             u.lampGlow[i][3] = 0.0f;
+            // FEAT-T1: direction & shape parameters
+            constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
+            float dx = 0.0f, dy = -1.0f, dz = 0.0f;
+            if (resolvedLamps[i].hasDir)
+            {
+                dx = resolvedLamps[i].dir[0];
+                dy = resolvedLamps[i].dir[1];
+                dz = resolvedLamps[i].dir[2];
+            }
+            else
+            {
+                const float yawRad = l.yaw * kDegToRad;
+                const float pitchRad = std::clamp(l.pitch, -89.9f, 89.9f) * kDegToRad;
+                const float cp = std::cos(pitchRad);
+                dx = cp * std::sin(yawRad);
+                dy = std::sin(pitchRad);
+                dz = cp * std::cos(yawRad);
+                const float dLen = std::sqrt(dx * dx + dy * dy + dz * dz);
+                if (dLen > 1e-6f) { dx /= dLen; dy /= dLen; dz /= dLen; }
+                else { dx = 0.0f; dy = -1.0f; dz = 0.0f; }
+            }
+            const int lType = std::clamp(l.type, static_cast<int>(kLampPoint), static_cast<int>(kLampRect));
+            const float soft = std::clamp(l.softness, 0.01f, 1.0f);
+            u.lampDir[i][0] = dx;
+            u.lampDir[i][1] = dy;
+            u.lampDir[i][2] = dz;
+            u.lampDir[i][3] = static_cast<float>(lType);
+            if (lType == kLampCone)
+            {
+                const float halfRad = std::clamp(l.coneAngle, 2.0f, 175.0f) * 0.5f * kDegToRad;
+                const float innerRad = halfRad * (1.0f - soft);
+                u.lampShape[i][0] = std::cos(halfRad);
+                u.lampShape[i][1] = std::cos(innerRad);
+                u.lampShape[i][2] = soft;
+                u.lampShape[i][3] = halfRad;
+            }
+            else if (lType == kLampRect)
+            {
+                u.lampShape[i][0] = std::max(l.width, 1.0f);
+                u.lampShape[i][1] = std::max(l.height, 1.0f);
+                u.lampShape[i][2] = soft;
+                u.lampShape[i][3] = 0.0f;
+            }
+            else
+            {
+                u.lampShape[i][0] = 0.0f;
+                u.lampShape[i][1] = 0.0f;
+                u.lampShape[i][2] = soft;
+                u.lampShape[i][3] = 0.0f;
+            }
         }
     }
     { // FEAT-BEAM FEAT-BEAMDRAFT
@@ -4296,6 +5832,29 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
                 if (lampSnap.beams[i].fromSun && !(u.sunDir[3] > 0.5f && u.sunDir[1] > 0.05f))
                     continue;
                 writeBeam(nBeams++, lampSnap.beams[i]);
+            }
+            // FEAT-T1 FEAT-T4: optional visible beam for cone lamps (static + attached)
+            for (uint32_t i = 0; i < nLamps && nBeams < maxSaved; ++i)
+            {
+                const RdLamp &l = resolvedLamps[i].lamp;
+                if (l.type != kLampCone || !l.showBeam)
+                    continue;
+                RdBeam cb;
+                cb.pos[0] = u.lampPosRadius[i][0];
+                cb.pos[1] = u.lampPosRadius[i][1];
+                cb.pos[2] = u.lampPosRadius[i][2];
+                cb.dir[0] = u.lampDir[i][0];
+                cb.dir[1] = u.lampDir[i][1];
+                cb.dir[2] = u.lampDir[i][2];
+                cb.length = std::max(l.radius, 1.0f);
+                cb.width = std::max(4.0f, l.glowSize * 0.5f);
+                const float halfRad = std::clamp(l.coneAngle, 2.0f, 140.0f) * 0.5f * (3.14159265358979323846f / 180.0f);
+                cb.spread = std::max(0.0f, std::tan(halfRad) * cb.length / cb.width);
+                cb.color[0] = u.lampColor[i][0];
+                cb.color[1] = u.lampColor[i][1];
+                cb.color[2] = u.lampColor[i][2];
+                cb.intensity = u.lampColor[i][3] * 0.25f;
+                writeBeam(nBeams++, cb);
             }
         }
         int draftSlot = -1;
@@ -4369,6 +5928,7 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
         if (outGap) *outGap = kFxGapOther; // FIX-SCN17
         return false;
     }
+    enhEnsureGlossStage(stage); // FEAT-T14
     perfHudWriteTimestamp(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, kPerfTsFx0); // FEAT-PERFHUD
 
     if (s_loggedStage != stage)
@@ -4528,9 +6088,20 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
     VkImageView fogVolView = s_enh.fx.fogVolView; // FEAT-VOLFOG
     VkImageView fogLightEndView = s_enh.fx.fogLightView[0];
     VkImageView fogVolNonHazeView = s_enh.fx.fogVolNonHazeView; // FEAT-VOLFOG2
+    { // FEAT-T8: fog resolution & steps
+        static constexpr float kFroxW[4] = {240.0f, 160.0f, 120.0f, 320.0f};
+        static constexpr float kFroxH[4] = {135.0f, 90.0f, 68.0f, 180.0f};
+        const int rIdx = std::clamp(settings.fogv.res, 0, 3);
+        u.fogvRes[0] = kFroxW[rIdx];
+        u.fogvRes[1] = kFroxH[rIdx];
+        u.fogvRes[2] = static_cast<float>(std::clamp(settings.fogv.steps, 8, 64));
+        u.fogvRes[3] = 0.0f;
+    }
     if (settings.fogv.on)
     {
+        perfHudWriteTimestamp(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, kPerfTsFog0); // FEAT-T8
         enhRunVolFog(u, settings, lampSnap, stage, sunImg, farImg, fogVolView, fogLightEndView, fogVolNonHazeView);
+        perfHudWriteTimestamp(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, kPerfTsFog1); // FEAT-T8
     }
     else
     {
@@ -4575,8 +6146,101 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
     const VkDescriptorImageInfo relImg{nearest, relView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}; // FEAT-RELIEF
     const VkImageView relGeoView = (reliefGeoView() != VK_NULL_HANDLE) ? reliefGeoView() : s_enh.grassMaskView; // FEAT-RELIEF2
     const VkDescriptorImageInfo relGeoImg{nearest, relGeoView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}; // FEAT-RELIEF2
+    const VkSampler linear = getOrCreateSampler(SamplerKey{rdgfx::TextureFilter::Linear, rdgfx::TextureFilter::Linear, // FEAT-T15
+                                                           rdgfx::TextureWrap::Clamp, rdgfx::TextureWrap::Clamp});
 
-    VkWriteDescriptorSet mapWrites[11]{}; // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22 FEAT-VOLFOG FEAT-VOLFOG2 FEAT-BOUNCE FEAT-RELIEF FEAT-RELIEF2
+    float wCauBounds[4] = {0.0f, 0.0f, 1.0f, 1.0f}; // FEAT-T7
+    float wCauBaseY = 0.0f;
+    VkImageView whView = VK_NULL_HANDLE, wshView = VK_NULL_HANDLE, wspView = VK_NULL_HANDLE, wwvView = VK_NULL_HANDLE;
+    VkSampler wRepSampler = VK_NULL_HANDLE;
+    const bool hasWaterCau = settings.water.on && settings.water.caustout > 0.0f &&
+                             waterGetCausticsInfo(wCauBounds, wCauBaseY, whView, wshView, wspView, wwvView, wRepSampler);
+    if (hasWaterCau)
+    {
+        for (int k = 0; k < 4; ++k) u.waterCauBounds[k] = wCauBounds[k];
+        u.waterCauParam[0] = std::clamp(settings.water.caustout, 0.0f, 2.0f);
+        u.waterCauParam[1] = std::max(settings.water.cauheight, 1.0f);
+        u.waterCauParam[2] = std::max(settings.water.caureach, 1.0f);
+        u.waterCauParam[3] = std::max(settings.water.causcale, 0.1f);
+        u.waterCauExtra[0] = wCauBaseY + settings.water.offset;
+        u.waterCauExtra[1] = fxTime;
+        u.waterCauExtra[2] = 1.0f;
+        u.waterCauExtra[3] = settings.water.offset;
+    }
+    else
+    {
+        u.waterCauParam[0] = 0.0f;
+        u.waterCauExtra[2] = 0.0f;
+        whView = s_enh.grassMaskView;
+        wshView = s_enh.grassMaskView;
+        wspView = s_enh.grassMaskView;
+        wwvView = s_enh.grassMaskView;
+        wRepSampler = linear;
+    }
+    const VkDescriptorImageInfo wHeightInfo{nearest, whView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    const VkDescriptorImageInfo wShoreInfo{nearest, wshView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    const VkDescriptorImageInfo wSparkleInfo{wRepSampler, wspView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    const VkDescriptorImageInfo wWaveInfo{wRepSampler, wwvView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+
+    u.cloudsInfo[0] = settings.clouds.on ? 1.0f : 0.0f; // FEAT-T9
+    u.todSky[0] = todEval.darkness; // FEAT-T10
+    u.todSky[1] = todEval.twilight;
+    u.todSky[2] = fxTime;
+    u.todSky[3] = todEval.active ? 1.0f : 0.0f;
+    u.todMoonDir[0] = todEval.moonDir[0];
+    u.todMoonDir[1] = todEval.moonDir[1];
+    u.todMoonDir[2] = todEval.moonDir[2];
+    u.todMoonDir[3] = todEval.moonlight;
+    const float wDirRad = settings.wind.angle * (3.14159265358979323846f / 180.0f); // FEAT-T12 FEAT-T15
+    u.weather0[0] = weatherEval.rainAmt;
+    u.weather0[1] = weatherEval.windAmt;
+    u.weather0[2] = weatherEval.wetAmt;
+    u.weather0[3] = weatherEval.lightningFlash;
+    u.weather1[0] = fxTime;
+    u.weather1[1] = std::cos(wDirRad);
+    u.weather1[2] = std::sin(wDirRad);
+    u.weather1[3] = 0.0f;
+    if (settings.clouds.on)
+        enhRunClouds(u, settings, fxTime);
+    const VkDescriptorImageInfo cloudsImgInfo{linear, s_enh.fx.cloudsView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}; // FEAT-T9
+
+    float gtOriginX = 0.0f, gtOriginZ = 0.0f; // FEAT-T13
+    uint32_t gtActiveIdx = 0u;
+    if (settings.ground.type > 0)
+        enhRunGroundTrail(settings, gtOriginX, gtOriginZ, gtActiveIdx);
+    u.ground0[0] = static_cast<float>(settings.ground.type);
+    u.ground0[1] = std::max(settings.ground.depth, 0.0f);
+    u.ground0[2] = std::max(settings.ground.sparkle, 0.0f);
+    u.ground0[3] = fxTime;
+    u.ground1[0] = gtOriginX;
+    u.ground1[1] = gtOriginZ;
+    u.ground1[2] = 600.0f;
+    u.ground1[3] = 1.0f / static_cast<float>(EnhFx::kGroundTrailSize);
+    u.groundMask[0] = settings.ground.masklum;
+    u.groundMask[1] = settings.ground.masksat;
+    u.groundMask[2] = settings.ground.maskhue;
+    u.groundMask[3] = 0.0f;
+    const VkDescriptorImageInfo groundTrailImgInfo{linear, s_enh.fx.groundTrailView[gtActiveIdx], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}; // FEAT-T13
+
+    enhUploadGlossIfNeeded(); // FEAT-T14
+    u.ref0[0] = settings.ref.on ? std::max(settings.ref.strength, 0.0f) : 0.0f;
+    u.ref0[1] = std::clamp(settings.ref.fresnel, 0.0f, 1.0f);
+    u.ref0[2] = static_cast<float>(std::clamp(settings.ref.steps, 4, 32));
+    u.ref0[3] = std::clamp(settings.ref.rough, 0.0f, 1.0f);
+    u.ref1[0] = std::clamp(settings.ref.wetdark, 0.0f, 1.0f);
+    u.ref1[1] = (debugView == 12) ? 1.0f : 0.0f;
+    u.ref1[2] = 0.0f;
+    u.ref1[3] = 0.0f;
+    {
+        std::lock_guard<std::mutex> lock(s_glossMutex);
+        u.glossBounds[0] = s_glossMinX;
+        u.glossBounds[1] = s_glossMinZ;
+        u.glossBounds[2] = s_glossSpanX;
+        u.glossBounds[3] = s_glossSpanZ;
+    }
+    const VkDescriptorImageInfo glossImgInfo{linear, s_enh.fx.glossView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}; // FEAT-T14
+
+    VkWriteDescriptorSet mapWrites[18]{}; // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22 FEAT-VOLFOG FEAT-VOLFOG2 FEAT-BOUNCE FEAT-RELIEF FEAT-RELIEF2 FEAT-T7 FEAT-T9 FEAT-T13 FEAT-T14
     mapWrites[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
     mapWrites[0].dstSet = s_enh.fx.sets[s_vk.curFrame];
     mapWrites[0].dstBinding = 7;
@@ -4643,7 +6307,14 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
     mapWrites[10].descriptorCount = 1;
     mapWrites[10].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     mapWrites[10].pImageInfo = &relGeoImg;
-    vkUpdateDescriptorSets(s_vk.device, 11, mapWrites, 0, nullptr); // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22 FEAT-VOLFOG FEAT-VOLFOG2 FEAT-BOUNCE FEAT-RELIEF FEAT-RELIEF2
+    mapWrites[11] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s_enh.fx.sets[s_vk.curFrame], 20, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &wHeightInfo, nullptr, nullptr}; // FEAT-T7
+    mapWrites[12] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s_enh.fx.sets[s_vk.curFrame], 21, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &wShoreInfo, nullptr, nullptr}; // FEAT-T7
+    mapWrites[13] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s_enh.fx.sets[s_vk.curFrame], 22, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &wSparkleInfo, nullptr, nullptr}; // FEAT-T7
+    mapWrites[14] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s_enh.fx.sets[s_vk.curFrame], 23, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &wWaveInfo, nullptr, nullptr}; // FEAT-T7
+    mapWrites[15] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s_enh.fx.sets[s_vk.curFrame], 24, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &cloudsImgInfo, nullptr, nullptr}; // FEAT-T9
+    mapWrites[16] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s_enh.fx.sets[s_vk.curFrame], 25, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &groundTrailImgInfo, nullptr, nullptr}; // FEAT-T13
+    mapWrites[17] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s_enh.fx.sets[s_vk.curFrame], 26, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &glossImgInfo, nullptr, nullptr}; // FEAT-T14
+    vkUpdateDescriptorSets(s_vk.device, 18, mapWrites, 0, nullptr); // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22 FEAT-VOLFOG FEAT-VOLFOG2 FEAT-BOUNCE FEAT-RELIEF FEAT-RELIEF2 FEAT-T7 FEAT-T9 FEAT-T13 FEAT-T14
 
     enhBuildChain();
     if (settings.shafts.on && u.shafts[1] > 0.0f) // FIX-ATMO2: diagnostic log for lightShafts()
@@ -4998,8 +6669,11 @@ void enhDrawGrass(const RdEnhanceFrame &frame) // FEAT-GRASS
     gu.look[1] = settings.grass.gloss;
     gu.look[2] = settings.grass.translucency;
     gu.look[3] = settings.grass.rootBlend;
-    gu.wind[0] = settings.wind.strength;
-    gu.wind[1] = settings.wind.speed;
+    const int grassWType = ps2xWeatherEffectiveType(settings.weather.allow); // FEAT-T12
+    const float grassWInt = ps2xWeatherEffectiveIntensity(settings.weather.allow);
+    const bool grassWindBoost = (grassWType == 3 || grassWType == 4) && grassWInt > 0.001f;
+    gu.wind[0] = settings.wind.strength * (grassWindBoost ? (1.0f + 0.85f * grassWInt) : 1.0f);
+    gu.wind[1] = settings.wind.speed * (grassWindBoost ? (1.0f + 0.75f * grassWInt) : 1.0f);
     gu.wind[2] = wAng;
     gu.wind[3] = settings.wind.gust;
     gu.extra[0] = settings.grass.tipBright;
@@ -5395,10 +7069,11 @@ bool enhStage(const RdEnhanceFrame &frame) // FEAT-FSR2: was the body of enhance
     // Pass restarts reset this; later draws must see the value they would see with the stage off.
     const int32_t savedAtInvert = s_vk.curAtInvert;
 
+    const bool useMsaa = (s_vk.msaaSamples > VK_SAMPLE_COUNT_1_BIT && s_vk.resolveImage != VK_NULL_HANDLE); // FEAT-WATER2
     enhEndRendering();
+    sceneryDrawClones(frame, useMsaa); // FEAT-T5: draw cloned level pieces into LOADed colour+depth
     if (!skipGrassForSample)
         enhDrawGrass(frame); // FEAT-GRASS FEAT-GRASSSOFT: draw after world pass ends into LOADed colour+depth
-    const bool useMsaa = (s_vk.msaaSamples > VK_SAMPLE_COUNT_1_BIT && s_vk.resolveImage != VK_NULL_HANDLE); // FEAT-WATER2
     if (view != 10) // FEAT-WATER2: draw water before grass mask, relief, and effects
         waterDraw(frame, useMsaa);
     enhDrawGrassMask(skipGrassForSample); // FEAT-GRASSMASK

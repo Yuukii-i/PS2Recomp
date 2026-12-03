@@ -7,7 +7,9 @@
 #include "render/rd_lamps.h" // FEAT-LAMP
 #include "render/rd_grass.h" // FEAT-AREA
 
+#include <algorithm> // FEAT-T4
 #include <atomic> // FIX-WS3
+#include <chrono> // FEAT-T4
 #include <unordered_set>
 #include "Kernel/Syscalls/Helpers/State.h"
 #include "Kernel/Stubs/CD.h"
@@ -2282,6 +2284,27 @@ namespace
         }
         ImGui::PopID();
 
+        if (group("Glow")) // FEAT-T3
+        {
+            changed |= ImGui::Checkbox("On##glowOn", &s.glow.on);
+            slider("Threshold##glowThresh", s.glow.threshold, 0.0f, 4.0f);
+            slider("Knee##glowKnee", s.glow.knee, 0.0f, 1.0f);
+            slider("Strength##glowStrength", s.glow.strength, 0.0f, 2.0f);
+            color("Tint##glowTint", s.glow.tint);
+            slider("Softness##glowSoft", s.glow.softness, 0.1f, 4.0f);
+        }
+        ImGui::PopID();
+
+        if (group("Rim light")) // FEAT-T3
+        {
+            changed |= ImGui::Checkbox("On##rimOn", &s.rim.on);
+            slider("Strength##rimStrength", s.rim.strength, 0.0f, 2.0f);
+            slider("Width##rimWidth", s.rim.width, 0.5f, 6.0f);
+            color("Color##rimColor", s.rim.color);
+            changed |= ImGui::Checkbox("Use sky color##rimSky", &s.rim.sky);
+        }
+        ImGui::PopID();
+
         if (group("Fog"))
         {
             changed |= ImGui::Checkbox("On", &s.fog.on);
@@ -2711,6 +2734,59 @@ namespace
         if (group("Volumetric fog")) // FEAT-VOLFOG
         {
             const Ps2FreeCamInfo fc = ps2xFreeCamGetInfo();
+            auto applyFogPreset = [&](int p) { // FEAT-T8
+                s.fogv.preset = p;
+                s.fogv.on = true;
+                if (p == 0) // Clear beach
+                {
+                    s.fogv.density = 0.00018f; s.fogv.start = 150.0f; s.fogv.base = 0.0f; s.fogv.falloff = 900.0f; s.fogv.range = 3500.0f;
+                    s.fogv.color[0] = 0.74f; s.fogv.color[1] = 0.86f; s.fogv.color[2] = 0.98f;
+                    s.fogv.sunColor[0] = 1.0f; s.fogv.sunColor[1] = 0.94f; s.fogv.sunColor[2] = 0.80f;
+                    s.fogv.sunAmount = 0.75f; s.fogv.sunFocus = 0.55f; s.fogv.sky = 1.0f;
+                    s.fogv.layer.on = false;
+                    s.shafts.on = true; s.shafts.strength = 0.35f;
+                }
+                else if (p == 1) // Bay mist
+                {
+                    s.fogv.density = 0.00040f; s.fogv.start = 60.0f; s.fogv.base = 0.0f; s.fogv.falloff = 140.0f; s.fogv.range = 2500.0f;
+                    s.fogv.color[0] = 0.80f; s.fogv.color[1] = 0.88f; s.fogv.color[2] = 0.94f;
+                    s.fogv.sunColor[0] = 1.0f; s.fogv.sunColor[1] = 0.95f; s.fogv.sunColor[2] = 0.85f;
+                    s.fogv.sunAmount = 0.50f; s.fogv.sunFocus = 0.45f; s.fogv.sky = 0.75f;
+                    s.fogv.layer.on = true; s.fogv.layer.top = 35.0f; s.fogv.layer.soft = 35.0f; s.fogv.layer.density = 0.015f;
+                    s.fogv.layer.billow = 20.0f; s.fogv.layer.size = 350.0f; s.fogv.layer.speed = 25.0f;
+                }
+                else if (p == 2) // Halloween
+                {
+                    s.fogv.density = 0.00220f; s.fogv.start = 40.0f; s.fogv.base = 20.0f; s.fogv.falloff = 180.0f; s.fogv.range = 1800.0f;
+                    s.fogv.color[0] = 0.22f; s.fogv.color[1] = 0.32f; s.fogv.color[2] = 0.28f;
+                    s.fogv.sunColor[0] = 0.42f; s.fogv.sunColor[1] = 0.28f; s.fogv.sunColor[2] = 0.55f;
+                    s.fogv.sunAmount = 0.35f; s.fogv.sunFocus = 0.40f; s.fogv.sky = 0.35f;
+                    s.fogv.layer.on = true; s.fogv.layer.top = 80.0f; s.fogv.layer.soft = 45.0f; s.fogv.layer.density = 0.035f;
+                    s.fogv.layer.billow = 35.0f; s.fogv.layer.size = 280.0f; s.fogv.layer.speed = 35.0f;
+                }
+                else // 3: Mountain cloud sea
+                {
+                    s.fogv.density = 0.00015f; s.fogv.start = 80.0f; s.fogv.base = -200.0f; s.fogv.falloff = 400.0f; s.fogv.range = 4500.0f;
+                    s.fogv.color[0] = 0.90f; s.fogv.color[1] = 0.94f; s.fogv.color[2] = 0.98f;
+                    s.fogv.sunColor[0] = 1.0f; s.fogv.sunColor[1] = 0.96f; s.fogv.sunColor[2] = 0.88f;
+                    s.fogv.sunAmount = 0.70f; s.fogv.sunFocus = 0.50f; s.fogv.sky = 0.85f;
+                    s.fogv.layer.on = true; s.fogv.layer.top = 120.0f; s.fogv.layer.soft = 18.0f; s.fogv.layer.density = 0.090f;
+                    s.fogv.layer.billow = 12.0f; s.fogv.layer.size = 550.0f; s.fogv.layer.speed = 30.0f;
+                }
+                changed = true;
+            };
+            const char *fogPresets[] = {"Clear beach", "Bay mist", "Halloween", "Mountain cloud sea"};
+            if (ImGui::Combo("Preset##fogPreset", &s.fogv.preset, fogPresets, 4))
+                applyFogPreset(s.fogv.preset);
+            for (int pi = 0; pi < 4; ++pi)
+            {
+                if (pi > 0) ImGui::SameLine();
+                if (ImGui::SmallButton(fogPresets[pi]))
+                    applyFogPreset(pi);
+            }
+            const char *fogResNames[] = {"Half", "Third", "Quarter", "Full"};
+            changed |= ImGui::Combo("Resolution##fogRes", &s.fogv.res, fogResNames, 4);
+            changed |= ImGui::SliderInt("Steps##fogSteps", &s.fogv.steps, 8, 64);
             changed |= ImGui::Checkbox("On##fogvOn", &s.fogv.on);
             changed |= ImGui::SliderFloat("Density##fogvDensity", &s.fogv.density, 0.0f, 0.05f, "%.5f", ImGuiSliderFlags_Logarithmic);
             slider("Start##fogvStart", s.fogv.start, 0.0f, 1000.0f);
@@ -2800,10 +2876,554 @@ namespace
             slider("Wet sand##waterWet", s.water.wet, 0.0f, 1.0f); // FEAT-WATER3
             slider("Caustics##waterCaustics", s.water.caustics, 0.0f, 2.0f); // FEAT-WATER4
             slider("Reflections##waterReflect", s.water.reflect, 0.0f, 1.0f); // FEAT-WATER4
+            slider("Open sea##waterWild", s.water.wild, 0.0f, 2.0f); // FEAT-WATER4c
+            slider("Char react##waterReact", s.water.react, 0.0f, 1.0f); // FEAT-T6
+            slider("React size##waterReactSize", s.water.reactsize, 0.3f, 2.5f); // FEAT-T6
+            slider("React foam##waterReactFoam", s.water.reactfoam, 0.0f, 2.0f); // FEAT-T6
+            slider("React wave spd##waterReactWave", s.water.reactwave, 0.2f, 2.5f); // FEAT-T19
+            slider("React damp##waterReactDamp", s.water.reactdamp, 0.90f, 0.999f); // FEAT-T19
+            slider("React disp##waterReactDisp", s.water.reactdisp, 0.0f, 2.5f); // FEAT-T19
+            slider("Splash droplets##waterSplash", s.water.splash, 0.0f, 2.0f); // FEAT-T19
+            slider("Ocean wind##waterWind", s.water.wind, 1.0f, 35.0f); // FEAT-T21
+            if (s.water.winddir < 0.0f) s.water.winddir = std::fmod(s.water.winddir + 360.0f, 360.0f); // FEAT-T30
+            slider("Wave direction##waterWindDir", s.water.winddir, 0.0f, 360.0f); // FEAT-T21 FEAT-T30
+            slider("Swell size##waterSwellSize", s.water.swellsize, 0.4f, 2.5f); // FEAT-T19
+            slider("Swell speed##waterSwellSpd", s.water.swellspeed, 0.0f, 2.5f); // FEAT-T19
+            slider("Far sun glitter##waterFarSun", s.water.farsun, 0.0f, 2.5f); // FEAT-T19
+            slider("Far chop##waterFarChop", s.water.farchop, 0.0f, 2.5f); // FEAT-T19
+            slider("Far haze##waterFarHaze", s.water.farhaze, 0.0f, 1.5f); // FEAT-T19
+            slider("Far foam##waterFarFoam", s.water.farfoam, 0.0f, 2.0f); // FEAT-T21
+            slider("Far FFT mix##waterFarMix", s.water.farmix, 0.0f, 1.0f); // FEAT-T27
+            slider("Far wave height##waterFarHeight", s.water.farheight, 0.0f, 3.0f); // FEAT-T29
+            slider("Shore bend##waterShoreBend", s.water.shorebend, 20.0f, 600.0f); // FEAT-T30
+            slider("Shore waves##waterShoreWaves", s.water.shorewaves, 0.0f, 2.0f); // FEAT-T30
+            slider("Obstacle foam##waterObstFoam", s.water.obstfoam, 0.0f, 2.0f); // FEAT-T30
+            slider("Obstacle block##waterObstBlock", s.water.obstblock, 0.0f, 1.0f); // FEAT-T30
+            slider("Caustic net##waterNet", s.water.net, 0.0f, 2.0f); // FEAT-T33
+            slider("Contact foam##waterContact", s.water.contact, 0.0f, 2.0f); // FEAT-T34
+            slider("Fine detail##waterDetail", s.water.detail, 0.0f, 2.0f); // FEAT-T35
+            slider("Shore foam##waterShoreFoam", s.water.shorefoam, 0.0f, 2.0f); // FEAT-T35
+            slider("Rock foam##waterRockFoam", s.water.rockfoam, 0.0f, 2.0f); // FEAT-T35
+            slider("Sea foam##waterSeaFoam", s.water.seafoam, 0.0f, 2.0f); // FEAT-T35
+            slider("Wave spread##waterSpread", s.water.spread, 0.0f, 2.0f); // FEAT-T37
+            slider("Wave groups##waterGroups", s.water.groups, 0.0f, 2.0f); // FEAT-T37
+            slider("Two-tone##waterTwoTone", s.water.twotone, 0.0f, 1.0f); // FEAT-T40
+            slider("Shore speed##waterShoreSpeed", s.water.shorespeed, 0.0f, 3.0f); // FEAT-T43
+            static const char *const kWaterModes[] = {"Sea (waves)", "Still water"}; // FEAT-T43
+            int wMode = std::clamp(s.water.mode, 0, 1);
+            if (ImGui::Combo("Water mode##waterMode", &wMode, kWaterModes, 2))
+            {
+                s.water.mode = wMode;
+                changed = true;
+            }
+            static const char *const kWaterQualities[] = {"Low", "Medium", "High"}; // FEAT-T34
+            int wq = std::clamp(s.water.quality, 0, 2);
+            if (ImGui::Combo("Water quality##waterQuality", &wq, kWaterQualities, 3))
+            {
+                s.water.quality = wq;
+                changed = true;
+            }
+            changed |= ImGui::Checkbox("Auto rocks##waterAutoRocks", &s.water.autorocks); // FEAT-T30
+            static bool s_waveDirArrow = true; // FEAT-T30
+            ImGui::SameLine();
+            ImGui::Checkbox("Wave dir arrow##waterDirArrow", &s_waveDirArrow);
+            bool dbg13 = (ps2xEnhanceDebugView() == 13); // FEAT-T21
+            if (ImGui::Checkbox("Debug view 13 (Ripple/Energy)##waterDbg13", &dbg13))
+                ps2xEnhanceSetDebugView(dbg13 ? 13 : 0);
+
+            { // FEAT-T39: runtime-only water layer toggles & diagnostic show mode
+                static const char *const kWaterShowModes[] = {
+                    "Final", "Normal (RGB)", "Water depth (grey)", "Reflection only",
+                    "Floor only", "Shore distance (grey)", "Level height (grey)",
+                    "Arrival time", "Shelter"
+                }; // FEAT-T43
+                int showMode = ps2xWaterDebugShowMode();
+                if (ImGui::Combo("Water show##waterShowMode", &showMode, kWaterShowModes, 9))
+                    ps2xWaterDebugSetShowMode(showMode);
+
+                if (ImGui::TreeNode("Water layers (debug)##waterDbgLayers"))
+                {
+                    uint32_t mask = ps2xWaterDebugMask();
+                    if (ImGui::SmallButton("All on##waterDbgAllOn"))
+                        mask = 0x1FFFFu;
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("All off##waterDbgAllOff"))
+                        mask = 0u;
+
+                    static const char *const kLayerNames[17] = {
+                        "0 Near wave grad normals",
+                        "1 Scrolling normal layers",
+                        "2 Detail normal map",
+                        "3 Large wave normals",
+                        "4 Large wave geometry",
+                        "5 Ripple field",
+                        "6 Refraction / sea floor",
+                        "7 Depth absorption / scatter",
+                        "8 Deep light net & caustics",
+                        "9 Reflection SSR",
+                        "10 Sky reflection (Fresnel)",
+                        "11 Two-tone deep blend",
+                        "12 Sun glitter & sparks",
+                        "13 Haze / far fade",
+                        "14 Foam (all kinds)",
+                        "15 Swell / shore height & runup",
+                        "16 Obstacle/coast/level maps"
+                    };
+                    for (int bi = 0; bi < 17; ++bi)
+                    {
+                        bool on = ((mask >> bi) & 1u) != 0u;
+                        if (ImGui::Checkbox(kLayerNames[bi], &on))
+                        {
+                            if (on) mask |= (1u << bi);
+                            else mask &= ~(1u << bi);
+                        }
+                    }
+                    ps2xWaterDebugSetMask(mask);
+                    ImGui::TreePop();
+                }
+            }
+
+            { // FEAT-T30: Obstacles polygon editor + outlines + wave direction debug arrow
+                static bool s_obstDrawing = false;
+                static WaterObstacleShape s_obstDraft{};
+                static int s_obstSelected = -1;
+                static std::string s_obstSaveMsg;
+                std::vector<WaterObstacleShape> shapes = ps2xWaterObstaclesGet();
+                bool shapesEdited = false;
+
+                ImGui::Separator();
+                ImGui::Text("Obstacles (%zu)", shapes.size());
+                if (!s_obstDrawing)
+                {
+                    if (ImGui::Button("New shape##waterObstNew"))
+                    {
+                        s_obstDrawing = true;
+                        s_obstDraft = WaterObstacleShape{};
+                        s_obstSaveMsg.clear();
+                    }
+                }
+                else
+                {
+                    ImGui::Text("Drawing (%zu/16 pts): LMB add, RMB undo", s_obstDraft.ptsXz.size() / 2u);
+                    if (s_obstDraft.ptsXz.size() >= 6u)
+                    {
+                        if (ImGui::Button("Finish##waterObstFinish"))
+                        {
+                            shapes.push_back(s_obstDraft);
+                            s_obstSelected = static_cast<int>(shapes.size()) - 1;
+                            s_obstDrawing = false;
+                            s_obstDraft.ptsXz.clear();
+                            shapesEdited = true;
+                        }
+                        ImGui::SameLine();
+                    }
+                    if (ImGui::Button("Cancel##waterObstCancel"))
+                    {
+                        s_obstDrawing = false;
+                        s_obstDraft.ptsXz.clear();
+                    }
+
+                    const ImGuiIO &io = ImGui::GetIO();
+                    if (!io.WantCaptureMouse && io.DisplaySize.x > 1.0f && io.DisplaySize.y > 1.0f)
+                    {
+                        if (ImGui::IsMouseClicked(ImGuiMouseButton_Left) && s_obstDraft.ptsXz.size() < 32u)
+                        {
+                            float xz[2]{};
+                            if (ps2xWaterUnprojectToPlane(io.MousePos.x / io.DisplaySize.x, io.MousePos.y / io.DisplaySize.y, xz))
+                            {
+                                s_obstDraft.ptsXz.push_back(xz[0]);
+                                s_obstDraft.ptsXz.push_back(xz[1]);
+                            }
+                        }
+                        if (ImGui::IsMouseClicked(ImGuiMouseButton_Right) && s_obstDraft.ptsXz.size() >= 2u)
+                        {
+                            s_obstDraft.ptsXz.pop_back();
+                            s_obstDraft.ptsXz.pop_back();
+                        }
+                    }
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Save for zone##waterObstSave"))
+                    s_obstSaveMsg = ps2xWaterObstaclesSaveForZone() ? "Saved .water.ini" : "Save failed";
+                if (!s_obstSaveMsg.empty())
+                {
+                    ImGui::SameLine();
+                    ImGui::TextDisabled("%s", s_obstSaveMsg.c_str());
+                }
+
+                for (int i = 0; i < static_cast<int>(shapes.size()); ++i)
+                {
+                    ImGui::PushID(i);
+                    const bool sel = (s_obstSelected == i);
+                    char label[64];
+                    std::snprintf(label, sizeof(label), "%s #%d (%zu pts)",
+                                  shapes[i].type == 0 ? "Rock" : "Calm", i + 1, shapes[i].ptsXz.size() / 2u);
+                    if (ImGui::Selectable(label, sel, ImGuiSelectableFlags_AllowOverlap, ImVec2(170.0f, 0.0f)))
+                        s_obstSelected = sel ? -1 : i;
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("Delete"))
+                    {
+                        shapes.erase(shapes.begin() + i);
+                        if (s_obstSelected == i) s_obstSelected = -1;
+                        else if (s_obstSelected > i) --s_obstSelected;
+                        shapesEdited = true;
+                        ImGui::PopID();
+                        break;
+                    }
+                    ImGui::PopID();
+                }
+
+                if (s_obstSelected >= 0 && s_obstSelected < static_cast<int>(shapes.size()))
+                {
+                    WaterObstacleShape &selSh = shapes[static_cast<size_t>(s_obstSelected)];
+                    static const char *const kObstTypes[] = {"0 Rock (blocks/breaks)", "1 Calm area (damps)"};
+                    if (ImGui::Combo("Shape type##waterObstType", &selSh.type, kObstTypes, 2))
+                        shapesEdited = true;
+                    if (ImGui::SliderFloat("Shape strength##waterObstStr", &selSh.strength, 0.0f, 1.0f, "%.2f"))
+                        shapesEdited = true;
+                    if (ImGui::SliderFloat("Shape foam##waterObstFm", &selSh.foam, 0.0f, 2.0f, "%.2f"))
+                        shapesEdited = true;
+                }
+                if (shapesEdited)
+                    ps2xWaterObstaclesSet(shapes);
+
+                // Draw polygon outlines and wave direction debug arrow while Water group is open
+                const ImGuiIO &ioDraw = ImGui::GetIO();
+                ImDrawList *dl = ImGui::GetBackgroundDrawList();
+                const float dispW = ioDraw.DisplaySize.x;
+                const float dispH = ioDraw.DisplaySize.y;
+                const float wy = ps2xWaterGetBaseY();
+                auto projPt = [&](float wx, float wz, ImVec2 &out) -> bool {
+                    const float p3[3] = {wx, wy, wz};
+                    float nxy[2]{};
+                    if (!ps2xWaterProjectWorld(p3, nxy))
+                        return false;
+                    out = ImVec2(nxy[0] * dispW, nxy[1] * dispH);
+                    return true;
+                };
+                auto drawPoly = [&](const WaterObstacleShape &sh, ImU32 col, bool closed) {
+                    const size_t n = sh.ptsXz.size() / 2u;
+                    for (size_t i = 0u; i < n; ++i)
+                    {
+                        ImVec2 a, b;
+                        if (projPt(sh.ptsXz[i * 2u], sh.ptsXz[i * 2u + 1u], a))
+                        {
+                            dl->AddCircleFilled(a, 4.0f, col);
+                            if (i + 1u < n || (closed && n >= 2u))
+                            {
+                                const size_t j = (i + 1u < n) ? (i + 1u) : 0u;
+                                if (projPt(sh.ptsXz[j * 2u], sh.ptsXz[j * 2u + 1u], b))
+                                    dl->AddLine(a, b, col, 2.0f);
+                            }
+                        }
+                    }
+                };
+                for (int i = 0; i < static_cast<int>(shapes.size()); ++i)
+                {
+                    const ImU32 col = (i == s_obstSelected)
+                                          ? IM_COL32(255, 240, 60, 240)
+                                          : (shapes[i].type == 0 ? IM_COL32(255, 95, 70, 210) : IM_COL32(80, 220, 255, 210));
+                    drawPoly(shapes[i], col, true);
+                }
+                if (s_obstDrawing)
+                    drawPoly(s_obstDraft, IM_COL32(120, 255, 120, 240), false);
+
+                if (s_waveDirArrow)
+                {
+                    float centerXz[2]{};
+                    if (ps2xWaterUnprojectToPlane(0.5f, 0.55f, centerXz))
+                    {
+                        const float rad = s.water.winddir * (3.14159265358979323846f / 180.0f);
+                        const float dx = std::cos(rad), dz = std::sin(rad);
+                        const float len = 85.0f;
+                        ImVec2 p0, p1, hL, hR;
+                        if (projPt(centerXz[0], centerXz[1], p0) &&
+                            projPt(centerXz[0] + dx * len, centerXz[1] + dz * len, p1))
+                        {
+                            dl->AddLine(p0, p1, IM_COL32(255, 255, 80, 240), 3.0f);
+                            const float px = -dz, pz = dx;
+                            if (projPt(centerXz[0] + dx * (len - 20.0f) + px * 12.0f, centerXz[1] + dz * (len - 20.0f) + pz * 12.0f, hL))
+                                dl->AddLine(p1, hL, IM_COL32(255, 255, 80, 240), 3.0f);
+                            if (projPt(centerXz[0] + dx * (len - 20.0f) - px * 12.0f, centerXz[1] + dz * (len - 20.0f) - pz * 12.0f, hR))
+                                dl->AddLine(p1, hR, IM_COL32(255, 255, 80, 240), 3.0f);
+                        }
+                    }
+                }
+            }
+            slider("Wall caustics##waterCaustOut", s.water.caustout, 0.0f, 2.0f); // FEAT-T7
+            slider("Cau height##waterCauHeight", s.water.cauheight, 10.0f, 400.0f); // FEAT-T7
+            slider("Cau reach##waterCauReach", s.water.caureach, 20.0f, 1200.0f); // FEAT-T7
+            slider("Cau scale##waterCauScale", s.water.causcale, 0.25f, 4.0f); // FEAT-T7
             changed |= ImGui::Checkbox("Keep original foam##waterFoam", &s.water.foam);
             bool hideWater = ps2xHideGameWater();
             if (ImGui::Checkbox("Hide game water##hideGameWater", &hideWater))
                 ps2xSetHideGameWater(hideWater);
+        }
+        ImGui::PopID();
+
+        if (group("Time of day")) // FEAT-T10 FEAT-T11
+        {
+            static bool s_todPreview = false;
+            static float s_todSpeed = 1.0f; // hours per real second
+            changed |= ImGui::Checkbox("On##todOn", &s.tod.on);
+
+            int mode = ps2xTodMode();
+            const char *modeItems = "Fixed\0Cycle\0Random on level entry\0Global clock\0";
+            if (ImGui::Combo("Mode##todMode", &mode, modeItems))
+            {
+                ps2xTodSetMode(mode);
+                ps2xTodSaveConfig();
+            }
+
+            const float curH = ps2xTodCurrentHour();
+            const int curMin = static_cast<int>(curH * 60.0f + 0.5f) % (24 * 60);
+            ImGui::Text("Current hour: %02d:%02d (%.2f)", curMin / 60, curMin % 60, curH);
+
+            float setNowH = curH;
+            if (ImGui::SliderFloat("Set hour now##todSetNow", &setNowH, 0.0f, 24.0f, "%.2f"))
+            {
+                ps2xTodSetCurrentHour(setNowH);
+                if (mode == 0)
+                    s.tod.hour = setNowH;
+            }
+
+            if (mode == 1 || mode == 3)
+            {
+                float cycMin = ps2xTodCycleMin();
+                if (ImGui::SliderFloat("Minutes per day##todCycMin", &cycMin, 0.5f, 120.0f, "%.1f min"))
+                {
+                    ps2xTodSetCycleMin(cycMin);
+                    ps2xTodSaveConfig();
+                }
+            }
+            if (mode == 2)
+            {
+                float randDay = ps2xTodRandDay();
+                if (ImGui::SliderFloat("Random day weight##todRandDay", &randDay, 0.0f, 1.0f, "%.2f"))
+                {
+                    ps2xTodSetRandDay(randDay);
+                    ps2xTodSaveConfig();
+                }
+            }
+
+            slider("Fixed/start hour##todHour", s.tod.hour, 0.0f, 24.0f);
+            float hWrap = std::fmod(s.tod.hour, 24.0f);
+            if (hWrap < 0.0f) hWrap += 24.0f;
+            const int totalMin = static_cast<int>(hWrap * 60.0f + 0.5f) % (24 * 60);
+            ImGui::SameLine();
+            ImGui::Text("%02d:%02d", totalMin / 60, totalMin % 60);
+
+            ImGui::Checkbox("Preview speed test##todPrev", &s_todPreview);
+            if (s_todPreview)
+            {
+                ImGui::SliderFloat("Preview speed (hr/s)##todSpd", &s_todSpeed, 0.05f, 6.0f, "%.2f");
+                if (s.tod.on)
+                {
+                    float nextH = std::fmod(ps2xTodCurrentHour() + s_todSpeed * ImGui::GetIO().DeltaTime, 24.0f);
+                    if (nextH < 0.0f) nextH += 24.0f;
+                    ps2xTodSetCurrentHour(nextH);
+                    if (mode == 0)
+                    {
+                        s.tod.hour = nextH;
+                        changed = true;
+                    }
+                }
+            }
+            changed |= ImGui::Checkbox("Allow in zone##todAllow", &s.tod.allow);
+            if (!s.tod.allow)
+                slider("Zone fixed hour##todFixedHour", s.tod.fixedhour, 0.0f, 24.0f);
+            slider("North yaw##todYaw", s.tod.northyaw, -180.0f, 180.0f);
+            slider("Moonlight##todMoon", s.tod.moonlight, 0.0f, 1.0f);
+            slider("Lamp night boost##todLampNight", s.tod.lampnight, 0.0f, 2.0f);
+        }
+        ImGui::PopID();
+
+        if (group("Weather")) // FEAT-T12
+        {
+            int wMode = ps2xWeatherMode();
+            const char *wModes = "Off\0Fixed\0Random on level entry\0";
+            if (ImGui::Combo("Mode##wMode", &wMode, wModes))
+            {
+                ps2xWeatherSetMode(wMode);
+                ps2xWeatherSaveConfig();
+            }
+            int wType = ps2xWeatherType();
+            const char *wTypes = "Sunny\0Cloudy\0Rain\0Windy\0Storm\0";
+            if (ImGui::Combo("Type##wType", &wType, wTypes))
+            {
+                ps2xWeatherSetType(wType);
+                ps2xWeatherSaveConfig();
+            }
+            float wInt = ps2xWeatherIntensity();
+            if (ImGui::SliderFloat("Intensity##wInt", &wInt, 0.0f, 1.0f, "%.2f"))
+            {
+                ps2xWeatherSetIntensity(wInt);
+                ps2xWeatherSaveConfig();
+            }
+            const int effType = ps2xWeatherEffectiveType(s.weather.allow);
+            const char *typeNames[5] = {"Sunny", "Cloudy", "Rain", "Windy", "Storm"};
+            ImGui::Text("Active: %s (%.2f)%s", typeNames[std::clamp(effType, 0, 4)],
+                        ps2xWeatherEffectiveIntensity(s.weather.allow),
+                        s.weather.allow ? "" : " [zone blocked]");
+
+            ImGui::TextUnformatted("Preview:");
+            for (int b = 0; b < 5; ++b)
+            {
+                if (b > 0) ImGui::SameLine();
+                if (ImGui::SmallButton(typeNames[b]))
+                {
+                    ps2xWeatherSetMode(1);
+                    ps2xWeatherSetType(b);
+                    ps2xWeatherSaveConfig();
+                }
+            }
+            changed |= ImGui::Checkbox("Allow in zone##weatherAllow", &s.weather.allow);
+        }
+        ImGui::PopID();
+
+        if (group("Ground reaction")) // FEAT-T13
+        {
+            const char *gTypes = "None\0Snow\0Sand\0";
+            if (ImGui::Combo("Ground type##groundType", &s.ground.type, gTypes))
+                changed = true;
+            slider("Depth##groundDepth", s.ground.depth, 0.0f, 2.0f);
+            slider("Recover##groundRecover", s.ground.recover, 0.0f, 2.0f);
+            slider("Size##groundSize", s.ground.size, 0.2f, 3.0f);
+            slider("Sparkle##groundSparkle", s.ground.sparkle, 0.0f, 2.0f);
+            slider("Mask lum##groundMaskLum", s.ground.masklum, 0.0f, 1.0f);
+            slider("Mask sat##groundMaskSat", s.ground.masksat, 0.0f, 1.0f);
+            slider("Mask hue##groundMaskHue", s.ground.maskhue, -0.5f, 0.5f);
+        }
+        ImGui::PopID();
+
+        if (group("Reflective ground")) // FEAT-T14
+        {
+            changed |= ImGui::Checkbox("On##refOn", &s.ref.on);
+            slider("Strength##refStr", s.ref.strength, 0.0f, 1.5f);
+            slider("Fresnel##refFres", s.ref.fresnel, 0.0f, 1.0f);
+            if (ImGui::SliderInt("Steps##refSteps", &s.ref.steps, 4, 32))
+                changed = true;
+            slider("Roughness##refRough", s.ref.rough, 0.0f, 1.0f);
+            slider("Wet darken##refWetDark", s.ref.wetdark, 0.0f, 1.0f);
+
+            bool dbg12 = (ps2xEnhanceDebugView() == 12);
+            if (ImGui::Checkbox("Debug view 12 (Gloss map)##refDbg12", &dbg12))
+                ps2xEnhanceSetDebugView(dbg12 ? 12 : 0);
+
+            if (ImGui::TreeNode("Gloss paint##glossPaint"))
+            {
+                RdGlossBrush gb = ps2xGlossBrushGet();
+                bool gbChg = false;
+                gbChg |= ImGui::Checkbox("Brush active (free cam LMB)##gbAct", &gb.active);
+                const char *gbModes = "Paint\0Erase\0";
+                gbChg |= ImGui::Combo("Mode##gbMode", &gb.mode, gbModes);
+                gbChg |= ImGui::SliderFloat("Radius##gbRad", &gb.radius, 10.0f, 800.0f, "%.0f");
+                gbChg |= ImGui::SliderFloat("Strength##gbStr", &gb.strength, 0.05f, 1.0f, "%.2f");
+                if (gbChg)
+                    ps2xGlossBrushSet(gb);
+
+                if (ImGui::Button("Paint##gbBtnP")) { gb.mode = 0; gb.active = true; ps2xGlossBrushSet(gb); }
+                ImGui::SameLine();
+                if (ImGui::Button("Erase##gbBtnE")) { gb.mode = 1; gb.active = true; ps2xGlossBrushSet(gb); }
+                ImGui::SameLine();
+                if (ImGui::Button("Fill##gbBtnF")) ps2xGlossFill(255u);
+                ImGui::SameLine();
+                if (ImGui::Button("Clear##gbBtnC")) ps2xGlossFill(0u);
+                if (ImGui::Button("Wet shore preset##gbWetShore")) ps2xGlossPresetWetShore();
+                ImGui::SameLine();
+                if (ImGui::Button(ps2xGlossUnsaved() ? "Save .gloss*##gbSave" : "Save .gloss##gbSave"))
+                    ps2xGlossSave();
+                ImGui::TreePop();
+            }
+        }
+        ImGui::PopID();
+
+        if (group("Clouds")) // FEAT-T9
+        {
+            changed |= ImGui::Checkbox("On##cloudsOn", &s.clouds.on);
+            slider("Coverage##cloudsCov", s.clouds.coverage, 0.0f, 1.0f);
+            slider("Density##cloudsDens", s.clouds.density, 0.0f, 3.0f);
+            slider("Base height##cloudsBase", s.clouds.base, -500.0f, 4000.0f);
+            slider("Thickness##cloudsThick", s.clouds.thickness, 20.0f, 2000.0f);
+            slider("Speed##cloudsSpeed", s.clouds.speed, 0.0f, 200.0f);
+            slider("Wind dir##cloudsDir", s.clouds.dir, -180.0f, 180.0f);
+            slider("Softness##cloudsSoft", s.clouds.softness, 0.05f, 1.0f);
+            color("Tint##cloudsTint", s.clouds.tint);
+            slider("Sunlight##cloudsSun", s.clouds.sunlight, 0.0f, 2.0f);
+            if (ImGui::InputText("Hide list##cloudsHide", s.clouds.hide, sizeof(s.clouds.hide)))
+                changed = true;
+            if (ImGui::TreeNode("Sky pieces##skyPieces"))
+            {
+                const Ps2FreeCamInfo fc = ps2xFreeCamGetInfo();
+                float camPos[3] = {fc.pos[0], fc.pos[1], fc.pos[2]};
+                ps2xEnhGetCameraPos(camPos);
+                static std::vector<RdSkyPieceInfo> s_skyPieces(256u);
+                const size_t nSky = ps2xScenerySkyPieces(s_skyPieces.data(), s_skyPieces.size());
+                struct SkyRow { std::string name; float dist; bool visible; };
+                std::vector<SkyRow> rows;
+                rows.reserve(nSky);
+                for (size_t i = 0; i < nSky; ++i)
+                {
+                    const float dx = s_skyPieces[i].pos[0] - camPos[0];
+                    const float dy = s_skyPieces[i].pos[1] - camPos[1];
+                    const float dz = s_skyPieces[i].pos[2] - camPos[2];
+                    rows.push_back(SkyRow{s_skyPieces[i].name, std::sqrt(dx * dx + dy * dy + dz * dz), s_skyPieces[i].visible});
+                }
+                std::sort(rows.begin(), rows.end(), [](const SkyRow &a, const SkyRow &b) { return a.dist < b.dist; });
+                auto lowStr = [](const std::string &in) {
+                    std::string out = in;
+                    for (char &ch : out) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                    return out;
+                };
+                auto parseHideTokens = [&]() {
+                    std::vector<std::string> toks;
+                    std::stringstream ss(s.clouds.hide);
+                    std::string item;
+                    while (std::getline(ss, item, ','))
+                    {
+                        size_t a = 0;
+                        while (a < item.size() && std::isspace(static_cast<unsigned char>(item[a]))) ++a;
+                        size_t b = item.size();
+                        while (b > a && std::isspace(static_cast<unsigned char>(item[b - 1]))) --b;
+                        if (b > a) toks.push_back(item.substr(a, b - a));
+                    }
+                    return toks;
+                };
+                ImGui::BeginChild("skyPiecesList", ImVec2(0.0f, 140.0f), true);
+                for (size_t i = 0; i < rows.size(); ++i)
+                {
+                    std::vector<std::string> toks = parseHideTokens();
+                    const std::string lowName = lowStr(rows[i].name);
+                    bool isHidden = false;
+                    for (const std::string &tk : toks)
+                        if (lowName.find(lowStr(tk)) != std::string::npos) { isHidden = true; break; }
+                    char lbl[128];
+                    std::snprintf(lbl, sizeof(lbl), "%s (%.0f) [%s]##sky%zu",
+                                  rows[i].name.c_str(), rows[i].dist, rows[i].visible ? "vis" : "hid", i);
+                    bool hideCb = isHidden;
+                    if (ImGui::Checkbox(lbl, &hideCb))
+                    {
+                        if (hideCb)
+                            toks.push_back(rows[i].name);
+                        else
+                        {
+                            toks.erase(std::remove_if(toks.begin(), toks.end(), [&](const std::string &tk) {
+                                return lowName.find(lowStr(tk)) != std::string::npos;
+                            }), toks.end());
+                        }
+                        std::string joined;
+                        for (size_t ti = 0; ti < toks.size(); ++ti)
+                        {
+                            if (ti > 0) joined += ",";
+                            joined += toks[ti];
+                        }
+                        std::snprintf(s.clouds.hide, sizeof(s.clouds.hide), "%s", joined.c_str());
+                        changed = true;
+                    }
+                }
+                ImGui::EndChild();
+                ImGui::TreePop();
+            }
         }
         ImGui::PopID();
 
@@ -2877,9 +3497,43 @@ namespace
                 trackLampEdit(ImGui::ColorEdit3("Color##lamp", cur.color, ImGuiColorEditFlags_Float));
                 trackLampEdit(ImGui::SliderFloat("Intensity##lamp", &cur.intensity, 0.0f, 8.0f));
                 trackLampEdit(ImGui::SliderFloat("Radius##lamp", &cur.radius, 20.0f, 3000.0f, "%.1f", ImGuiSliderFlags_Logarithmic));
+                const char *lampTypes[] = {"Point", "Cone / Spot", "Directional", "Rectangle"}; // FEAT-T1
+                trackLampEdit(ImGui::Combo("Type##lampType", &cur.type, lampTypes, 4));
+                if (cur.type != kLampPoint)
+                {
+                    trackLampEdit(ImGui::SliderFloat("Yaw##lampYaw", &cur.yaw, -180.0f, 180.0f, "%.1f deg"));
+                    trackLampEdit(ImGui::SliderFloat("Pitch##lampPitch", &cur.pitch, -89.0f, 89.0f, "%.1f deg"));
+                }
+                if (cur.type == kLampCone)
+                {
+                    trackLampEdit(ImGui::SliderFloat("Cone angle##lampAngle", &cur.coneAngle, 5.0f, 170.0f, "%.1f deg"));
+                    trackLampEdit(ImGui::SliderFloat("Edge softness##lampSoft", &cur.softness, 0.01f, 1.0f));
+                    trackLampEdit(ImGui::Checkbox("Show beam##lampBeam", &cur.showBeam));
+                }
+                else if (cur.type == kLampDirectional)
+                {
+                    trackLampEdit(ImGui::SliderFloat("Edge softness##lampSoft", &cur.softness, 0.01f, 1.0f));
+                }
+                else if (cur.type == kLampRect)
+                {
+                    trackLampEdit(ImGui::SliderFloat("Width##lampW", &cur.width, 5.0f, 1000.0f, "%.1f"));
+                    trackLampEdit(ImGui::SliderFloat("Height##lampH", &cur.height, 5.0f, 1000.0f, "%.1f"));
+                    trackLampEdit(ImGui::SliderFloat("Edge softness##lampSoft", &cur.softness, 0.01f, 1.0f));
+                }
+                trackLampEdit(ImGui::Checkbox("Night only##lampNight", &cur.nightOnly)); // FEAT-T10
                 trackLampEdit(ImGui::SliderFloat("Glow##lamp", &cur.glow, 0.0f, 2.0f)); // FEAT-GLOW
                 trackLampEdit(ImGui::SliderFloat("Glow size##lamp", &cur.glowSize, 5.0f, 300.0f, "%.1f", ImGuiSliderFlags_Logarithmic)); // FEAT-GLOW
                 trackLampEdit(ImGui::SliderFloat("Flicker##lamp", &cur.flicker, 0.0f, 1.0f)); // FEAT-GLOW
+                const char *lampAnims[] = {"Steady", "Candle flicker", "Broken lamp", "Pulse", "Magic shimmer", "Strobe"}; // FEAT-T2
+                trackLampEdit(ImGui::Combo("Anim##lampAnim", &cur.anim, lampAnims, 6));
+                if (cur.anim != kLampAnimSteady)
+                {
+                    trackLampEdit(ImGui::SliderFloat("Anim speed##lampAnimSpd", &cur.animSpeed, 0.1f, 5.0f));
+                    trackLampEdit(ImGui::SliderFloat("Anim amount##lampAnimAmt", &cur.animAmount, 0.0f, 1.0f));
+                    trackLampEdit(ImGui::SliderFloat("Anim seed##lampAnimSeed", &cur.animSeed, 0.0f, 100.0f, "%.1f"));
+                    if (cur.anim == kLampAnimMagic)
+                        trackLampEdit(ImGui::ColorEdit3("Color 2##lampCol2", cur.color2, ImGuiColorEditFlags_Float));
+                }
                 if (lampActivated)
                     ps2xLampsBeginUndoGroup(); // FEAT-UNDO
                 if (lampChanged)
@@ -2914,6 +3568,235 @@ namespace
                 {
                     ps2xLampsDelete(snap.selected);
                 }
+            }
+            // FEAT-T4: Object picker & attached lamps
+            ImGui::Separator();
+            static bool s_objPicker = false;
+            ImGui::Checkbox("Object picker##objPicker", &s_objPicker);
+            if (s_objPicker)
+            {
+                float camPos[3] = {fc.pos[0], fc.pos[1], fc.pos[2]};
+                ps2xEnhGetCameraPos(camPos);
+                static std::vector<RdNamedObject> s_pickObjs(256u);
+                const size_t nObjs = ps2xSceneryNamedObjects(s_pickObjs.data(), s_pickObjs.size());
+                struct NearObj { std::string name; float dist; };
+                std::vector<NearObj> nearObjs;
+                nearObjs.reserve(32u);
+                for (size_t oi = 0; oi < nObjs; ++oi)
+                {
+                    const float dx = s_pickObjs[oi].matrix[3][0] - camPos[0];
+                    const float dy = s_pickObjs[oi].matrix[3][1] - camPos[1];
+                    const float dz = s_pickObjs[oi].matrix[3][2] - camPos[2];
+                    const float d = std::sqrt(dx * dx + dy * dy + dz * dz);
+                    if (d <= 400.0f)
+                        nearObjs.push_back(NearObj{s_pickObjs[oi].name, d});
+                }
+                std::sort(nearObjs.begin(), nearObjs.end(), [](const NearObj &a, const NearObj &b) {
+                    return a.dist < b.dist;
+                });
+                static auto s_lastPickLog = std::chrono::steady_clock::now() - std::chrono::seconds(3);
+                const auto nowTp = std::chrono::steady_clock::now();
+                if (std::chrono::duration<double>(nowTp - s_lastPickLog).count() >= 2.0)
+                {
+                    s_lastPickLog = nowTp;
+                    for (const NearObj &no : nearObjs)
+                        ps2xSafeLog("[objpick] %s %.1f\n", no.name.c_str(), no.dist);
+                }
+                if (nearObjs.empty())
+                {
+                    ImGui::TextDisabled("No objects within 400 units");
+                }
+                else
+                {
+                    ImGui::BeginChild("objPickerList", ImVec2(0.0f, 120.0f), true);
+                    for (size_t oi = 0; oi < nearObjs.size(); ++oi)
+                    {
+                        char itemLabel[96];
+                        std::snprintf(itemLabel, sizeof(itemLabel), "%s (%.1f)##pick%zu",
+                                      nearObjs[oi].name.c_str(), nearObjs[oi].dist, oi);
+                        if (ImGui::Selectable(itemLabel, false))
+                            ps2xAttachedLampsAdd(nearObjs[oi].name);
+                    }
+                    ImGui::EndChild();
+                }
+            }
+            for (int i = 0; i < static_cast<int>(snap.attachedLamps.size()); ++i)
+            {
+                char alabel[96];
+                std::snprintf(alabel, sizeof(alabel), "Attach: %s##att%d",
+                              snap.attachedLamps[i].pattern.c_str(), i);
+                if (ImGui::Selectable(alabel, i == snap.selectedAttached))
+                    ps2xAttachedLampsSelect(i);
+            }
+            if (snap.selectedAttached >= 0 && snap.selectedAttached < static_cast<int>(snap.attachedLamps.size()))
+            {
+                RdAttachedLamp al = snap.attachedLamps[snap.selectedAttached];
+                bool alChanged = false;
+                char patBuf[64]{};
+                std::snprintf(patBuf, sizeof(patBuf), "%s", al.pattern.c_str());
+                if (ImGui::InputText("Pattern##attPat", patBuf, sizeof(patBuf)))
+                {
+                    al.pattern = patBuf;
+                    alChanged = true;
+                }
+                alChanged |= ImGui::DragFloat3("Offset##attOff", al.offset, 1.0f, -500.0f, 500.0f, "%.1f");
+                alChanged |= ImGui::ColorEdit3("Color##attCol", al.color, ImGuiColorEditFlags_Float);
+                alChanged |= ImGui::SliderFloat("Intensity##attInt", &al.intensity, 0.0f, 8.0f);
+                alChanged |= ImGui::SliderFloat("Radius##attRad", &al.radius, 20.0f, 3000.0f, "%.1f", ImGuiSliderFlags_Logarithmic);
+                const char *attTypes[] = {"Point", "Cone / Spot", "Directional", "Rectangle"};
+                alChanged |= ImGui::Combo("Type##attType", &al.type, attTypes, 4);
+                if (al.type != kLampPoint)
+                {
+                    alChanged |= ImGui::SliderFloat("Yaw##attYaw", &al.yaw, -180.0f, 180.0f, "%.1f deg");
+                    alChanged |= ImGui::SliderFloat("Pitch##attPitch", &al.pitch, -89.0f, 89.0f, "%.1f deg");
+                }
+                if (al.type == kLampCone)
+                {
+                    alChanged |= ImGui::SliderFloat("Cone angle##attAng", &al.coneAngle, 5.0f, 170.0f, "%.1f deg");
+                    alChanged |= ImGui::SliderFloat("Edge softness##attSoft", &al.softness, 0.01f, 1.0f);
+                    alChanged |= ImGui::Checkbox("Show beam##attBeam", &al.showBeam);
+                }
+                else if (al.type == kLampDirectional)
+                {
+                    alChanged |= ImGui::SliderFloat("Edge softness##attSoft", &al.softness, 0.01f, 1.0f);
+                }
+                else if (al.type == kLampRect)
+                {
+                    alChanged |= ImGui::SliderFloat("Width##attW", &al.width, 5.0f, 1000.0f, "%.1f");
+                    alChanged |= ImGui::SliderFloat("Height##attH", &al.height, 5.0f, 1000.0f, "%.1f");
+                    alChanged |= ImGui::SliderFloat("Edge softness##attSoft", &al.softness, 0.01f, 1.0f);
+                }
+                alChanged |= ImGui::Checkbox("Night only##attNight", &al.nightOnly); // FEAT-T10
+                const char *attAnims[] = {"Steady", "Candle flicker", "Broken lamp", "Pulse", "Magic shimmer", "Strobe"};
+                alChanged |= ImGui::Combo("Anim##attAnim", &al.anim, attAnims, 6);
+                if (al.anim != kLampAnimSteady)
+                {
+                    alChanged |= ImGui::SliderFloat("Anim speed##attAnimSpd", &al.animSpeed, 0.1f, 5.0f);
+                    alChanged |= ImGui::SliderFloat("Anim amount##attAnimAmt", &al.animAmount, 0.0f, 1.0f);
+                    if (al.anim == kLampAnimMagic)
+                        alChanged |= ImGui::ColorEdit3("Color 2##attCol2", al.color2, ImGuiColorEditFlags_Float);
+                }
+                if (alChanged)
+                    ps2xAttachedLampsUpdate(snap.selectedAttached, al);
+                if (ImGui::Button("Delete attached##attDel"))
+                    ps2xAttachedLampsDelete(snap.selectedAttached);
+            }
+        }
+        ImGui::PopID();
+
+        if (group("Clones")) // FEAT-T5
+        {
+            const RdLampSnapshot snap = ps2xLampsSnapshot();
+            const Ps2FreeCamInfo fc = ps2xFreeCamGetInfo();
+            float camPos[3] = {fc.pos[0], fc.pos[1], fc.pos[2]};
+            ps2xEnhGetCameraPos(camPos);
+
+            static char s_cloneFilter[64] = "";
+            ImGui::InputText("Filter##cloneFilter", s_cloneFilter, sizeof(s_cloneFilter));
+            static std::vector<RdNamedObject> s_cloneObjs(256u);
+            const size_t nObjs = ps2xSceneryNamedObjects(s_cloneObjs.data(), s_cloneObjs.size());
+            struct NearPiece { std::string name; float dist; };
+            std::vector<NearPiece> nearPieces;
+            nearPieces.reserve(32u);
+            size_t tmpPi = 0;
+            for (size_t oi = 0; oi < nObjs; ++oi)
+            {
+                if (!ps2xSceneryFindPieceIndex(s_cloneObjs[oi].name, tmpPi))
+                    continue;
+                if (s_cloneFilter[0] != '\0')
+                {
+                    std::string ns = s_cloneObjs[oi].name, fs = s_cloneFilter;
+                    for (char &ch : ns) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                    for (char &ch : fs) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                    if (ns.find(fs) == std::string::npos)
+                        continue;
+                }
+                const float dx = s_cloneObjs[oi].matrix[3][0] - camPos[0];
+                const float dy = s_cloneObjs[oi].matrix[3][1] - camPos[1];
+                const float dz = s_cloneObjs[oi].matrix[3][2] - camPos[2];
+                nearPieces.push_back(NearPiece{s_cloneObjs[oi].name, std::sqrt(dx * dx + dy * dy + dz * dz)});
+            }
+            std::sort(nearPieces.begin(), nearPieces.end(), [](const NearPiece &a, const NearPiece &b) {
+                return a.dist < b.dist;
+            });
+            static int s_srcIdx = 0;
+            if (s_srcIdx >= static_cast<int>(nearPieces.size())) s_srcIdx = 0;
+            if (!nearPieces.empty())
+            {
+                ImGui::BeginChild("cloneSrcList", ImVec2(0.0f, 110.0f), true);
+                const size_t nShow = std::min<size_t>(nearPieces.size(), 40u);
+                for (size_t i = 0; i < nShow; ++i)
+                {
+                    char lbl[96];
+                    std::snprintf(lbl, sizeof(lbl), "%s (%.0f)##csrc%zu", nearPieces[i].name.c_str(), nearPieces[i].dist, i);
+                    if (ImGui::Selectable(lbl, static_cast<int>(i) == s_srcIdx))
+                        s_srcIdx = static_cast<int>(i);
+                }
+                ImGui::EndChild();
+            }
+            else
+            {
+                ImGui::TextDisabled("No scenery pieces loaded");
+            }
+            ImGui::BeginDisabled(nearPieces.empty() || snap.clones.size() >= kRdMaxClones);
+            if (ImGui::Button("Add in front of camera##cloneAdd"))
+            {
+                const float fl = std::sqrt(fc.fwd[0] * fc.fwd[0] + fc.fwd[1] * fc.fwd[1] + fc.fwd[2] * fc.fwd[2]);
+                const float fx = (fl > 1e-4f) ? (fc.fwd[0] / fl) : 0.0f;
+                const float fy = (fl > 1e-4f) ? (fc.fwd[1] / fl) : 0.0f;
+                const float fz = (fl > 1e-4f) ? (fc.fwd[2] / fl) : 1.0f;
+                const float placePos[3] = {
+                    camPos[0] + fx * 120.0f,
+                    camPos[1] + fy * 120.0f,
+                    camPos[2] + fz * 120.0f};
+                ps2xClonesAdd(nearPieces[s_srcIdx].name, placePos, 0.0f);
+            }
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+            ImGui::BeginDisabled(snap.stage.empty());
+            if (ImGui::Button("Save for zone##cloneSave"))
+                ps2xClonesSave();
+            ImGui::EndDisabled();
+            if (snap.clonesUnsaved)
+            {
+                ImGui::SameLine();
+                ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.2f, 1.0f), "unsaved");
+            }
+            for (int i = 0; i < static_cast<int>(snap.clones.size()); ++i)
+            {
+                char clbl[96];
+                std::snprintf(clbl, sizeof(clbl), "Clone %d: %s##clone%d", i + 1, snap.clones[i].source.c_str(), i);
+                if (ImGui::Selectable(clbl, i == snap.selectedClone))
+                    ps2xClonesSelect(i);
+            }
+            if (snap.selectedClone >= 0 && snap.selectedClone < static_cast<int>(snap.clones.size()))
+            {
+                RdClone cur = snap.clones[snap.selectedClone];
+                bool cChanged = false;
+                cChanged |= ImGui::DragFloat("X##cloneX", &cur.pos[0], 1.0f, -20000.0f, 20000.0f, "%.1f");
+                cChanged |= ImGui::DragFloat("Y##cloneY", &cur.pos[1], 1.0f, -20000.0f, 20000.0f, "%.1f");
+                cChanged |= ImGui::DragFloat("Z##cloneZ", &cur.pos[2], 1.0f, -20000.0f, 20000.0f, "%.1f");
+                if (ImGui::Button("Drop to ground##cloneDrop"))
+                {
+                    float gy = cur.pos[1];
+                    if (ps2xSceneryGroundY(cur.pos[0], cur.pos[2], cur.pos[1], gy))
+                    {
+                        cur.pos[1] = gy;
+                        cChanged = true;
+                    }
+                }
+                cChanged |= ImGui::SliderFloat("Yaw##cloneYaw", &cur.yaw, -180.0f, 180.0f, "%.1f deg");
+                cChanged |= ImGui::SliderFloat("Scale##cloneScale", &cur.scale, 0.1f, 5.0f, "%.2f");
+                cChanged |= ImGui::ColorEdit3("Tint##cloneTint", cur.tint, ImGuiColorEditFlags_Float);
+                if (cChanged)
+                    ps2xClonesUpdate(snap.selectedClone, cur);
+                ImGui::BeginDisabled(snap.clones.size() >= kRdMaxClones);
+                if (ImGui::Button("Duplicate##cloneDup"))
+                    ps2xClonesDuplicate(snap.selectedClone);
+                ImGui::EndDisabled();
+                ImGui::SameLine();
+                if (ImGui::Button("Delete##cloneDel"))
+                    ps2xClonesDelete(snap.selectedClone);
             }
         }
         ImGui::PopID();
@@ -3489,12 +4372,12 @@ void PS2DebugPanel::draw(PS2Runtime &runtime)
                 ImGui::Text("Game (3D) %.1f fps", ph.gameFps);
             if (ph.gpuValid)
             {
-                ImGui::Text("GPU %.2f ms  fx %.2f  bloom %.2f  shadow %.2f  dof %.2f  water %.2f",
-                            ph.gpuFrameMs, ph.gpuFxMs, ph.gpuBloomMs, ph.gpuShadowMs, ph.gpuDofMs, ph.gpuWaterMs); // FEAT-WATER2b
+                ImGui::Text("GPU %.2f ms  fx %.2f  bloom %.2f  shadow %.2f  dof %.2f  water %.2f  fog %.2f",
+                            ph.gpuFrameMs, ph.gpuFxMs, ph.gpuBloomMs, ph.gpuShadowMs, ph.gpuDofMs, ph.gpuWaterMs, ph.gpuFogMs); // FEAT-WATER2b FEAT-T8
             }
             else
             {
-                ImGui::Text("GPU n/a  fx n/a  bloom n/a  shadow n/a  dof n/a  water n/a"); // FEAT-WATER2b
+                ImGui::Text("GPU n/a  fx n/a  bloom n/a  shadow n/a  dof n/a  water n/a  fog n/a"); // FEAT-WATER2b FEAT-T8
             }
             if (ph.frameTimeCount > 0)
             {

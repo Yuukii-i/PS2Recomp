@@ -32,6 +32,7 @@ layout(std140, set = 0, binding = 3) uniform FogLightUniforms {
     vec4 uLampInfo;      // FEAT-VOLFOG2: x = count
     vec4 uLampPosRadius[32]; // FEAT-VOLFOG2: xyz = pos, w = radius
     vec4 uLampColor[32];     // FEAT-VOLFOG2: rgb = color, w = intensity
+    vec4 uFogvRes;           // FEAT-T8: x = froxW, y = froxH, z = steps, w = 0
 };
 
 layout(location = 0) out vec4 oLight;
@@ -89,9 +90,9 @@ float shadowAt(vec3 wp)
     return 1.0;
 }
 
-vec4 fetchPrevSlice(sampler2D tex, int k, ivec2 c0, ivec2 c1, vec2 f2)
+vec4 fetchPrevSlice(sampler2D tex, int k, ivec2 c0, ivec2 c1, vec2 f2, ivec2 froxSz) // FEAT-T8
 {
-    ivec2 tile = ivec2(k & 7, k >> 3) * ivec2(160, 90);
+    ivec2 tile = ivec2(k & 7, k >> 3) * froxSz;
     vec4 v00 = texelFetch(tex, tile + c0, 0);
     vec4 v10 = texelFetch(tex, tile + ivec2(c1.x, c0.y), 0);
     vec4 v01 = texelFetch(tex, tile + ivec2(c0.x, c1.y), 0);
@@ -101,14 +102,24 @@ vec4 fetchPrevSlice(sampler2D tex, int k, ivec2 c0, ivec2 c1, vec2 f2)
 
 void main()
 {
+    int fw = max(int(uFogvRes.x + 0.5), 32); // FEAT-T8
+    int fh = max(int(uFogvRes.y + 0.5), 18);
+    int steps = clamp(int(uFogvRes.z + 0.5), 8, 64);
+    ivec2 froxSz = ivec2(fw, fh);
     ivec2 pix = ivec2(gl_FragCoord.xy);
-    int tx = pix.x / 160;
-    int ty = pix.y / 90;
-    int cx = pix.x - tx * 160;
-    int cy = pix.y - ty * 90;
+    int tx = pix.x / fw;
+    int ty = pix.y / fh;
+    int cx = pix.x - tx * fw;
+    int cy = pix.y - ty * fh;
     int slice = ty * 8 + tx;
+    if (slice >= steps)
+    {
+        oLight = vec4(0.0);
+        oLightNonHaze = vec4(0.0);
+        return;
+    }
 
-    vec2 cellUv = (vec2(cx, cy) + 0.5) / vec2(160.0, 90.0);
+    vec2 cellUv = (vec2(cx, cy) + 0.5) / vec2(float(fw), float(fh));
     vec2 ndc = cellUv * 2.0 - 1.0;
 
     vec3 viewDir = vec3(0.0, 0.0, 1.0);
@@ -125,7 +136,7 @@ void main()
     float zFar = max(uCamPos.w, 10.0);
     float jitter = fract(52.9829189 * fract(dot(vec2(cx, cy) + uExtra.x * vec2(5.588238, 5.588238), vec2(0.06711056, 0.00583715))));
     float kSample = float(slice) + jitter;
-    float dSample = kNear * pow(zFar / kNear, kSample / 64.0);
+    float dSample = kNear * pow(zFar / kNear, kSample / float(steps)); // FEAT-T8
     vec3 wp = uCamPos.xyz + viewDir * dSample;
 
     // Haze density
@@ -247,21 +258,21 @@ void main()
                 float prevDist = length(wp - uPrevCamPos.xyz);
                 if (prevDist >= kNear && prevDist <= zFar)
                 {
-                    float prevKf = clamp(64.0 * log(prevDist / kNear) / log(zFar / kNear) - 0.5, 0.0, 63.0);
+                    float prevKf = clamp(float(steps) * log(prevDist / kNear) / log(zFar / kNear) - 0.5, 0.0, float(steps - 1));
                     int k0 = int(floor(prevKf));
-                    int k1 = min(k0 + 1, 63);
+                    int k1 = min(k0 + 1, steps - 1);
                     float fk = prevKf - float(k0);
                     vec2 prevUv = prevNdc * 0.5 + 0.5;
-                    vec2 pfxy = prevUv * vec2(160.0, 90.0) - 0.5;
-                    ivec2 pc0 = ivec2(clamp(floor(pfxy), vec2(0.0), vec2(159.0, 89.0)));
-                    ivec2 pc1 = ivec2(clamp(vec2(pc0) + 1.0, vec2(0.0), vec2(159.0, 89.0)));
+                    vec2 pfxy = prevUv * vec2(float(fw), float(fh)) - 0.5;
+                    ivec2 pc0 = ivec2(clamp(floor(pfxy), vec2(0.0), vec2(float(fw - 1), float(fh - 1))));
+                    ivec2 pc1 = ivec2(clamp(vec2(pc0) + 1.0, vec2(0.0), vec2(float(fw - 1), float(fh - 1))));
                     vec2 pf2 = clamp(pfxy - vec2(pc0), vec2(0.0), vec2(1.0));
                     float blendA = clamp(uExtra.y, 0.0, 0.95);
-                    vec4 prevVal = mix(fetchPrevSlice(uPrevFogLight, k0, pc0, pc1, pf2),
-                                       fetchPrevSlice(uPrevFogLight, k1, pc0, pc1, pf2), fk);
+                    vec4 prevVal = mix(fetchPrevSlice(uPrevFogLight, k0, pc0, pc1, pf2, froxSz),
+                                       fetchPrevSlice(uPrevFogLight, k1, pc0, pc1, pf2, froxSz), fk);
                     cur = mix(cur, prevVal, blendA);
-                    vec4 prevNH = mix(fetchPrevSlice(uPrevFogLightNonHaze, k0, pc0, pc1, pf2),
-                                      fetchPrevSlice(uPrevFogLightNonHaze, k1, pc0, pc1, pf2), fk);
+                    vec4 prevNH = mix(fetchPrevSlice(uPrevFogLightNonHaze, k0, pc0, pc1, pf2, froxSz),
+                                      fetchPrevSlice(uPrevFogLightNonHaze, k1, pc0, pc1, pf2, froxSz), fk);
                     curNonHaze = mix(curNonHaze, prevNH, blendA);
                 }
             }

@@ -24,21 +24,27 @@
 #include <vulkan/vulkan.h>
 
 #include <algorithm>
+#include <array> // FEAT-T15
 #include <atomic> // FEAT-PERFHUD
 #include <chrono>
 #include <cmath>
+#include <condition_variable> // FEAT-T21
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream> // FEAT-T15
+#include <sstream> // FEAT-T32
 #include <mutex> // FEAT-LIGHT1
 #include <thread> // FEAT-WATER3e
 #include <unordered_map>
+#include <unordered_set> // FEAT-T15
 #include <vector>
 
 VkInstance ps2xSdlVkInstance();
 VkPhysicalDevice ps2xSdlVkPhysicalDevice();
 VkDevice ps2xSdlVkDevice();
+bool ps2xSdlVkSamplerAnisotropy(); // FEAT-WATER4c
 VkQueue ps2xSdlVkQueue();
 uint32_t ps2xSdlVkQueueFamily();
 VkFormat ps2xSdlVkSwapFormat();
@@ -873,6 +879,7 @@ void sceneryDestroy(); // FEAT-SCN2 (rd_scenery_vk.inc)
 void reliefDestroy(); // FEAT-RELIEF (rd_relief_vk.inc)
 void dofDestroy(); // FEAT-DOF1 (rd_dof_vk.inc)
 void waterDestroy(); // FEAT-WATER1 (rd_water_vk.inc)
+bool waterCopyShoreGrid(float outBounds[4], uint32_t &outSize, std::vector<float> &outDist); // FEAT-T14 FEAT-T15 (rd_water_vk.inc)
 void enhanceVerifyCollect(uint32_t frameIdx); // PROBE-ENH1
 
 enum PerfTsSlot // FEAT-PERFHUD
@@ -889,7 +896,9 @@ enum PerfTsSlot // FEAT-PERFHUD
     kPerfTsDof1 = 9, // FEAT-DOF1
     kPerfTsWater0 = 10, // FEAT-WATER2b
     kPerfTsWater1 = 11, // FEAT-WATER2b
-    kPerfTsCount = 12
+    kPerfTsFog0 = 12, // FEAT-T8
+    kPerfTsFog1 = 13, // FEAT-T8
+    kPerfTsCount = 14
 };
 
 struct PerfHudState // FEAT-PERFHUD
@@ -932,6 +941,7 @@ struct PerfHudState // FEAT-PERFHUD
     float lastGpuShadowMs = 0.0f;
     float lastGpuDofMs = 0.0f; // FEAT-DOF1
     float lastGpuWaterMs = 0.0f; // FEAT-WATER2b
+    float lastGpuFogMs = 0.0f; // FEAT-T8
     bool lastGpuValid = false;
     int lastGrassBlades = 0; // FEAT-GRASS
 
@@ -1027,13 +1037,14 @@ void perfHudBeginFrame(uint32_t frameIdx, VkCommandBuffer cmd) // FEAT-PERFHUD
                 const uint64_t delta = (raw[b][0] - raw[a][0]) & s_perf.tsMask;
                 return static_cast<float>(static_cast<double>(delta) * static_cast<double>(s_perf.timestampPeriod) * 1e-6);
             };
-            bool frameOk = false, fxOk = false, bloomOk = false, shadowOk = false, dofOk = false, waterOk = false;
+            bool frameOk = false, fxOk = false, bloomOk = false, shadowOk = false, dofOk = false, waterOk = false, fogOk = false;
             const float frameMs = pairMs(kPerfTsFrame0, kPerfTsFrame1, frameOk);
             const float fxMs = pairMs(kPerfTsFx0, kPerfTsFx1, fxOk);
             const float bloomMs = pairMs(kPerfTsBloom0, kPerfTsBloom1, bloomOk);
             const float shadowMs = pairMs(kPerfTsShadow0, kPerfTsShadow1, shadowOk);
             const float dofMs = pairMs(kPerfTsDof0, kPerfTsDof1, dofOk); // FEAT-DOF1
             const float waterMs = pairMs(kPerfTsWater0, kPerfTsWater1, waterOk); // FEAT-WATER2b
+            const float fogMs = pairMs(kPerfTsFog0, kPerfTsFog1, fogOk); // FEAT-T8
             if (frameOk)
             {
                 std::lock_guard<std::mutex> lock(s_perf.mtx);
@@ -1043,6 +1054,7 @@ void perfHudBeginFrame(uint32_t frameIdx, VkCommandBuffer cmd) // FEAT-PERFHUD
                 s_perf.lastGpuShadowMs = shadowOk ? shadowMs : 0.0f;
                 s_perf.lastGpuDofMs = dofOk ? dofMs : 0.0f; // FEAT-DOF1
                 s_perf.lastGpuWaterMs = waterOk ? waterMs : 0.0f; // FEAT-WATER2b
+                s_perf.lastGpuFogMs = fogOk ? fogMs : 0.0f; // FEAT-T8
                 s_perf.lastGpuValid = true;
             }
         }
@@ -1169,6 +1181,7 @@ void perfHudEndFrame(bool had3d) // FEAT-PERFHUD
             next.gpuShadowMs = s_perf.lastGpuShadowMs;
             next.gpuDofMs = s_perf.lastGpuDofMs; // FEAT-DOF1
             next.gpuWaterMs = s_perf.lastGpuWaterMs; // FEAT-WATER2b
+            next.gpuFogMs = s_perf.lastGpuFogMs; // FEAT-T8
             next.grassBladesDrawn = s_perf.lastGrassBlades; // FEAT-GRASS
             s_perf.published = next;
         }
@@ -4445,6 +4458,9 @@ uint32_t getLastError() { return 0u; }
 namespace { // FIX-SCN3
 bool sceneryEnsureBuffers(); // FEAT-SCN2
 void sceneryDrawLines(const float clipFromWorld[16]); // FEAT-SCN2
+void sceneryDrawClones(const RdEnhanceFrame &frame, bool useMsaa); // FEAT-T5
+bool waterGetCausticsInfo(float outBounds[4], float &outBaseY, VkImageView &outWaterHeight, VkImageView &outShoreDist,
+                          VkImageView &outSparkle, VkImageView &outWaveGrad, VkSampler &outRepeatSampler); // FEAT-T7
 bool sceneryEnsureSunResources(); // FEAT-SCN4
 bool sceneryUpdateSunMap(const float camPos[3], const float camFwd[3], const float sunDir[3]); // FEAT-SCN4 FIX-SCN14
 void scenerySunUniforms(float sunFromWorld[16], float params[4]); // FEAT-SCN4
@@ -4538,5 +4554,39 @@ void ps2xPerfHudSetGrassBlades(int n) // FEAT-GRASS
 {
     rdgfx_vk::s_perf.lastGrassBlades = n;
 }
+
+// FEAT-T10 FEAT-T11 FEAT-T12 FEAT-T14 FEAT-T16: expose ToD, Weather, and Gloss symbols at global scope
+void ps2xTodOnStageChanged(const char *stage) { rdgfx_vk::ps2xTodOnStageChanged(stage); }
+float ps2xTodCurrentHour() { return rdgfx_vk::ps2xTodCurrentHour(); }
+void ps2xTodSetCurrentHour(float hour) { rdgfx_vk::ps2xTodSetCurrentHour(hour); }
+void ps2xWeatherOnStageChanged(const char *stage) { rdgfx_vk::ps2xWeatherOnStageChanged(stage); }
+int ps2xWeatherEffectiveType(bool zoneAllow) { return rdgfx_vk::ps2xWeatherEffectiveType(zoneAllow); }
+float ps2xWeatherEffectiveIntensity(bool zoneAllow) { return rdgfx_vk::ps2xWeatherEffectiveIntensity(zoneAllow); }
+RdGlossBrush ps2xGlossBrushGet() { return rdgfx_vk::ps2xGlossBrushGet(); }
+void ps2xGlossBrushSet(const RdGlossBrush &b) { rdgfx_vk::ps2xGlossBrushSet(b); }
+void ps2xGlossFill(uint8_t value) { rdgfx_vk::ps2xGlossFill(value); }
+void ps2xGlossPresetWetShore() { rdgfx_vk::ps2xGlossPresetWetShore(); }
+bool ps2xGlossSave() { return rdgfx_vk::ps2xGlossSave(); }
+bool ps2xGlossUnsaved() { return rdgfx_vk::ps2xGlossUnsaved(); }
+
+// FEAT-T30 FEAT-T31: expose water obstacle & projection symbols once at global scope
+std::vector<WaterObstacleShape> ps2xWaterObstaclesGet() { return rdgfx_vk::waterObstaclesGet(); }
+void ps2xWaterObstaclesSet(const std::vector<WaterObstacleShape> &shapes) { rdgfx_vk::waterObstaclesSet(shapes); }
+bool ps2xWaterObstaclesSaveForZone() { return rdgfx_vk::waterObstaclesSaveForZone(); }
+bool ps2xWaterObstaclesLoadForZone() { return rdgfx_vk::waterObstaclesLoadForZone(); }
+bool ps2xWaterUnprojectToPlane(float normX, float normY, float outXz[2]) { return rdgfx_vk::waterUnprojectToPlane(normX, normY, outXz); }
+bool ps2xWaterProjectWorld(const float worldXyz[3], float outNormXy[2]) { return rdgfx_vk::waterProjectWorld(worldXyz, outNormXy); }
+float ps2xWaterGetBaseY() { return rdgfx_vk::waterGetBaseY(); }
+
+// FEAT-T39: runtime-only water layer debug mask & show mode
+namespace rdgfx_vk
+{
+    static std::atomic<uint32_t> s_waterDbgMask{0x1FFFFu};
+    static std::atomic<int> s_waterDbgShow{0};
+}
+uint32_t ps2xWaterDebugMask() { return rdgfx_vk::s_waterDbgMask.load(std::memory_order_relaxed); }
+void ps2xWaterDebugSetMask(uint32_t mask) { rdgfx_vk::s_waterDbgMask.store(mask & 0x1FFFFu, std::memory_order_relaxed); }
+int ps2xWaterDebugShowMode() { return rdgfx_vk::s_waterDbgShow.load(std::memory_order_relaxed); }
+void ps2xWaterDebugSetShowMode(int mode) { rdgfx_vk::s_waterDbgShow.store(std::clamp(mode, 0, 8), std::memory_order_relaxed); } // FEAT-T43
 
 #endif // PS2X_HAS_SDL3

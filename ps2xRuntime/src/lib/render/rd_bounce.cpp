@@ -1,5 +1,6 @@
 // FEAT-BOUNCE
 #include "rd_bounce.h"
+#include "rd_lamps.h" // FEAT-T5
 
 #include <algorithm>
 #include <atomic>
@@ -491,6 +492,69 @@ std::shared_ptr<const RdBounceGrid> runBakeJob(const BakeJob &job)
             ys.push_back(tri.centroid.y);
             zs.push_back(tri.centroid.z);
             bvh.tris.push_back(tri);
+        }
+    }
+    { // FEAT-T5: include cloned scenery pieces in bounce probe grid BVH
+        const RdLampSnapshot cloneSnap = ps2xLampsSnapshot();
+        for (const RdClone &cl : cloneSnap.clones)
+        {
+            size_t pi = 0;
+            if (!ps2xSceneryFindPieceIndex(cl.source, pi) || pi >= job.scn->pieces.size())
+                continue;
+            const RdSceneryPiece &pc = job.scn->pieces[pi];
+            if (pc.noShadowCast) continue;
+            const size_t nv = pc.positions.size() / 3u;
+            if (nv == 0u) continue;
+            float mnX = 1e30f, mnY = 1e30f, mnZ = 1e30f, mxX = -1e30f, mxZ = -1e30f;
+            for (size_t vi = 0; vi < nv; ++vi)
+            {
+                const float px = pc.positions[vi * 3u + 0u];
+                const float py = pc.positions[vi * 3u + 1u];
+                const float pz = pc.positions[vi * 3u + 2u];
+                mnX = std::min(mnX, px); mxX = std::max(mxX, px);
+                mnY = std::min(mnY, py);
+                mnZ = std::min(mnZ, pz); mxZ = std::max(mxZ, pz);
+            }
+            const float pivX = 0.5f * (mnX + mxX), pivY = mnY, pivZ = 0.5f * (mnZ + mxZ);
+            const float yawRad = cl.yaw * (3.14159265358979323846f / 180.0f);
+            const float c = std::cos(yawRad) * cl.scale;
+            const float s = std::sin(yawRad) * cl.scale;
+            const float sc = cl.scale;
+            auto xform = [&](const float *p) -> Vec3 {
+                const float lx = p[0] - pivX, ly = p[1] - pivY, lz = p[2] - pivZ;
+                return Vec3{cl.pos[0] + c * lx + s * lz, cl.pos[1] + sc * ly, cl.pos[2] - s * lx + c * lz};
+            };
+            const size_t ni = pc.indices.size();
+            for (size_t ii = 0; ii + 2u < ni; ii += 3u)
+            {
+                const uint32_t i0 = pc.indices[ii + 0u], i1 = pc.indices[ii + 1u], i2 = pc.indices[ii + 2u];
+                if (i0 >= nv || i1 >= nv || i2 >= nv) continue;
+                const Vec3 v0 = xform(&pc.positions[i0 * 3u]);
+                const Vec3 v1 = xform(&pc.positions[i1 * 3u]);
+                const Vec3 v2 = xform(&pc.positions[i2 * 3u]);
+                const Vec3 e1 = v1 - v0, e2 = v2 - v0;
+                const Vec3 cr = cross3(e1, e2);
+                const float len2 = dot3(cr, cr);
+                if (len2 < 1e-10f) continue;
+                BakeTri tri;
+                tri.v0 = v0; tri.e1 = e1; tri.e2 = e2;
+                tri.normal = cr * (1.0f / std::sqrt(len2));
+                tri.centroid = (v0 + v1 + v2) * (1.0f / 3.0f);
+                tri.bmin = {std::min({v0.x, v1.x, v2.x}), std::min({v0.y, v1.y, v2.y}), std::min({v0.z, v1.z, v2.z})};
+                tri.bmax = {std::max({v0.x, v1.x, v2.x}), std::max({v0.y, v1.y, v2.y}), std::max({v0.z, v1.z, v2.z})};
+                const size_t triIdx = ii / 3u;
+                if (triIdx < pc.triTex.size() && pc.triTex[triIdx] >= 0 &&
+                    static_cast<size_t>(pc.triTex[triIdx]) < job.scn->textures.size() &&
+                    triIdx * 6u + 5u < pc.uvs.size())
+                {
+                    tri.tex = job.scn->textures[pc.triTex[triIdx]].get();
+                    tri.u0 = pc.uvs[triIdx * 6u + 0u]; tri.v0t = pc.uvs[triIdx * 6u + 1u];
+                    tri.du1 = pc.uvs[triIdx * 6u + 2u] - tri.u0; tri.dv1 = pc.uvs[triIdx * 6u + 3u] - tri.v0t;
+                    tri.du2 = pc.uvs[triIdx * 6u + 4u] - tri.u0; tri.dv2 = pc.uvs[triIdx * 6u + 5u] - tri.v0t;
+                }
+                xs.push_back(tri.centroid.x); ys.push_back(tri.centroid.y); zs.push_back(tri.centroid.z);
+                bvh.tris.push_back(tri);
+            }
         }
     }
 

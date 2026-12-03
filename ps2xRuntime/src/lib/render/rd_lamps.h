@@ -10,6 +10,7 @@ constexpr uint32_t kRdMaxBeams = 16u; // FEAT-BEAM
 constexpr uint32_t kRdMaxPuffs = 128u; // FEAT-MIST
 constexpr uint32_t kRdMaxGrassStrokes = 2048u; // FEAT-GRASS FEAT-GRASS2
 constexpr uint32_t kRdMaxAreaPoints = 32u; // FEAT-AREA
+constexpr uint32_t kRdMaxClones = 64u; // FEAT-T5
 
 enum RdGrassTool // FEAT-GRASS2 FEAT-GRASS3
 {
@@ -149,6 +150,24 @@ struct RdMistBrush // FEAT-MIST FEAT-SHAPE
     float aspect = 3.0f;      // FEAT-SHAPE
 };
 
+enum RdLampType // FEAT-T1
+{
+    kLampPoint = 0,
+    kLampCone = 1,
+    kLampDirectional = 2,
+    kLampRect = 3
+};
+
+enum RdLampAnim // FEAT-T2
+{
+    kLampAnimSteady = 0,
+    kLampAnimCandle = 1,
+    kLampAnimBroken = 2,
+    kLampAnimPulse = 3,
+    kLampAnimMagic = 4,
+    kLampAnimStrobe = 5
+};
+
 struct RdLamp
 {
     float pos[3] = {0.0f, 0.0f, 0.0f};
@@ -158,6 +177,61 @@ struct RdLamp
     float glow = 0.4f;      // FEAT-GLOW
     float glowSize = 40.0f; // FEAT-GLOW
     float flicker = 0.0f;   // FEAT-GLOW
+    int type = kLampPoint;  // FEAT-T1: 0 point, 1 cone/spot, 2 directional, 3 rectangle
+    float yaw = 0.0f;       // FEAT-T1: degrees
+    float pitch = -45.0f;   // FEAT-T1: degrees
+    float coneAngle = 60.0f;// FEAT-T1: full cone angle in degrees
+    float softness = 0.35f; // FEAT-T1: edge softness (0..1)
+    float width = 80.0f;    // FEAT-T1: rectangle width
+    float height = 80.0f;   // FEAT-T1: rectangle height
+    bool showBeam = false;  // FEAT-T1: optional cone beam (FEAT-BEAM)
+    int anim = kLampAnimSteady; // FEAT-T2
+    float animSpeed = 1.0f;     // FEAT-T2
+    float animAmount = 0.5f;    // FEAT-T2
+    float animSeed = 0.0f;      // FEAT-T2
+    float color2[3] = {0.45f, 0.75f, 1.0f}; // FEAT-T2: magic shimmer second colour
+    bool nightOnly = false; // FEAT-T10: on only at night (night=1 in *.lights.ini)
+};
+
+struct RdAttachedLamp // FEAT-T4: lamp attached to a named game object/record
+{
+    std::string pattern;
+    float offset[3] = {0.0f, 0.0f, 0.0f};
+    float color[3] = {1.0f, 0.78f, 0.45f};
+    float intensity = 1.5f;
+    float radius = 120.0f;
+    float glow = 0.4f;
+    float glowSize = 40.0f;
+    float flicker = 0.0f;
+    int type = kLampPoint;
+    float yaw = 0.0f;
+    float pitch = -45.0f;
+    float coneAngle = 60.0f;
+    float softness = 0.35f;
+    float width = 80.0f;
+    float height = 80.0f;
+    bool showBeam = false;
+    int anim = kLampAnimSteady;
+    float animSpeed = 1.0f;
+    float animAmount = 0.5f;
+    float animSeed = 0.0f;
+    float color2[3] = {0.45f, 0.75f, 1.0f};
+    bool nightOnly = false; // FEAT-T10
+};
+
+struct RdNamedObject // FEAT-T4: active scenery/actor record snapshot
+{
+    char name[36] = {};
+    float matrix[4][4] = {};
+};
+
+struct RdClone // FEAT-T5: cloned scenery piece
+{
+    std::string source;
+    float pos[3] = {0.0f, 0.0f, 0.0f};
+    float yaw = 0.0f;
+    float scale = 1.0f;
+    float tint[3] = {1.0f, 1.0f, 1.0f};
 };
 
 struct RdBeam // FEAT-BEAM
@@ -227,6 +301,11 @@ struct RdLampSnapshot
 {
     std::vector<RdLamp> lamps;
     int selected = -1;
+    std::vector<RdAttachedLamp> attachedLamps; // FEAT-T4
+    int selectedAttached = -1;                 // FEAT-T4
+    std::vector<RdClone> clones;               // FEAT-T5
+    int selectedClone = -1;                    // FEAT-T5
+    bool clonesUnsaved = false;                // FEAT-T5
     std::vector<RdBeam> beams; // FEAT-BEAM
     int selectedBeam = -1;     // FEAT-BEAM
     bool showBeams = true;     // FEAT-BEAM
@@ -253,6 +332,31 @@ bool ps2xLampsSelect(int index);
 bool ps2xLampsUpdate(int index, const RdLamp &lamp);
 bool ps2xLampsDelete(int index);
 bool ps2xLampsSave();
+
+int ps2xAttachedLampsAdd(const std::string &pattern); // FEAT-T4
+bool ps2xAttachedLampsSelect(int index); // FEAT-T4
+bool ps2xAttachedLampsUpdate(int index, const RdAttachedLamp &lamp); // FEAT-T4
+bool ps2xAttachedLampsDelete(int index); // FEAT-T4
+size_t ps2xSceneryNamedObjects(RdNamedObject *out, size_t max); // FEAT-T4
+void ps2xEnhSetCameraPos(const float pos[3]); // FEAT-T4
+bool ps2xEnhGetCameraPos(float out[3]); // FEAT-T4
+
+int ps2xClonesAdd(const std::string &source, const float pos[3], float yaw = 0.0f); // FEAT-T5
+bool ps2xClonesSelect(int index); // FEAT-T5
+bool ps2xClonesUpdate(int index, const RdClone &c); // FEAT-T5
+bool ps2xClonesDuplicate(int index); // FEAT-T5
+bool ps2xClonesDelete(int index); // FEAT-T5
+bool ps2xClonesSave(); // FEAT-T5
+bool ps2xSceneryFindPieceIndex(const std::string &name, size_t &outPieceIdx); // FEAT-T5
+bool ps2xSceneryGroundY(float x, float z, float refY, float &outY); // FEAT-T5
+
+struct RdSkyPieceInfo // FEAT-T9
+{
+    char name[36] = {};
+    float pos[3] = {};
+    bool visible = true;
+};
+size_t ps2xScenerySkyPieces(RdSkyPieceInfo *out, size_t max); // FEAT-T9
 
 float ps2xLampsGetPlaceHeight(); // FEAT-PICK
 void ps2xLampsSetPlaceHeight(float h); // FEAT-PICK

@@ -19,6 +19,13 @@ namespace
 std::mutex g_lampsMutex;
 std::vector<RdLamp> g_lamps;
 int g_selected = -1;
+std::vector<RdAttachedLamp> g_attachedLamps; // FEAT-T4
+int g_selectedAttached = -1;                 // FEAT-T4
+std::vector<RdClone> g_clones;               // FEAT-T5
+int g_selectedClone = -1;                    // FEAT-T5
+bool g_clonesUnsaved = false;                // FEAT-T5
+bool g_clonesFileExists = false;             // FEAT-T5
+std::filesystem::file_time_type g_clonesFileMtime{}; // FEAT-T5
 std::vector<RdBeam> g_beams; // FEAT-BEAM
 int g_selectedBeam = -1;     // FEAT-BEAM
 bool g_showBeams = true;     // FEAT-BEAM
@@ -65,12 +72,18 @@ std::vector<RdUndoState> g_redoStack; // FEAT-UNDO
 bool g_inUndoGroup = false;           // FEAT-UNDO
 RdUndoState g_pendingUndoState;       // FEAT-UNDO
 
-bool lampEqual(const RdLamp &a, const RdLamp &b) // FEAT-UNDO
+bool lampEqual(const RdLamp &a, const RdLamp &b) // FEAT-UNDO FEAT-T1 FEAT-T2
 {
     return a.pos[0] == b.pos[0] && a.pos[1] == b.pos[1] && a.pos[2] == b.pos[2] &&
            a.color[0] == b.color[0] && a.color[1] == b.color[1] && a.color[2] == b.color[2] &&
            a.intensity == b.intensity && a.radius == b.radius &&
-           a.glow == b.glow && a.glowSize == b.glowSize && a.flicker == b.flicker;
+           a.glow == b.glow && a.glowSize == b.glowSize && a.flicker == b.flicker &&
+           a.type == b.type && a.yaw == b.yaw && a.pitch == b.pitch &&
+           a.coneAngle == b.coneAngle && a.softness == b.softness &&
+           a.width == b.width && a.height == b.height && a.showBeam == b.showBeam &&
+           a.anim == b.anim && a.animSpeed == b.animSpeed && a.animAmount == b.animAmount &&
+           a.animSeed == b.animSeed && a.color2[0] == b.color2[0] &&
+           a.color2[1] == b.color2[1] && a.color2[2] == b.color2[2];
 }
 
 bool beamEqual(const RdBeam &a, const RdBeam &b) // FEAT-UNDO
@@ -251,6 +264,8 @@ void writeColorGridSuffix(std::ostream &f, const RdGrassStroke &g) // FEAT-COLOR
 void loadLampsLocked(const std::filesystem::path &path)
 {
     g_lamps.clear();
+    g_attachedLamps.clear(); // FEAT-T4
+    g_selectedAttached = -1; // FEAT-T4
     g_beams.clear(); // FEAT-BEAM
     g_beamDraft = RdBeamDraft{}; // FEAT-BEAMDRAFT
     g_puffs.clear(); // FEAT-MIST
@@ -282,11 +297,16 @@ void loadLampsLocked(const std::filesystem::path &path)
             if (key == "lamp" && g_lamps.size() < kRdMaxLamps)
             {
                 RdLamp l;
-                const int n = std::sscanf(val.c_str(), "%f,%f,%f,%f,%f,%f,%f,%f,%f,%f,%f",
+                int showBeamInt = 0;
+                const int n = std::sscanf(val.c_str(), "%f,%f,%f,%f,%f,%f,%f,%f,%f,%f,%f,%d,%f,%f,%f,%f,%f,%f,%d,%d,%f,%f,%f,%f,%f,%f",
                                           &l.pos[0], &l.pos[1], &l.pos[2],
                                           &l.color[0], &l.color[1], &l.color[2],
                                           &l.intensity, &l.radius,
-                                          &l.glow, &l.glowSize, &l.flicker); // FEAT-GLOW
+                                          &l.glow, &l.glowSize, &l.flicker, // FEAT-GLOW
+                                          &l.type, &l.yaw, &l.pitch, &l.coneAngle,
+                                          &l.softness, &l.width, &l.height, &showBeamInt, // FEAT-T1
+                                          &l.anim, &l.animSpeed, &l.animAmount, &l.animSeed,
+                                          &l.color2[0], &l.color2[1], &l.color2[2]); // FEAT-T2
                 if (n >= 8)
                 {
                     if (n < 11) // FEAT-GLOW: old 8-value lines keep defaults
@@ -295,7 +315,80 @@ void loadLampsLocked(const std::filesystem::path &path)
                         l.glowSize = 40.0f;
                         l.flicker = 0.0f;
                     }
+                    if (n < 12) // FEAT-T1: old 8/11-value lines load as point lights
+                    {
+                        l.type = kLampPoint;
+                        l.yaw = 0.0f;
+                        l.pitch = -45.0f;
+                        l.coneAngle = 60.0f;
+                        l.softness = 0.35f;
+                        l.width = 80.0f;
+                        l.height = 80.0f;
+                        l.showBeam = false;
+                    }
+                    else
+                    {
+                        l.type = std::clamp(l.type, static_cast<int>(kLampPoint), static_cast<int>(kLampRect));
+                        l.showBeam = (n >= 19) ? (showBeamInt != 0) : false;
+                    }
+                    if (n < 20) // FEAT-T2: missing animation fields default to steady
+                    {
+                        l.anim = kLampAnimSteady;
+                        l.animSpeed = 1.0f;
+                        l.animAmount = 0.5f;
+                        l.animSeed = 0.0f;
+                        l.color2[0] = 0.45f;
+                        l.color2[1] = 0.75f;
+                        l.color2[2] = 1.0f;
+                    }
+                    else
+                    {
+                        l.anim = std::clamp(l.anim, static_cast<int>(kLampAnimSteady), static_cast<int>(kLampAnimStrobe));
+                        if (n < 26)
+                        {
+                            l.color2[0] = 0.45f;
+                            l.color2[1] = 0.75f;
+                            l.color2[2] = 1.0f;
+                        }
+                    }
+                    l.nightOnly = (val.find("night=1") != std::string::npos); // FEAT-T10
                     g_lamps.push_back(l);
+                }
+            }
+            else if (key == "attach") // FEAT-T4: attach=<pattern>|ox,oy,oz,r,g,b,intensity,radius,...
+            {
+                const size_t bar = val.find('|');
+                if (bar != std::string::npos)
+                {
+                    RdAttachedLamp al;
+                    al.pattern = trimStr(val.substr(0, bar));
+                    const std::string rest = val.substr(bar + 1u);
+                    int showBeamInt = 0;
+                    const int n = std::sscanf(rest.c_str(), "%f,%f,%f,%f,%f,%f,%f,%f,%f,%f,%f,%d,%f,%f,%f,%f,%f,%f,%d,%d,%f,%f,%f,%f,%f,%f",
+                                              &al.offset[0], &al.offset[1], &al.offset[2],
+                                              &al.color[0], &al.color[1], &al.color[2],
+                                              &al.intensity, &al.radius,
+                                              &al.glow, &al.glowSize, &al.flicker,
+                                              &al.type, &al.yaw, &al.pitch, &al.coneAngle,
+                                              &al.softness, &al.width, &al.height, &showBeamInt,
+                                              &al.anim, &al.animSpeed, &al.animAmount, &al.animSeed,
+                                              &al.color2[0], &al.color2[1], &al.color2[2]);
+                    if (!al.pattern.empty() && n >= 8)
+                    {
+                        if (n < 11) { al.glow = 0.4f; al.glowSize = 40.0f; al.flicker = 0.0f; }
+                        if (n >= 12)
+                        {
+                            al.type = std::clamp(al.type, static_cast<int>(kLampPoint), static_cast<int>(kLampRect));
+                            al.showBeam = (n >= 19) ? (showBeamInt != 0) : false;
+                        }
+                        if (n >= 20)
+                        {
+                            al.anim = std::clamp(al.anim, static_cast<int>(kLampAnimSteady), static_cast<int>(kLampAnimStrobe));
+                            if (n < 26) { al.color2[0] = 0.45f; al.color2[1] = 0.75f; al.color2[2] = 1.0f; }
+                        }
+                        al.nightOnly = (rest.find("night=1") != std::string::npos); // FEAT-T10
+                        g_attachedLamps.push_back(std::move(al));
+                    }
                 }
             }
             else if (key == "beam" && g_beams.size() < kRdMaxBeams) // FEAT-BEAM FEAT-BEAMSUN
@@ -482,6 +575,58 @@ void loadLampsLocked(const std::filesystem::path &path)
     ps2xSafeLog("[lamp] loaded n=%zu beams=%zu puffs=%zu grass=%zu file=%s\n",
                 g_lamps.size(), g_beams.size(), g_puffs.size(), g_grassStrokes.size(), g_filePath.c_str());
 }
+
+void loadClonesLocked(const std::filesystem::path &path) // FEAT-T5
+{
+    g_clones.clear();
+    g_selectedClone = -1;
+    g_clonesUnsaved = false;
+    std::error_code ec;
+    g_clonesFileExists = !path.empty() && std::filesystem::exists(path, ec);
+    g_clonesFileMtime = g_clonesFileExists ? std::filesystem::last_write_time(path, ec) : std::filesystem::file_time_type{};
+    if (!g_clonesFileExists)
+        return;
+
+    std::ifstream f(path);
+    std::string line;
+    RdClone cur;
+    bool inClone = false;
+    auto flushClone = [&]() {
+        if (inClone && !cur.source.empty() && g_clones.size() < kRdMaxClones)
+            g_clones.push_back(cur);
+        cur = RdClone{};
+        inClone = false;
+    };
+    while (std::getline(f, line))
+    {
+        const std::string t = trimStr(line);
+        if (t.empty() || t[0] == '#' || t[0] == ';')
+            continue;
+        if (t == "[clone]")
+        {
+            flushClone();
+            inClone = true;
+            continue;
+        }
+        const size_t eq = t.find('=');
+        if (eq == std::string::npos || !inClone)
+            continue;
+        const std::string k = trimStr(t.substr(0, eq));
+        const std::string v = trimStr(t.substr(eq + 1u));
+        if (k == "source")
+            cur.source = v;
+        else if (k == "pos")
+            std::sscanf(v.c_str(), "%f,%f,%f", &cur.pos[0], &cur.pos[1], &cur.pos[2]);
+        else if (k == "yaw")
+            std::sscanf(v.c_str(), "%f", &cur.yaw);
+        else if (k == "scale")
+            std::sscanf(v.c_str(), "%f", &cur.scale);
+        else if (k == "tint")
+            std::sscanf(v.c_str(), "%f,%f,%f", &cur.tint[0], &cur.tint[1], &cur.tint[2]);
+    }
+    flushClone();
+    ps2xSafeLog("[clones] loaded %zu clones from %s\n", g_clones.size(), path.string().c_str());
+}
 } // namespace
 
 void ps2xLampsTick(const std::string &stageName)
@@ -489,12 +634,15 @@ void ps2xLampsTick(const std::string &stageName)
     std::lock_guard<std::mutex> lock(g_lampsMutex);
     const std::filesystem::path path = stageName.empty() ? std::filesystem::path()
                                                          : (getLampsDir() / (stageName + ".lights.ini"));
+    const std::filesystem::path clonesPath = stageName.empty() ? std::filesystem::path()
+                                                               : (getLampsDir() / (stageName + ".clones.ini")); // FEAT-T5
     if (stageName != g_stage)
     {
         g_stage = stageName;
         g_areaPts.clear();         // FEAT-AREA2: clear selection on stage change
         g_areaFillPending = false; // FEAT-AREA2
         loadLampsLocked(path);
+        loadClonesLocked(clonesPath); // FEAT-T5
         return;
     }
     if (path.empty())
@@ -505,6 +653,10 @@ void ps2xLampsTick(const std::string &stageName)
     const auto mt = ex ? std::filesystem::last_write_time(path, ec) : std::filesystem::file_time_type{};
     if (ex != g_fileExists || mt != g_fileMtime)
         loadLampsLocked(path);
+    const bool cex = std::filesystem::exists(clonesPath, ec); // FEAT-T5
+    const auto cmt = cex ? std::filesystem::last_write_time(clonesPath, ec) : std::filesystem::file_time_type{};
+    if (cex != g_clonesFileExists || cmt != g_clonesFileMtime)
+        loadClonesLocked(clonesPath);
 }
 
 RdLampSnapshot ps2xLampsSnapshot()
@@ -513,6 +665,11 @@ RdLampSnapshot ps2xLampsSnapshot()
     RdLampSnapshot out;
     out.lamps = g_lamps;
     out.selected = g_selected;
+    out.attachedLamps = g_attachedLamps; // FEAT-T4
+    out.selectedAttached = g_selectedAttached; // FEAT-T4
+    out.clones = g_clones; // FEAT-T5
+    out.selectedClone = g_selectedClone; // FEAT-T5
+    out.clonesUnsaved = g_clonesUnsaved; // FEAT-T5
     out.beams = g_beams; // FEAT-BEAM
     out.selectedBeam = g_selectedBeam; // FEAT-BEAM
     out.showBeams = g_showBeams; // FEAT-BEAM
@@ -540,6 +697,7 @@ int ps2xLampsAddAt(const float pos[3])
         return -1;
     recordUndoBeforeChangeLocked(); // FEAT-UNDO
     RdLamp l;
+    l.animSeed = static_cast<float>((g_lamps.size() * 37u + 13u) % 1000u) * 0.1f; // FEAT-T2
     l.pos[0] = pos[0];
     l.pos[1] = pos[1];
     l.pos[2] = pos[2];
@@ -587,6 +745,53 @@ bool ps2xLampsDelete(int index)
     return true;
 }
 
+int ps2xAttachedLampsAdd(const std::string &pattern) // FEAT-T4
+{
+    if (pattern.empty())
+        return -1;
+    std::lock_guard<std::mutex> lock(g_lampsMutex);
+    RdAttachedLamp al;
+    al.pattern = pattern;
+    al.animSeed = static_cast<float>((g_attachedLamps.size() * 41u + 7u) % 1000u) * 0.1f;
+    g_attachedLamps.push_back(std::move(al));
+    g_selectedAttached = static_cast<int>(g_attachedLamps.size()) - 1;
+    g_unsaved = true;
+    return g_selectedAttached;
+}
+
+bool ps2xAttachedLampsSelect(int index) // FEAT-T4
+{
+    std::lock_guard<std::mutex> lock(g_lampsMutex);
+    if (index < -1 || index >= static_cast<int>(g_attachedLamps.size()))
+        return false;
+    g_selectedAttached = index;
+    return true;
+}
+
+bool ps2xAttachedLampsUpdate(int index, const RdAttachedLamp &lamp) // FEAT-T4
+{
+    std::lock_guard<std::mutex> lock(g_lampsMutex);
+    if (index < 0 || index >= static_cast<int>(g_attachedLamps.size()))
+        return false;
+    g_attachedLamps[static_cast<size_t>(index)] = lamp;
+    g_unsaved = true;
+    return true;
+}
+
+bool ps2xAttachedLampsDelete(int index) // FEAT-T4
+{
+    std::lock_guard<std::mutex> lock(g_lampsMutex);
+    if (index < 0 || index >= static_cast<int>(g_attachedLamps.size()))
+        return false;
+    g_attachedLamps.erase(g_attachedLamps.begin() + index);
+    if (g_attachedLamps.empty())
+        g_selectedAttached = -1;
+    else if (g_selectedAttached >= static_cast<int>(g_attachedLamps.size()))
+        g_selectedAttached = static_cast<int>(g_attachedLamps.size()) - 1;
+    g_unsaved = true;
+    return true;
+}
+
 bool ps2xLampsSave()
 {
     std::lock_guard<std::mutex> lock(g_lampsMutex);
@@ -605,13 +810,29 @@ bool ps2xLampsSave()
     f << "# Lamps for " << g_stage << "\n";
     for (const RdLamp &l : g_lamps)
     {
-        char buf[256];
-        std::snprintf(buf, sizeof(buf), "lamp=%.3f,%.3f,%.3f,%.4f,%.4f,%.4f,%.4f,%.3f,%.4f,%.2f,%.4f\n",
+        char buf[384];
+        std::snprintf(buf, sizeof(buf), "lamp=%.3f,%.3f,%.3f,%.4f,%.4f,%.4f,%.4f,%.3f,%.4f,%.2f,%.4f,%d,%.2f,%.2f,%.2f,%.4f,%.2f,%.2f,%d,%d,%.3f,%.4f,%.2f,%.4f,%.4f,%.4f%s\n",
                       l.pos[0], l.pos[1], l.pos[2],
                       l.color[0], l.color[1], l.color[2],
                       l.intensity, l.radius,
-                      l.glow, l.glowSize, l.flicker); // FEAT-GLOW
+                      l.glow, l.glowSize, l.flicker, // FEAT-GLOW
+                      l.type, l.yaw, l.pitch, l.coneAngle, l.softness, l.width, l.height, l.showBeam ? 1 : 0, // FEAT-T1
+                      l.anim, l.animSpeed, l.animAmount, l.animSeed, l.color2[0], l.color2[1], l.color2[2], // FEAT-T2
+                      l.nightOnly ? ",night=1" : ""); // FEAT-T10
         f << buf;
+    }
+    for (const RdAttachedLamp &al : g_attachedLamps) // FEAT-T4
+    {
+        char buf[448];
+        std::snprintf(buf, sizeof(buf), "%.3f,%.3f,%.3f,%.4f,%.4f,%.4f,%.4f,%.3f,%.4f,%.2f,%.4f,%d,%.2f,%.2f,%.2f,%.4f,%.2f,%.2f,%d,%d,%.3f,%.4f,%.2f,%.4f,%.4f,%.4f%s\n",
+                      al.offset[0], al.offset[1], al.offset[2],
+                      al.color[0], al.color[1], al.color[2],
+                      al.intensity, al.radius,
+                      al.glow, al.glowSize, al.flicker,
+                      al.type, al.yaw, al.pitch, al.coneAngle, al.softness, al.width, al.height, al.showBeam ? 1 : 0,
+                      al.anim, al.animSpeed, al.animAmount, al.animSeed, al.color2[0], al.color2[1], al.color2[2],
+                      al.nightOnly ? ",night=1" : ""); // FEAT-T10
+        f << "attach=" << al.pattern << "|" << buf;
     }
     for (const RdBeam &b : g_beams) // FEAT-BEAM FEAT-BEAMSUN
     {
@@ -1731,4 +1952,132 @@ void ps2xGrassCyclePreset() // FEAT-GRASSPRESET
         nextPreset = (g_grassBrush.preset + 1) % 3;
     }
     ps2xGrassSetPreset(nextPreset);
+}
+
+namespace
+{
+std::mutex g_camPosMutex;
+float g_camPos[3] = {0.0f, 0.0f, 0.0f};
+bool g_hasCamPos = false;
+} // namespace
+
+void ps2xEnhSetCameraPos(const float pos[3]) // FEAT-T4
+{
+    if (!pos) return;
+    std::lock_guard<std::mutex> lock(g_camPosMutex);
+    g_camPos[0] = pos[0];
+    g_camPos[1] = pos[1];
+    g_camPos[2] = pos[2];
+    g_hasCamPos = true;
+}
+
+bool ps2xEnhGetCameraPos(float out[3]) // FEAT-T4
+{
+    if (!out) return false;
+    std::lock_guard<std::mutex> lock(g_camPosMutex);
+    if (!g_hasCamPos) return false;
+    out[0] = g_camPos[0];
+    out[1] = g_camPos[1];
+    out[2] = g_camPos[2];
+    return true;
+}
+
+int ps2xClonesAdd(const std::string &source, const float pos[3], float yaw) // FEAT-T5
+{
+    if (source.empty())
+        return -1;
+    std::lock_guard<std::mutex> lock(g_lampsMutex);
+    if (g_clones.size() >= kRdMaxClones)
+        return -1;
+    RdClone c;
+    c.source = source;
+    if (pos)
+    {
+        c.pos[0] = pos[0];
+        c.pos[1] = pos[1];
+        c.pos[2] = pos[2];
+    }
+    c.yaw = yaw;
+    g_clones.push_back(std::move(c));
+    g_selectedClone = static_cast<int>(g_clones.size()) - 1;
+    g_clonesUnsaved = true;
+    return g_selectedClone;
+}
+
+bool ps2xClonesSelect(int index) // FEAT-T5
+{
+    std::lock_guard<std::mutex> lock(g_lampsMutex);
+    if (index < -1 || index >= static_cast<int>(g_clones.size()))
+        return false;
+    g_selectedClone = index;
+    return true;
+}
+
+bool ps2xClonesUpdate(int index, const RdClone &c) // FEAT-T5
+{
+    std::lock_guard<std::mutex> lock(g_lampsMutex);
+    if (index < 0 || index >= static_cast<int>(g_clones.size()))
+        return false;
+    g_clones[static_cast<size_t>(index)] = c;
+    g_clonesUnsaved = true;
+    return true;
+}
+
+bool ps2xClonesDuplicate(int index) // FEAT-T5
+{
+    std::lock_guard<std::mutex> lock(g_lampsMutex);
+    if (index < 0 || index >= static_cast<int>(g_clones.size()) || g_clones.size() >= kRdMaxClones)
+        return false;
+    RdClone copy = g_clones[static_cast<size_t>(index)];
+    copy.pos[0] += 25.0f;
+    g_clones.push_back(std::move(copy));
+    g_selectedClone = static_cast<int>(g_clones.size()) - 1;
+    g_clonesUnsaved = true;
+    return true;
+}
+
+bool ps2xClonesDelete(int index) // FEAT-T5
+{
+    std::lock_guard<std::mutex> lock(g_lampsMutex);
+    if (index < 0 || index >= static_cast<int>(g_clones.size()))
+        return false;
+    g_clones.erase(g_clones.begin() + index);
+    if (g_clones.empty())
+        g_selectedClone = -1;
+    else if (g_selectedClone >= static_cast<int>(g_clones.size()))
+        g_selectedClone = static_cast<int>(g_clones.size()) - 1;
+    g_clonesUnsaved = true;
+    return true;
+}
+
+bool ps2xClonesSave() // FEAT-T5
+{
+    std::lock_guard<std::mutex> lock(g_lampsMutex);
+    if (g_stage.empty())
+        return false;
+    const std::filesystem::path dir = getLampsDir();
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    const std::filesystem::path path = dir / (g_stage + ".clones.ini");
+    std::ofstream f(path, std::ios::trunc);
+    if (!f.is_open())
+        return false;
+    f << "# Clones for " << g_stage << "\n";
+    for (const RdClone &c : g_clones)
+    {
+        char buf[256];
+        f << "[clone]\n";
+        f << "source=" << c.source << "\n";
+        std::snprintf(buf, sizeof(buf), "pos=%.3f,%.3f,%.3f\n", c.pos[0], c.pos[1], c.pos[2]);
+        f << buf;
+        std::snprintf(buf, sizeof(buf), "yaw=%.2f\nscale=%.4f\ntint=%.4f,%.4f,%.4f\n",
+                      c.yaw, c.scale, c.tint[0], c.tint[1], c.tint[2]);
+        f << buf;
+    }
+    f.flush();
+    g_clonesUnsaved = false;
+    g_clonesFileExists = std::filesystem::exists(path, ec);
+    g_clonesFileMtime = g_clonesFileExists ? std::filesystem::last_write_time(path, ec) : std::filesystem::file_time_type{};
+    ps2xSafeLog("[clones] saved %zu clones to %s\n", g_clones.size(), path.string().c_str());
+    return true;
 }

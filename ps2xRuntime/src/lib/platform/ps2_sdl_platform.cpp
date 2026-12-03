@@ -160,6 +160,7 @@ namespace
         bool fsrSwapchain = false; // FEAT-FSR2: swapchain belongs to the frame generation context
         bool fsrLogged = false;    // FEAT-FSR2
         RdFsrQueues fsrQueues;     // FEAT-FSR2
+        bool samplerAnisotropy = false; // FEAT-WATER4c
 
         uint32_t rdImageIndex = 0; // RDG2
         bool rdSuboptimal = false; // RDG2
@@ -913,6 +914,7 @@ namespace
         on.features.shaderStorageImageWriteWithoutFormat = have.features.shaderStorageImageWriteWithoutFormat;
         on.features.fragmentStoresAndAtomics = have.features.fragmentStoresAndAtomics;
         on.features.independentBlend = have.features.independentBlend;
+        on.features.samplerAnisotropy = have.features.samplerAnisotropy; // FEAT-WATER4c
 
         const float priorities[4] = {1.0f, 1.0f, 1.0f, 1.0f};
         std::vector<VkDeviceQueueCreateInfo> queueInfos;
@@ -965,6 +967,7 @@ namespace
             why = "vkCreateDevice with the extra queues failed";
             return false;
         }
+        g_sdl.samplerAnisotropy = (on.features.samplerAnisotropy == VK_TRUE); // FEAT-WATER4c
         for (int i = 0; i < 4; ++i)
         {
             VkQueue q = VK_NULL_HANDLE;
@@ -1163,12 +1166,18 @@ namespace
         v13.dynamicRendering = VK_TRUE;
         v13.synchronization2 = VK_TRUE;
 
+        VkPhysicalDeviceFeatures pdFeats{}; // FEAT-WATER4c
+        vkGetPhysicalDeviceFeatures(g_sdl.physicalDevice, &pdFeats);
+        VkPhysicalDeviceFeatures enabledFeats{};
+        enabledFeats.samplerAnisotropy = pdFeats.samplerAnisotropy;
+
         const char *deviceExts[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
         dci.pNext = &v13;
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
+        dci.pEnabledFeatures = &enabledFeats;
         dci.enabledExtensionCount = 1;
         dci.ppEnabledExtensionNames = deviceExts;
 
@@ -1191,6 +1200,8 @@ namespace
             err = "vkCreateDevice failed";
             return false;
         }
+        if (!g_sdl.fsrDevice)
+            g_sdl.samplerAnisotropy = (enabledFeats.samplerAnisotropy == VK_TRUE); // FEAT-WATER4c
         vkGetDeviceQueue(g_sdl.device, g_sdl.queueFamily, 0, &g_sdl.queue);
 
         VkCommandPoolCreateInfo cpci{};
@@ -2546,6 +2557,7 @@ void ps2xSdlAudioStop()
 VkInstance ps2xSdlVkInstance() { return g_sdl.instance; }
 VkPhysicalDevice ps2xSdlVkPhysicalDevice() { return g_sdl.physicalDevice; }
 VkDevice ps2xSdlVkDevice() { return g_sdl.device; }
+bool ps2xSdlVkSamplerAnisotropy() { return g_sdl.samplerAnisotropy; } // FEAT-WATER4c
 VkQueue ps2xSdlVkQueue() { return g_sdl.queue; }
 uint32_t ps2xSdlVkQueueFamily() { return g_sdl.queueFamily; }
 VkFormat ps2xSdlVkSwapFormat() { return g_sdl.swapchainFormat; }
