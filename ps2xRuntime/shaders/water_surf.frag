@@ -25,10 +25,12 @@ layout(std140, set = 0, binding = 0) uniform WaterSurfUniforms {
     vec4 uWaterParam9;  // x = shorebend, y = shorewaves, z = obstfoam, w = quality // FEAT-T30 FEAT-T34
     vec4 uWaterParam10; // x = detail, y = shorefoam, z = rockfoam, w = seafoam // FEAT-T35
     vec4 uWaterParam11; // x = spread, y = groups, z = debugMask, w = showMode // FEAT-T37 FEAT-T39
-    vec4 uWaterParam12; // x = twotone, y = shorespeed, z = mode (0=sea, 1=still), w = 0 // FEAT-T40 FEAT-T43
+    vec4 uWaterParam12; // x = twotone, y = shorespeed, z = mode (0=sea, 1=still), w = crash // FEAT-T40 FEAT-T43 FEAT-T44
+    vec4 uWaterParam13; // x = reflectwave, y = backwash, z = clipS0, w = clipKRing // FEAT-T44 FEAT-T46
 };
 
-layout(location = 0) in vec3 inWorldPos; // FEAT-T34: displaced polar mesh world position
+layout(location = 0) in vec3 inWorldPos; // FEAT-T34: displaced clipmap mesh world position
+layout(location = 1) in vec2 inUndispXz; // FEAT-T46: undisplaced world XZ for map lookups
 
 layout(set = 0, binding = 1) uniform sampler2D uSceneColor;
 layout(set = 0, binding = 2) uniform sampler2D uSceneDepth;
@@ -47,6 +49,7 @@ layout(set = 0, binding = 14) uniform sampler2D uObstEnergy; // FEAT-T30
 layout(set = 0, binding = 15) uniform sampler2D uDetailNorm; // FEAT-T35: 512x512 detail normal+variance
 layout(set = 0, binding = 16) uniform sampler2D uFoamTex; // FEAT-T35: 1024x1024 porous Worley foam
 layout(set = 0, binding = 17) uniform sampler2D uArrivalMap; // FEAT-T43: 512x512 Eikonal arrival+dir+shelter
+layout(set = 0, binding = 18) uniform sampler2D uReflectMap; // FEAT-T44: 512x512 reflected arrival+obstDist+impact+reflStr
 
 layout(location = 0) out vec4 oColor;
 
@@ -544,8 +547,8 @@ void main()
     bool enFoam     = (dbgMask & (1u << 14)) != 0u;
     bool enMaps     = (dbgMask & (1u << 16)) != 0u;
 
-    float hitLevel = enMaps ? sampleWaterLevel(hitPos.xz) : baseLevel; // FEAT-T39
-    bool isWater = (!hasScene || waterDist < sceneDist - 0.05) && isOverWater(hitPos.xz, hitLevel); // FEAT-T27 FEAT-T34
+    float hitLevel = enMaps ? sampleWaterLevel(inUndispXz) : baseLevel; // FEAT-T39 FEAT-T46
+    bool isWater = (!hasScene || waterDist < sceneDist - 0.05) && isOverWater(inUndispXz, hitLevel); // FEAT-T27 FEAT-T34 FEAT-T46
 
     // FEAT-WATER3d: wet sand selected by coast distance on land side (runup*6, height <= level+6, up-facing)
     bool debugShore = uWaterExtra.z > 0.5;
@@ -634,16 +637,16 @@ void main()
     if (enRefract)
     {
         bool inSbBounds = false;
-        float sbY = sampleSeabedY(hitPos.xz, inSbBounds);
+        float sbY = sampleSeabedY(inUndispXz, inSbBounds); // FEAT-T46: undisplaced map lookup
         waterDepth = 500.0;
         if (inSbBounds)
-            waterDepth = mix(500.0, max(waterY - sbY, 0.0), mapEdgeBlend(hitPos.xz));
+            waterDepth = mix(500.0, max(waterY - sbY, 0.0), mapEdgeBlend(inUndispXz));
         if (hasScene)
             waterDepth = min(waterDepth, max(waterY - sceneWorld.y, 0.0));
     }
 
     // FEAT-WATER4 FEAT-WATER4b FEAT-T21: near coast waves unchanged inside ~120 units; 3-cascade FFT ocean beyond
-    float shoreD = enMaps ? sampleShoreDist(hitPos.xz) : 1000.0; // FEAT-T39
+    float shoreD = enMaps ? sampleShoreDist(inUndispXz) : 1000.0; // FEAT-T39 FEAT-T46
     const mat2 rot27 = mat2(0.89101, 0.45399, -0.45399, 0.89101);
     const mat2 rotN34 = mat2(0.82904, -0.55919, 0.55919, 0.82904);
     const mat2 rot38 = mat2(0.78801, 0.61566, -0.61566, 0.78801);
@@ -666,8 +669,8 @@ void main()
     }
 
     float wildMask = smoothstep(60.0, 340.0, shoreD); // FEAT-T29 FEAT-T33: continuous shallow-to-deep transition
-    float coastTau = enMaps ? sampleCoastTravel(hitPos.xz) : 0.0; // FEAT-T30 FEAT-T39
-    vec4 obst = enMaps ? sampleObstEnergy(hitPos.xz) : vec4(1.0, 0.0, 0.0, 0.0); // FEAT-T30 FEAT-T39: r=energy, g=rockCollar, b=waveFacing, a=shapeFoam
+    float coastTau = enMaps ? sampleCoastTravel(inUndispXz) : 0.0; // FEAT-T30 FEAT-T39 FEAT-T46
+    vec4 obst = enMaps ? sampleObstEnergy(inUndispXz) : vec4(1.0, 0.0, 0.0, 0.0); // FEAT-T30 FEAT-T39 FEAT-T46
     float foot = length(fwidth(hitPos.xz));
     vec2 dpdx = dFdx(hitPos.xz); // FEAT-T35
     vec2 dpdy = dFdy(hitPos.xz);
@@ -684,10 +687,11 @@ void main()
     float crestFoam = 0.0;
     float dFadeShade = 1.0 - smoothstep(3500.0, 14000.0, length(hitPos.xz - ro.xz));
     bool stillMode = uWaterParam12.z > 0.5; // FEAT-T43: 0=sea with waves, 1=still water
-    vec2 dGuideEdge = min(hitPos.xz - uSeabedBounds.xy, (uSeabedBounds.xy + uSeabedBounds.zw) - hitPos.xz);
+    vec2 dGuideEdge = min(inUndispXz - uSeabedBounds.xy, (uSeabedBounds.xy + uSeabedBounds.zw) - inUndispXz);
     float guideWeight = stillMode ? 0.0 : smoothstep(80.0, 420.0, min(dGuideEdge.x, dGuideEdge.y)); // >= 300 unit transition
-    vec2 arrUv = clamp((hitPos.xz - uSeabedBounds.xy) / max(uSeabedBounds.zw, vec2(1.0)), vec2(0.0), vec2(1.0));
+    vec2 arrUv = clamp((inUndispXz - uSeabedBounds.xy) / max(uSeabedBounds.zw, vec2(1.0)), vec2(0.0), vec2(1.0)); // FEAT-T46
     vec4 arr = enMaps ? texture(uArrivalMap, arrUv) : vec4(0.0, cos(windRad), sin(windRad), 1.0);
+    vec4 reflMap = enMaps ? texture(uReflectMap, arrUv) : vec4(0.0, 120.0, 0.0, 0.0); // FEAT-T44
     float arrival = arr.r;
     vec2 gDir = (dot(arr.gb, arr.gb) > 1e-4) ? normalize(arr.gb) : vec2(cos(windRad), sin(windRad));
     float shelter = clamp(arr.a, 0.0, 1.0);
@@ -700,7 +704,7 @@ void main()
         float anaScale = mix(farHScale * wildMask * farMix * dFadeShade, farHScale * farMix * dFadeShade, guideWeight);
         evalStylisedWaves(hitPos.xz, time, swellSz, windRad, swellSpd, anaScale, foot,
                           1000.0, coastTau, mix(obst.r, 1.0, guideWeight), waveH, waveAnaGrad, waveRough, crestGlow, crestFoam); // FEAT-T29 FEAT-T30 FEAT-T34 FEAT-T43
-        if (guideWeight > 0.001 && enLargeN) // FEAT-T43: guided forward-moving waves in bay
+        if (guideWeight > 0.001 && enLargeN) // FEAT-T43 FEAT-T44: guided forward-moving waves + obstacle crash + reflected waves
         {
             float u = fract(guidedPh);
             float dC1 = (u < 0.72) ? ((u >= 0.45) ? (6.0 * (u - 0.45) * (0.72 - u) / (0.27 * 0.27)) : 0.0)
@@ -712,12 +716,41 @@ void main()
             float grp = 0.72 + 0.38 * vnoise(rotGrp * (hitPos.xz * 0.008) - gDir * (tScaled * 0.04));
             float shoal = (1.0 + 0.35 * smoothstep(14.0, 3.5, waterDepth)) * smoothstep(0.15, 2.2, waterDepth);
             float localSpeed = clamp(sqrt(98.1 * max(waterDepth, 0.25)) * 1.4, 4.0, 32.0) * shoreSpeed;
-            float dH_dPh = (dC1 * 1.60 + dC2 * 0.44 * 1.65) * 0.95 * clamp(uWaterParam9.y, 0.0, 2.0) * farHScale * shelter * grp * shoal;
+            float edgeProx = 1.0 - smoothstep(0.0, 16.0, reflMap.g);
+            float facing = smoothstep(0.05, 0.85, reflMap.b);
+            float grow = 1.0 + 0.50 * edgeProx * facing;
+            float dH_dPh = (dC1 * 1.60 + dC2 * 0.44 * 1.65) * 0.95 * clamp(uWaterParam9.y, 0.0, 2.0) * farHScale * shelter * grp * shoal * grow;
             float slopeFadeG = 1.0 - smoothstep(18.0, 56.0, foot);
             vec2 bayGrad = gDir * (-dH_dPh / max(max(rhythm, 0.5) * localSpeed, 1.0)) * slopeFadeG;
+
+            // Obstacle run-up slope + reflected wave slope
+            if (edgeProx > 0.001 && uWaterParam12.w > 0.001)
+            {
+                float crest1 = (u < 0.72) ? smoothstep(0.45, 0.72, u) : (1.0 - smoothstep(0.72, 1.0, u));
+                float runupShape = pow(crest1, 1.7);
+                float hitW = max(facing, smoothstep(0.0, 0.35, reflMap.b) * 0.35);
+                bayGrad += gDir * (runupShape * 0.14 * clamp(uWaterParam9.y, 0.0, 2.0) * farHScale * grp * edgeProx * hitW * clamp(uWaterParam12.w, 0.0, 2.0) * slopeFadeG);
+            }
+            if (reflMap.a > 0.002 && uWaterParam13.x > 0.001)
+            {
+                ivec2 rSz = textureSize(uReflectMap, 0);
+                vec2 invR = 1.0 / vec2(rSz);
+                float rL = texture(uReflectMap, arrUv - vec2(invR.x, 0.0)).r;
+                float rR = texture(uReflectMap, arrUv + vec2(invR.x, 0.0)).r;
+                float rD = texture(uReflectMap, arrUv - vec2(0.0, invR.y)).r;
+                float rU = texture(uReflectMap, arrUv + vec2(0.0, invR.y)).r;
+                vec2 rGrad = vec2(rR - rL, rU - rD);
+                vec2 rDir = (dot(rGrad, rGrad) > 1e-8) ? normalize(rGrad) : -gDir;
+                float rPh = fract((tScaled - reflMap.r) / max(rhythm, 0.5));
+                float dR = (rPh < 0.70) ? ((rPh >= 0.42) ? (6.0 * (rPh - 0.42) * (0.70 - rPh) / (0.28 * 0.28)) : 0.0)
+                                        : (-6.0 * (rPh - 0.70) * (1.0 - rPh) / (0.30 * 0.30));
+                float dRh_dPh = dR * 1.10 * clamp(uWaterParam9.y, 0.0, 2.0) * farHScale * reflMap.a * clamp(uWaterParam13.x, 0.0, 2.0) * shoal;
+                bayGrad += rDir * (-dRh_dPh / max(max(rhythm, 0.5) * localSpeed, 1.0)) * slopeFadeG;
+            }
+
             float gLen = length(bayGrad);
-            if (gLen > 0.52)
-                bayGrad *= (0.52 / gLen);
+            if (gLen > 0.58)
+                bayGrad *= (0.58 / gLen);
             waveAnaGrad = mix(waveAnaGrad, bayGrad, guideWeight);
         }
     }
@@ -981,6 +1014,18 @@ void main()
     }
     else if (showMode == 8) // FEAT-T43: Shelter (0..1 grey)
         finalCol = vec3(shelter);
+    else if (showMode == 9) // FEAT-T44: Reflected arrival (bands * strength)
+    {
+        float rb = fract(reflMap.r / max(rhythm, 0.5));
+        vec3 rBand = mix(vec3(0.08, 0.05, 0.16), vec3(1.0, 0.72, 0.18), 0.5 + 0.5 * sin(rb * 6.2831853));
+        finalCol = rBand * clamp(reflMap.a * 1.35, 0.0, 1.0);
+    }
+    else if (showMode == 10) // FEAT-T45: Impact points (obstacle edges coloured by impact)
+    {
+        float edgeMask = 1.0 - smoothstep(4.0, 22.0, reflMap.g);
+        vec3 impCol = mix(vec3(0.10, 0.35, 0.95), vec3(1.0, 0.20, 0.10), clamp(reflMap.b, 0.0, 1.0));
+        finalCol = mix(vec3(0.04, 0.08, 0.14), impCol, edgeMask * (0.25 + 0.75 * smoothstep(0.05, 0.4, reflMap.b)));
+    }
     else
     {
         if (debugShore)

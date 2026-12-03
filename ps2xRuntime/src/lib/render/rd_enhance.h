@@ -269,6 +269,9 @@ struct RdEnhanceSettings {
         float twotone = 0.6f; // FEAT-T40: open-sea gradient & short-wave facet variation (0..1)
         float shorespeed = 1.0f; // FEAT-T43: guided bay wave speed scale (0..3)
         int mode = 0; // FEAT-T43: 0=sea with waves, 1=still water
+        float crash = 1.0f; // FEAT-T44: obstacle run-up / crash height scale (0..2)
+        float reflectwave = 1.0f; // FEAT-T44: obstacle reflected wave scale (0..2)
+        float backwash = 0.6f; // FEAT-T44: beach swash retreat below resting line (0..1)
         float caustout = 0.0f; // FEAT-T7: outside-water caustics strength (0..2, 0=off)
         float cauheight = 90.0f; // FEAT-T7: max height above water
         float caureach = 400.0f; // FEAT-T7: max horizontal distance from water

@@ -276,6 +276,9 @@ static const FieldAccessor kFields[] = {
     SETTING_FIELD("water.twotone", ValueType::Float, water.twotone), // FEAT-T40
     SETTING_FIELD("water.shorespeed", ValueType::Float, water.shorespeed), // FEAT-T43
     SETTING_FIELD("water.mode", ValueType::Int, water.mode), // FEAT-T43
+    SETTING_FIELD("water.crash", ValueType::Float, water.crash), // FEAT-T44
+    SETTING_FIELD("water.reflectwave", ValueType::Float, water.reflectwave), // FEAT-T44
+    SETTING_FIELD("water.backwash", ValueType::Float, water.backwash), // FEAT-T44
     SETTING_FIELD("water.caustout", ValueType::Float, water.caustout), // FEAT-T7
     SETTING_FIELD("water.cauheight", ValueType::Float, water.cauheight), // FEAT-T7
     SETTING_FIELD("water.caureach", ValueType::Float, water.caureach), // FEAT-T7

@@ -2909,6 +2909,9 @@ namespace
             slider("Wave groups##waterGroups", s.water.groups, 0.0f, 2.0f); // FEAT-T37
             slider("Two-tone##waterTwoTone", s.water.twotone, 0.0f, 1.0f); // FEAT-T40
             slider("Shore speed##waterShoreSpeed", s.water.shorespeed, 0.0f, 3.0f); // FEAT-T43
+            slider("Wave crash##waterCrash", s.water.crash, 0.0f, 2.0f); // FEAT-T44
+            slider("Reflected wave##waterReflectWave", s.water.reflectwave, 0.0f, 2.0f); // FEAT-T44
+            slider("Beach backwash##waterBackwash", s.water.backwash, 0.0f, 1.0f); // FEAT-T44
             static const char *const kWaterModes[] = {"Sea (waves)", "Still water"}; // FEAT-T43
             int wMode = std::clamp(s.water.mode, 0, 1);
             if (ImGui::Combo("Water mode##waterMode", &wMode, kWaterModes, 2))
@@ -2935,10 +2938,10 @@ namespace
                 static const char *const kWaterShowModes[] = {
                     "Final", "Normal (RGB)", "Water depth (grey)", "Reflection only",
                     "Floor only", "Shore distance (grey)", "Level height (grey)",
-                    "Arrival time", "Shelter"
-                }; // FEAT-T43
+                    "Arrival time", "Shelter", "Reflected arrival", "Impact points"
+                }; // FEAT-T43 FEAT-T44 FEAT-T45
                 int showMode = ps2xWaterDebugShowMode();
-                if (ImGui::Combo("Water show##waterShowMode", &showMode, kWaterShowModes, 9))
+                if (ImGui::Combo("Water show##waterShowMode", &showMode, kWaterShowModes, 11))
                     ps2xWaterDebugSetShowMode(showMode);
 
                 if (ImGui::TreeNode("Water layers (debug)##waterDbgLayers"))

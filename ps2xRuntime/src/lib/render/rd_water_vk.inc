@@ -41,9 +41,10 @@ struct WaterSurfUniforms // FEAT-WATER2
     float waterParam9[4]; // x = shorebend, y = shorewaves, z = obstfoam, w = quality // FEAT-T30 FEAT-T34
     float waterParam10[4]; // x = detail, y = shorefoam, z = rockfoam, w = seafoam // FEAT-T35
     float waterParam11[4]; // x = spread, y = groups, z = debugMask, w = showMode // FEAT-T37 FEAT-T39
-    float waterParam12[4]; // x = twotone, y/z/w = 0 // FEAT-T40
+    float waterParam12[4]; // x = twotone, y = shorespeed, z = mode, w = crash // FEAT-T40 FEAT-T43 FEAT-T44
+    float waterParam13[4]; // x = reflectwave, y = backwash, z = clipS0, w = clipKRing // FEAT-T44 FEAT-T46
 };
-static_assert(sizeof(WaterSurfUniforms) == (2 * 16 + 22 * 4) * sizeof(float), "WaterSurfUniforms std140 layout");
+static_assert(sizeof(WaterSurfUniforms) == (2 * 16 + 23 * 4) * sizeof(float), "WaterSurfUniforms std140 layout");
 
 struct WaterRetiredRes
 {
@@ -188,9 +189,10 @@ struct RdWaterVkState
     VkPipeline surfPipeline = VK_NULL_HANDLE;
     std::vector<VkDescriptorSet> surfSets;
     // FEAT-T34: camera-centred polar water mesh (3 quality levels: low/med/high)
-    BufferCopy polarVbo[3]{};
-    BufferCopy polarIbo[3]{};
-    uint32_t polarIndexCount[3] = {};
+    // FEAT-T46: world-stable nested clipmap water mesh (3 quality levels)
+    BufferCopy clipVbo[3]{};
+    BufferCopy clipIbo[3]{};
+    uint32_t clipIndexCount[3] = {};
 
     bool surfMsaa = false;
     bool surfReady = false;
@@ -227,8 +229,24 @@ struct RdWaterVkState
     BufferCopy arrivalStaging{};
     bool arrivalInit = false;
 
-    // FEAT-T19: instanced splash droplet billboards (up to 128)
-    static constexpr uint32_t kMaxSplash = 128u;
+    // FEAT-T44: 512x512 reflected arrival + obstacle dist + impact + reflStrength (RGBA16F)
+    VkImage reflectImg = VK_NULL_HANDLE;
+    VkDeviceMemory reflectMem = VK_NULL_HANDLE;
+    VkImageView reflectView = VK_NULL_HANDLE;
+    BufferCopy reflectStaging{};
+    bool reflectInit = false;
+
+    // FEAT-T19 FEAT-T45: instanced splash droplet billboards (up to 512)
+    static constexpr uint32_t kMaxSplash = 512u;
+    struct WaterImpactPoint { // FEAT-T45
+        float x = 0.0f, z = 0.0f;
+        float nx = 0.0f, nz = 0.0f;
+        float arrival = 0.0f;
+        float impact = 0.0f;
+        float y = 0.0f;
+    };
+    std::vector<WaterImpactPoint> impactPts;
+    float impactLastPhase[256] = {};
     struct SplashParticle {
         float pos[3] = {};
         float vel[3] = {};
@@ -1299,11 +1317,11 @@ void waterDestroySurfacePass()
     for (BufferCopy &b : s_water.surfUbos)
         enhDestroyBuffer(b);
     s_water.surfUbos.clear();
-    for (int q = 0; q < 3; ++q) // FEAT-T34
+    for (int q = 0; q < 3; ++q) // FEAT-T34 FEAT-T46
     {
-        enhDestroyBuffer(s_water.polarVbo[q]);
-        enhDestroyBuffer(s_water.polarIbo[q]);
-        s_water.polarIndexCount[q] = 0u;
+        enhDestroyBuffer(s_water.clipVbo[q]);
+        enhDestroyBuffer(s_water.clipIbo[q]);
+        s_water.clipIndexCount[q] = 0u;
     }
     s_water.dcopySets.clear();
     s_water.foamSets.clear();
@@ -1349,6 +1367,9 @@ void waterDestroySurfacePass()
     enhDestroyBuffer(s_water.arrivalStaging); // FEAT-T43
     destroyImg(s_water.arrivalImg, s_water.arrivalMem, s_water.arrivalView);
     s_water.arrivalInit = false;
+    enhDestroyBuffer(s_water.reflectStaging); // FEAT-T44
+    destroyImg(s_water.reflectImg, s_water.reflectMem, s_water.reflectView);
+    s_water.reflectInit = false;
     if (s_water.splashPipeline != VK_NULL_HANDLE) vkDestroyPipeline(s_vk.device, s_water.splashPipeline, nullptr); // FEAT-T19
     if (s_water.splashPipeLayout != VK_NULL_HANDLE) vkDestroyPipelineLayout(s_vk.device, s_water.splashPipeLayout, nullptr);
     if (s_water.splashDescPool != VK_NULL_HANDLE) vkDestroyDescriptorPool(s_vk.device, s_water.splashDescPool, nullptr);
@@ -1790,6 +1811,8 @@ struct ObstWorkerState
 
     std::vector<uint16_t> bufs[2];
     std::vector<uint16_t> arrivalBufs[2]; // FEAT-T43
+    std::vector<uint16_t> reflectBufs[2]; // FEAT-T44
+    std::vector<RdWaterVkState::WaterImpactPoint> impactPts[2]; // FEAT-T45
     std::mutex bufMtx[2];
     std::atomic<uint32_t> frontIdx{0u};
     std::atomic<uint64_t> readyGen{0u};
@@ -2203,6 +2226,244 @@ void obstWorkerLoop()
             else { aDirX[i] = wx; aDirZ[i] = wz; }
         }
 
+        // 7. FEAT-T44: obstacle distance, impact, and reflected-wave Eikonal arrival (range ~60-90 units)
+        std::vector<uint8_t> isRockObst(aTotal, 0u);
+        std::vector<float> obstDist(aTotal, 120.0f);
+        std::vector<int32_t> nearObstX(aTotal, -1);
+        std::vector<int32_t> nearObstZ(aTotal, -1);
+        std::vector<float> rTime(aTotal, 1e9f);
+        std::vector<float> rSeedTime(aTotal, 0.0f);
+        std::vector<float> rImpact(aTotal, 0.0f);
+        std::vector<float> rStrength(aTotal, 0.0f);
+        std::vector<uint8_t> rState(aTotal, 0u);
+
+        for (uint32_t iz = 0u; iz < A; ++iz)
+        {
+            const uint32_t mz = std::min(static_cast<uint32_t>((static_cast<float>(iz) + 0.5f) * M / A), M - 1u);
+            const uint32_t oz = std::min(static_cast<uint32_t>((static_cast<float>(iz) + 0.5f) * N / A), N - 1u);
+            for (uint32_t ix = 0u; ix < A; ++ix)
+            {
+                const uint32_t mx = std::min(static_cast<uint32_t>((static_cast<float>(ix) + 0.5f) * M / A), M - 1u);
+                const uint32_t ox = std::min(static_cast<uint32_t>((static_cast<float>(ix) + 0.5f) * N / A), N - 1u);
+                const size_t aIdx = static_cast<size_t>(iz) * A + ix;
+                const size_t mIdx = static_cast<size_t>(mz) * M + mx;
+                const size_t oIdx = static_cast<size_t>(oz) * N + ox;
+                const float depth = hasSbMaps ? std::max(wh[mIdx] - sb[mIdx], 0.0f) : 20.0f;
+                const float shD = hasSbMaps ? dist[mIdx] : 1000.0f;
+                bool steepObst = false; // FEAT-T45: detect piercing rocks/walls even near beach (dist <= 20)
+                if (hasSbMaps && depth <= 0.08f)
+                {
+                    float maxNbrD = 0.0f;
+                    const int stepM = std::max(1, static_cast<int>(M / A) * 2);
+                    for (int dzM = -stepM; dzM <= stepM; dzM += stepM)
+                    {
+                        for (int dxM = -stepM; dxM <= stepM; dxM += stepM)
+                        {
+                            const uint32_t nmx = static_cast<uint32_t>(std::clamp(static_cast<int>(mx) + dxM, 0, static_cast<int>(M) - 1));
+                            const uint32_t nmz = static_cast<uint32_t>(std::clamp(static_cast<int>(mz) + dzM, 0, static_cast<int>(M) - 1));
+                            const size_t nmIdx = static_cast<size_t>(nmz) * M + nmx;
+                            maxNbrD = std::max(maxNbrD, wh[nmIdx] - sb[nmIdx]);
+                        }
+                    }
+                    steepObst = (shD > 2.0f) || (maxNbrD > 0.65f);
+                }
+                const bool rockObs = (rockMask[oIdx] > 0.25f) || steepObst;
+                if (rockObs)
+                {
+                    isRockObst[aIdx] = 1u;
+                    obstDist[aIdx] = 0.0f;
+                    nearObstX[aIdx] = static_cast<int32_t>(ix);
+                    nearObstZ[aIdx] = static_cast<int32_t>(iz);
+                }
+            }
+        }
+        const float diagD = std::sqrt(adx * adx + adz * adz);
+        auto relaxObstDist = [&](int x, int z, int nx, int nz) {
+            if (nx < 0 || nx >= static_cast<int>(A) || nz < 0 || nz >= static_cast<int>(A))
+                return;
+            const size_t nIdx = static_cast<size_t>(nz) * A + static_cast<size_t>(nx);
+            if (nearObstX[nIdx] < 0)
+                return;
+            const float dxW = (static_cast<float>(x) - static_cast<float>(nearObstX[nIdx])) * adx;
+            const float dzW = (static_cast<float>(z) - static_cast<float>(nearObstZ[nIdx])) * adz;
+            const float d = std::sqrt(dxW * dxW + dzW * dzW);
+            const size_t idx = static_cast<size_t>(z) * A + static_cast<size_t>(x);
+            if (d < obstDist[idx])
+            {
+                obstDist[idx] = d;
+                nearObstX[idx] = nearObstX[nIdx];
+                nearObstZ[idx] = nearObstZ[nIdx];
+            }
+        };
+        for (int z = 0; z < static_cast<int>(A); ++z)
+            for (int x = 0; x < static_cast<int>(A); ++x)
+            {
+                relaxObstDist(x, z, x - 1, z);
+                relaxObstDist(x, z, x, z - 1);
+                relaxObstDist(x, z, x - 1, z - 1);
+                relaxObstDist(x, z, x + 1, z - 1);
+            }
+        for (int z = static_cast<int>(A) - 1; z >= 0; --z)
+            for (int x = static_cast<int>(A) - 1; x >= 0; --x)
+            {
+                relaxObstDist(x, z, x + 1, z);
+                relaxObstDist(x, z, x, z + 1);
+                relaxObstDist(x, z, x + 1, z + 1);
+                relaxObstDist(x, z, x - 1, z + 1);
+            }
+        (void)diagD;
+
+        std::vector<FmmNode> rHeap;
+        rHeap.reserve(A * 4u);
+        std::vector<RdWaterVkState::WaterImpactPoint> ptsOut;
+        ptsOut.reserve(256u);
+        uint32_t edgeCells = 0u;
+        uint32_t impCells = 0u;
+        float maxImp = 0.0f;
+        const float halfCell = 0.5f * std::min(adx, adz);
+        for (uint32_t iz = 0u; iz < A; ++iz)
+        {
+            for (uint32_t ix = 0u; ix < A; ++ix)
+            {
+                const size_t idx = static_cast<size_t>(iz) * A + ix;
+                float nx = 0.0f, nz = 0.0f;
+                if (nearObstX[idx] >= 0 && !isRockObst[idx])
+                {
+                    obstDist[idx] = std::max(obstDist[idx] - halfCell, 0.0f); // FEAT-T45: edge-relative distance
+                    const float dxW = (static_cast<float>(ix) - static_cast<float>(nearObstX[idx])) * adx;
+                    const float dzW = (static_cast<float>(iz) - static_cast<float>(nearObstZ[idx])) * adz;
+                    const float dLen = std::sqrt(dxW * dxW + dzW * dzW);
+                    if (dLen > 1e-4f)
+                    {
+                        nx = dxW / dLen;
+                        nz = dzW / dLen;
+                        const float imp = std::clamp(-(aDirX[idx] * nx + aDirZ[idx] * nz), 0.0f, 1.0f);
+                        rImpact[idx] = imp;
+                    }
+                }
+                if (aBlocked[idx])
+                    continue;
+                bool adjRock = false;
+                if (ix > 0u && isRockObst[idx - 1u]) adjRock = true;
+                if (ix + 1u < A && isRockObst[idx + 1u]) adjRock = true;
+                if (iz > 0u && isRockObst[idx - A]) adjRock = true;
+                if (iz + 1u < A && isRockObst[idx + A]) adjRock = true;
+                if (adjRock)
+                {
+                    ++edgeCells;
+                    maxImp = std::max(maxImp, rImpact[idx]);
+                    if (rImpact[idx] > 0.3f)
+                        ++impCells;
+                    if (rImpact[idx] > 0.08f)
+                    {
+                        rTime[idx] = aTime[idx];
+                        rSeedTime[idx] = aTime[idx];
+                        rState[idx] = 2u;
+                        rHeap.push_back(FmmNode{rTime[idx], static_cast<uint32_t>(idx)});
+                    }
+                    if (rImpact[idx] > 0.25f && ptsOut.size() < 256u) // FEAT-T45: collect up to 256 facing impact points
+                    {
+                        const float wxPos = minX + (static_cast<float>(ix) + 0.5f) * adx;
+                        const float wzPos = minZ + (static_cast<float>(iz) + 0.5f) * adz;
+                        bool tooClose = false;
+                        for (const auto &ep : ptsOut)
+                        {
+                            const float ddx = ep.x - wxPos, ddz = ep.z - wzPos;
+                            if (ddx * ddx + ddz * ddz < 144.0f) { tooClose = true; break; }
+                        }
+                        if (!tooClose)
+                        {
+                            const uint32_t mz = std::min(static_cast<uint32_t>((static_cast<float>(iz) + 0.5f) * M / A), M - 1u);
+                            const uint32_t mx = std::min(static_cast<uint32_t>((static_cast<float>(ix) + 0.5f) * M / A), M - 1u);
+                            const float wy = hasSbMaps ? wh[static_cast<size_t>(mz) * M + mx] : 0.0f;
+                            ptsOut.push_back(RdWaterVkState::WaterImpactPoint{wxPos, wzPos, nx, nz, aTime[idx], rImpact[idx], wy});
+                        }
+                    }
+                }
+            }
+        }
+        ps2xSafeLog("[water] reflect map: edge cells=%u impact>0.3 cells=%u maxImpact=%.2f\n",
+                    edgeCells, impCells, maxImp); // FEAT-T45
+        std::make_heap(rHeap.begin(), rHeap.end(), std::greater<FmmNode>{});
+        auto solveReflEikonal = [&](uint32_t ix, uint32_t iz, float &outSeed, float &outImp) -> float {
+            const size_t idx = static_cast<size_t>(iz) * A + ix;
+            float tx = 1e9f, tz = 1e9f;
+            float sx = 0.0f, sz = 0.0f, ixImp = 0.0f, izImp = 0.0f;
+            if (ix > 0u && rState[idx - 1u] == 2u && rTime[idx - 1u] < tx) { tx = rTime[idx - 1u]; sx = rSeedTime[idx - 1u]; ixImp = rImpact[idx - 1u]; }
+            if (ix + 1u < A && rState[idx + 1u] == 2u && rTime[idx + 1u] < tx) { tx = rTime[idx + 1u]; sx = rSeedTime[idx + 1u]; ixImp = rImpact[idx + 1u]; }
+            if (iz > 0u && rState[idx - A] == 2u && rTime[idx - A] < tz) { tz = rTime[idx - A]; sz = rSeedTime[idx - A]; izImp = rImpact[idx - A]; }
+            if (iz + 1u < A && rState[idx + A] == 2u && rTime[idx + A] < tz) { tz = rTime[idx + A]; sz = rSeedTime[idx + A]; izImp = rImpact[idx + A]; }
+            if (tx <= tz) { outSeed = sx; outImp = ixImp; }
+            else { outSeed = sz; outImp = izImp; }
+            const float sInv = 1.0f / aSpeed[idx];
+            if (tx > 1e8f && tz > 1e8f) return 1e9f;
+            if (tx > 1e8f) return tz + adz * sInv;
+            if (tz > 1e8f) return tx + adx * sInv;
+            const float invDx2 = 1.0f / (adx * adx);
+            const float invDz2 = 1.0f / (adz * adz);
+            const float qa = invDx2 + invDz2;
+            const float qb = -2.0f * (tx * invDx2 + tz * invDz2);
+            const float qc = tx * tx * invDx2 + tz * tz * invDz2 - sInv * sInv;
+            const float disc = qb * qb - 4.0f * qa * qc;
+            if (disc >= 0.0f)
+                return (-qb + std::sqrt(disc)) / (2.0f * qa);
+            return std::min(tx + adx * sInv, tz + adz * sInv);
+        };
+        while (!rHeap.empty())
+        {
+            std::pop_heap(rHeap.begin(), rHeap.end(), std::greater<FmmNode>{});
+            const FmmNode cur = rHeap.back();
+            rHeap.pop_back();
+            if (cur.t > rTime[cur.idx] + 1e-5f)
+                continue;
+            rState[cur.idx] = 2u;
+            if (obstDist[cur.idx] > 92.0f)
+                continue;
+            const uint32_t cx = cur.idx % A;
+            const uint32_t cz = cur.idx / A;
+            const int dxs[4] = {-1, 1, 0, 0};
+            const int dzs[4] = {0, 0, -1, 1};
+            for (int k = 0; k < 4; ++k)
+            {
+                const int nx = static_cast<int>(cx) + dxs[k];
+                const int nz = static_cast<int>(cz) + dzs[k];
+                if (nx < 0 || nx >= static_cast<int>(A) || nz < 0 || nz >= static_cast<int>(A))
+                    continue;
+                const uint32_t nIdx = static_cast<uint32_t>(nz) * A + static_cast<uint32_t>(nx);
+                if (aBlocked[nIdx] || rState[nIdx] == 2u || obstDist[nIdx] > 92.0f)
+                    continue;
+                float nSeed = 0.0f, nImp = 0.0f;
+                const float tNew = solveReflEikonal(static_cast<uint32_t>(nx), static_cast<uint32_t>(nz), nSeed, nImp);
+                if (tNew < rTime[nIdx])
+                {
+                    rTime[nIdx] = tNew;
+                    rSeedTime[nIdx] = nSeed;
+                    rImpact[nIdx] = std::max(rImpact[nIdx], nImp);
+                    rState[nIdx] = 1u;
+                    rHeap.push_back(FmmNode{tNew, nIdx});
+                    std::push_heap(rHeap.begin(), rHeap.end(), std::greater<FmmNode>{});
+                }
+            }
+        }
+        for (size_t i = 0u; i < aTotal; ++i)
+        {
+            if (rTime[i] > 1e8f)
+            {
+                rTime[i] = aTime[i];
+                rStrength[i] = 0.0f;
+            }
+            else
+            {
+                const float d = obstDist[i];
+                const float rangeT = std::clamp((d - 55.0f) / 33.0f, 0.0f, 1.0f);
+                const float rangeFade = 1.0f - rangeT * rangeT * (3.0f - 2.0f * rangeT);
+                rStrength[i] = std::clamp(rImpact[i] * 0.78f * std::exp(-d / 38.0f) * rangeFade, 0.0f, 1.0f);
+            }
+        }
+        smoothField(rTime, 2);
+        smoothField(rImpact, 2);
+        smoothField(rStrength, 2);
+
         const uint32_t backIdx = 1u - s_obst.frontIdx.load(std::memory_order_acquire);
         {
             std::lock_guard<std::mutex> blkLk(s_obst.bufMtx[backIdx]);
@@ -2210,13 +2471,21 @@ void obstWorkerLoop()
                 s_obst.bufs[backIdx].assign(total * 4u, 0u);
             if (s_obst.arrivalBufs[backIdx].size() != aTotal * 4u)
                 s_obst.arrivalBufs[backIdx].assign(aTotal * 4u, 0u);
+            if (s_obst.reflectBufs[backIdx].size() != aTotal * 4u)
+                s_obst.reflectBufs[backIdx].assign(aTotal * 4u, 0u);
+            s_obst.impactPts[backIdx] = std::move(ptsOut);
             uint16_t *arrDst = s_obst.arrivalBufs[backIdx].data();
+            uint16_t *reflDst = s_obst.reflectBufs[backIdx].data();
             for (size_t i = 0u; i < aTotal; ++i)
             {
                 arrDst[i * 4u + 0u] = floatToHalfBits(aTime[i]);
                 arrDst[i * 4u + 1u] = floatToHalfBits(aDirX[i]);
                 arrDst[i * 4u + 2u] = floatToHalfBits(aDirZ[i]);
                 arrDst[i * 4u + 3u] = floatToHalfBits(aShelter[i]);
+                reflDst[i * 4u + 0u] = floatToHalfBits(rTime[i]);
+                reflDst[i * 4u + 1u] = floatToHalfBits(std::clamp(obstDist[i], 0.0f, 120.0f));
+                reflDst[i * 4u + 2u] = floatToHalfBits(std::clamp(rImpact[i], 0.0f, 1.0f));
+                reflDst[i * 4u + 3u] = floatToHalfBits(std::clamp(rStrength[i], 0.0f, 1.0f));
             }
             uint16_t *dst = s_obst.bufs[backIdx].data();
             for (int iz = 0; iz < static_cast<int>(N); ++iz)
@@ -2258,6 +2527,7 @@ void obstEnsureAndUpload(const RdEnhanceSettings &s)
                 std::lock_guard<std::mutex> blk(s_obst.bufMtx[bi]);
                 s_obst.bufs[bi].assign(static_cast<size_t>(RdWaterVkState::kObstSize) * RdWaterVkState::kObstSize * 4u, 0u);
                 s_obst.arrivalBufs[bi].assign(static_cast<size_t>(RdWaterVkState::kArrivalSize) * RdWaterVkState::kArrivalSize * 4u, 0u);
+                s_obst.reflectBufs[bi].assign(static_cast<size_t>(RdWaterVkState::kArrivalSize) * RdWaterVkState::kArrivalSize * 4u, 0u);
             }
             s_obst.stop = false;
             s_obst.started = true;
@@ -2310,8 +2580,14 @@ void obstEnsureAndUpload(const RdEnhanceSettings &s)
         const auto &arrSrc = s_obst.arrivalBufs[fi];
         if (s_water.arrivalStaging.mapped && !arrSrc.empty())
             std::memcpy(s_water.arrivalStaging.mapped, arrSrc.data(), arrSrc.size() * sizeof(uint16_t));
+        const auto &reflSrc = s_obst.reflectBufs[fi];
+        if (s_water.reflectStaging.mapped && !reflSrc.empty())
+            std::memcpy(s_water.reflectStaging.mapped, reflSrc.data(), reflSrc.size() * sizeof(uint16_t));
+        if (s_water.impactPts.capacity() < 256u)
+            s_water.impactPts.reserve(256u);
+        s_water.impactPts.assign(s_obst.impactPts[fi].begin(), s_obst.impactPts[fi].end());
     }
-    if (!s_water.obstInit || !s_water.arrivalInit)
+    if (!s_water.obstInit || !s_water.arrivalInit || !s_water.reflectInit)
         upload = true;
     if (!upload)
         return;
@@ -2348,6 +2624,24 @@ void obstEnsureAndUpload(const RdEnhanceSettings &s)
                      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
                      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         s_water.arrivalInit = true;
+    }
+    if (s_water.reflectImg != VK_NULL_HANDLE && s_water.reflectStaging.buffer != VK_NULL_HANDLE) // FEAT-T44
+    {
+        imageBarrier(s_vk.cmd, s_water.reflectImg, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                     s_water.reflectInit ? VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT : VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+                     VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                     s_water.reflectInit ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED,
+                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        VkBufferImageCopy rReg{};
+        rReg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        rReg.imageExtent = {RdWaterVkState::kArrivalSize, RdWaterVkState::kArrivalSize, 1u};
+        vkCmdCopyBufferToImage(s_vk.cmd, s_water.reflectStaging.buffer, s_water.reflectImg,
+                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &rReg);
+        imageBarrier(s_vk.cmd, s_water.reflectImg, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                     VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                     VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        s_water.reflectInit = true;
     }
 }
 
@@ -2407,7 +2701,7 @@ bool waterEnsureSurfacePass(bool useMsaa) // FEAT-WATER2
     const VkDescriptorSetLayoutBinding foamB[2] = {
         {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
         {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
-    const VkDescriptorSetLayoutBinding surfB[18] = {
+    const VkDescriptorSetLayoutBinding surfB[19] = {
         {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}, // FEAT-T34
         {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
         {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
@@ -2425,7 +2719,8 @@ bool waterEnsureSurfacePass(bool useMsaa) // FEAT-WATER2
         {14, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}, // FEAT-T30 FEAT-T34 uObstEnergy
         {15, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}, // FEAT-T35 uDetailNorm
         {16, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}, // FEAT-T35 uFoamTex
-        {17, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}}; // FEAT-T43 uArrivalMap
+        {17, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}, // FEAT-T43 uArrivalMap
+        {18, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}}; // FEAT-T44 uReflectMap
 
     auto makeLayout = [&](const VkDescriptorSetLayoutBinding *b, uint32_t count,
                           VkDescriptorSetLayout &sl, VkPipelineLayout &pl) {
@@ -2441,12 +2736,12 @@ bool waterEnsureSurfacePass(bool useMsaa) // FEAT-WATER2
     };
     if (!makeLayout(dcopyB, 1u, s_water.dcopySetLayout, s_water.dcopyPipeLayout) ||
         !makeLayout(foamB, 2u, s_water.foamSetLayout, s_water.foamPipeLayout) ||
-        !makeLayout(surfB, 18u, s_water.surfSetLayout, s_water.surfPipeLayout))
+        !makeLayout(surfB, 19u, s_water.surfSetLayout, s_water.surfPipeLayout))
         return failInit("surf descriptor/pipeline layouts");
 
     const VkDescriptorPoolSize poolSizes[2] = {
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2u * s_vk.framesInFlight},
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 19u * s_vk.framesInFlight}};
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 20u * s_vk.framesInFlight}};
     VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     dpci.maxSets = 3u * s_vk.framesInFlight;
     dpci.poolSizeCount = 2;
@@ -2536,58 +2831,59 @@ bool waterEnsureSurfacePass(bool useMsaa) // FEAT-WATER2
     if (!ok)
         return failInit("surf pipelines");
 
-    { // FEAT-T34: build 3 quality levels of camera-centred polar water mesh (outermost-to-innermost index order)
-        constexpr uint32_t kAng[3] = {120u, 160u, 200u};
-        constexpr uint32_t kRad[3] = {96u, 128u, 160u};
-        constexpr float kTwoPi = 6.28318530717958647692f;
+    { // FEAT-T46 FEAT-T48: standard nested clipmap (all levels have half-width H cells; L0 [-H,+H]^2, L>=1 ring minus [-h,+h)^2, h=H/2-2)
+        constexpr uint32_t kHalf[3] = {32u, 40u, 48u};
+        constexpr uint32_t kLevels = 9u; // 9 levels reach 96 * 256 = 24576 > 14000 units
         for (int q = 0; q < 3; ++q)
         {
-            const uint32_t A = kAng[q];
-            const uint32_t R = kRad[q];
+            const uint32_t H = kHalf[q];
+            const uint32_t W = H * 2u + 1u;
+            const int32_t sH = static_cast<int32_t>(H);
+            const int32_t hole = static_cast<int32_t>(H / 2u) - 2;
             std::vector<float> verts;
-            verts.reserve(static_cast<size_t>(A) * R * 3u);
-            float rPrev = 0.0f;
-            for (uint32_t j = 0u; j < R; ++j)
-            {
-                const float r = (j == 0u) ? 0.0f : (2.0f * std::pow(7000.0f, static_cast<float>(j - 1u) / static_cast<float>(R - 2u)));
-                const float dr = (j == 0u) ? 2.0f : std::max(r - rPrev, 2.0f);
-                const float dAng = kTwoPi * r / static_cast<float>(A); // FEAT-T38: include angular vertex spacing
-                const float spacing = std::max(dr, dAng);
-                rPrev = r;
-                for (uint32_t i = 0u; i < A; ++i)
-                {
-                    const float th = kTwoPi * static_cast<float>(i) / static_cast<float>(A);
-                    verts.push_back(std::cos(th) * r);
-                    verts.push_back(std::sin(th) * r);
-                    verts.push_back(spacing);
-                }
-            }
             std::vector<uint32_t> indices;
-            indices.reserve(static_cast<size_t>(R - 1u) * A * 6u);
-            for (int j = static_cast<int>(R) - 2; j >= 0; --j) // outermost to innermost (painter's order)
+            verts.reserve(static_cast<size_t>(kLevels) * W * W * 3u);
+            indices.reserve(static_cast<size_t>(kLevels) * (H * 2u) * (H * 2u) * 6u);
+
+            for (uint32_t lvl = 0u; lvl < kLevels; ++lvl)
             {
-                const uint32_t row0 = static_cast<uint32_t>(j) * A;
-                const uint32_t row1 = static_cast<uint32_t>(j + 1) * A;
-                for (uint32_t i = 0u; i < A; ++i)
+                const uint32_t baseV = static_cast<uint32_t>(verts.size() / 3u);
+                for (int32_t gz = -sH; gz <= sH; ++gz)
                 {
-                    const uint32_t iNext = (i + 1u < A) ? (i + 1u) : 0u;
-                    const uint32_t v00 = row0 + i;
-                    const uint32_t v10 = row0 + iNext;
-                    const uint32_t v01 = row1 + i;
-                    const uint32_t v11 = row1 + iNext;
-                    indices.push_back(v00); indices.push_back(v01); indices.push_back(v11);
-                    indices.push_back(v00); indices.push_back(v11); indices.push_back(v10);
+                    for (int32_t gx = -sH; gx <= sH; ++gx)
+                    {
+                        verts.push_back(static_cast<float>(gx));
+                        verts.push_back(static_cast<float>(gz));
+                        verts.push_back(static_cast<float>(lvl));
+                    }
+                }
+                for (int32_t gz = -sH; gz < sH; ++gz)
+                {
+                    const uint32_t z = static_cast<uint32_t>(gz + sH);
+                    for (int32_t gx = -sH; gx < sH; ++gx)
+                    {
+                        if (lvl > 0u && gx >= -hole && gx < hole && gz >= -hole && gz < hole)
+                            continue;
+                        const uint32_t x = static_cast<uint32_t>(gx + sH);
+                        const uint32_t v00 = baseV + z * W + x;
+                        const uint32_t v10 = v00 + 1u;
+                        const uint32_t v01 = v00 + W;
+                        const uint32_t v11 = v01 + 1u;
+                        indices.push_back(v00); indices.push_back(v01); indices.push_back(v11);
+                        indices.push_back(v00); indices.push_back(v11); indices.push_back(v10);
+                    }
                 }
             }
+
             const VkDeviceSize vbBytes = verts.size() * sizeof(float);
             const VkDeviceSize ibBytes = indices.size() * sizeof(uint32_t);
-            if (!createHostBuffer(vbBytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, s_water.polarVbo[q]) ||
-                !createHostBuffer(ibBytes, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, s_water.polarIbo[q]) ||
-                !s_water.polarVbo[q].mapped || !s_water.polarIbo[q].mapped)
-                return failInit("polar water mesh buffers");
-            std::memcpy(s_water.polarVbo[q].mapped, verts.data(), static_cast<size_t>(vbBytes));
-            std::memcpy(s_water.polarIbo[q].mapped, indices.data(), static_cast<size_t>(ibBytes));
-            s_water.polarIndexCount[q] = static_cast<uint32_t>(indices.size());
+            if (!createHostBuffer(vbBytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, s_water.clipVbo[q]) ||
+                !createHostBuffer(ibBytes, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, s_water.clipIbo[q]) ||
+                !s_water.clipVbo[q].mapped || !s_water.clipIbo[q].mapped)
+                return failInit("clipmap water mesh buffers");
+            std::memcpy(s_water.clipVbo[q].mapped, verts.data(), static_cast<size_t>(vbBytes));
+            std::memcpy(s_water.clipIbo[q].mapped, indices.data(), static_cast<size_t>(ibBytes));
+            s_water.clipIndexCount[q] = static_cast<uint32_t>(indices.size());
         }
     }
 
@@ -2667,6 +2963,15 @@ bool waterEnsureSurfacePass(bool useMsaa) // FEAT-WATER2
             return failInit("arrival texture/staging");
         std::memset(s_water.arrivalStaging.mapped, 0, static_cast<size_t>(arrBytes));
         s_water.arrivalInit = false;
+        if (!createImageAndView(RdWaterVkState::kArrivalSize, RdWaterVkState::kArrivalSize,
+                                VK_FORMAT_R16G16B16A16_SFLOAT, VK_SAMPLE_COUNT_1_BIT,
+                                VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                                VK_IMAGE_ASPECT_COLOR_BIT, s_water.reflectImg, s_water.reflectMem, s_water.reflectView) ||
+            !createHostBuffer(arrBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, s_water.reflectStaging) ||
+            !s_water.reflectStaging.mapped || s_water.reflectStaging.buffer == VK_NULL_HANDLE)
+            return failInit("reflect arrival texture/staging"); // FEAT-T44
+        std::memset(s_water.reflectStaging.mapped, 0, static_cast<size_t>(arrBytes));
+        s_water.reflectInit = false;
     }
     { // FEAT-T19: instanced splash droplet billboards
         const VkDescriptorSetLayoutBinding sb{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr};
@@ -3962,11 +4267,17 @@ void waterDraw(const RdEnhanceFrame &frame, bool useMsaa) // FEAT-WATER2
     su.waterParam11[0] = std::clamp(settings.water.spread, 0.0f, 2.0f); // FEAT-T37
     su.waterParam11[1] = std::clamp(settings.water.groups, 0.0f, 2.0f); // FEAT-T37
     su.waterParam11[2] = static_cast<float>(ps2xWaterDebugMask() & 0x1FFFFu); // FEAT-T39
-    su.waterParam11[3] = static_cast<float>(std::clamp(ps2xWaterDebugShowMode(), 0, 8)); // FEAT-T39 FEAT-T43
+    su.waterParam11[3] = static_cast<float>(std::clamp(ps2xWaterDebugShowMode(), 0, 10)); // FEAT-T39 FEAT-T43 FEAT-T44 FEAT-T45
     su.waterParam12[0] = std::clamp(settings.water.twotone, 0.0f, 1.0f); // FEAT-T40
     su.waterParam12[1] = std::clamp(settings.water.shorespeed, 0.0f, 3.0f); // FEAT-T43
     su.waterParam12[2] = static_cast<float>(std::clamp(settings.water.mode, 0, 1)); // FEAT-T43
-    su.waterParam12[3] = 0.0f;
+    su.waterParam12[3] = std::clamp(settings.water.crash, 0.0f, 2.0f); // FEAT-T44
+    su.waterParam13[0] = std::clamp(settings.water.reflectwave, 0.0f, 2.0f); // FEAT-T44
+    su.waterParam13[1] = std::clamp(settings.water.backwash, 0.0f, 1.0f); // FEAT-T44
+    constexpr float kClipKRing[3] = {32.0f, 40.0f, 48.0f}; // FEAT-T46 FEAT-T48: H per quality
+    constexpr float kClipS0[3] = {96.0f / 32.0f, 96.0f / 40.0f, 96.0f / 48.0f};
+    su.waterParam13[2] = kClipS0[waterQuality];
+    su.waterParam13[3] = kClipKRing[waterQuality];
     std::memcpy(s_water.lastWorldFromNdc, su.worldFromNdc, sizeof(su.worldFromNdc)); // FEAT-T30
     std::memcpy(s_water.lastClipFromWorld, su.clipFromWorld, sizeof(su.clipFromWorld));
     std::memcpy(s_water.lastViewport, su.viewport, sizeof(su.viewport));
@@ -4094,6 +4405,66 @@ void waterDraw(const RdEnhanceFrame &frame, bool useMsaa) // FEAT-WATER2
             s_water.wasNearWater = nearWater;
             s_water.hasPrevChar = true;
         }
+        const float crashAmt = std::clamp(settings.water.crash, 0.0f, 2.0f); // FEAT-T45: crash spray at facing obstacle edges
+        if (settings.water.on && settings.water.mode == 0 && crashAmt > 0.01f && !s_water.impactPts.empty())
+        {
+            if (s_water.splashPool.capacity() < RdWaterVkState::kMaxSplash)
+                s_water.splashPool.reserve(RdWaterVkState::kMaxSplash);
+            const float rhythm = std::max(settings.water.rhythm, 0.5f);
+            const float shoreSpd = std::max(settings.water.shorespeed, 0.05f);
+            const float tScaled = timeSec * shoreSpd;
+            const float camX = su.camPos[0], camZ = su.camPos[2];
+            const size_t nPts = std::min(s_water.impactPts.size(), static_cast<size_t>(256u));
+            static uint32_t s_crashRng = 0x9E3779B9u;
+            auto nextCrashRand = [&]() -> float {
+                s_crashRng = s_crashRng * 1664525u + 1013904223u;
+                return static_cast<float>(s_crashRng & 0xFFFFu) / 65535.0f;
+            };
+            for (size_t pi = 0u; pi < nPts; ++pi)
+            {
+                const auto &pt = s_water.impactPts[pi];
+                const float ph = (tScaled - pt.arrival) / rhythm;
+                const float u = ph - std::floor(ph);
+                const float prevU = s_water.impactLastPhase[pi];
+                s_water.impactLastPhase[pi] = u;
+                const float dxC = pt.x - camX, dzC = pt.z - camZ;
+                if (dxC * dxC + dzC * dzC > 600.0f * 600.0f)
+                    continue;
+                const bool crossed = (prevU < 0.68f && u >= 0.68f) || (u < prevU && (u >= 0.68f || prevU < 0.68f));
+                if (!crossed)
+                    continue;
+                if (charIdx < 0 && s_water.hasRippleOrigin &&
+                    pt.x > s_water.rippleOriginX + 4.0f && pt.x < s_water.rippleOriginX + 252.0f &&
+                    pt.z > s_water.rippleOriginZ + 4.0f && pt.z < s_water.rippleOriginZ + 252.0f)
+                {
+                    cx = pt.x; cy = pt.y; cz = pt.z;
+                    nearWater = true;
+                    impulse = std::max(impulse, 0.85f * pt.impact * crashAmt);
+                }
+                const int count = 20 + static_cast<int>(40.0f * pt.impact * std::min(crashAmt, 1.5f) / 1.5f);
+                const float tx = -pt.nz, tz = pt.nx;
+                for (int sp = 0; sp < count && s_water.splashPool.size() < RdWaterVkState::kMaxSplash; ++sp)
+                {
+                    RdWaterVkState::SplashParticle p{};
+                    const float along = (nextCrashRand() - 0.5f) * 10.0f;
+                    const float back = nextCrashRand() * 2.5f;
+                    p.pos[0] = pt.x + tx * along + pt.nx * back;
+                    p.pos[1] = pt.y + 0.4f + nextCrashRand() * 0.8f;
+                    p.pos[2] = pt.z + tz * along + pt.nz * back;
+                    const float targetH = (4.0f + nextCrashRand() * 6.0f) * crashAmt * (0.55f + 0.45f * pt.impact);
+                    const float vy = std::sqrt(std::max(2.0f * 360.0f * targetH, 100.0f));
+                    const float outSpd = (12.0f + nextCrashRand() * 22.0f) * (0.6f + 0.4f * crashAmt);
+                    const float jitter = (nextCrashRand() - 0.5f) * 14.0f;
+                    p.vel[0] = pt.nx * outSpd + tx * jitter;
+                    p.vel[1] = vy;
+                    p.vel[2] = pt.nz * outSpd + tz * jitter;
+                    p.age = 0.0f;
+                    p.maxAge = 0.60f + nextCrashRand() * 0.40f;
+                    p.size = 0.25f + nextCrashRand() * 0.38f;
+                    s_water.splashPool.push_back(p);
+                }
+            }
+        }
         constexpr float kRipWin = 256.0f;
         constexpr float kRipTexel = kRipWin / static_cast<float>(RdWaterVkState::kRippleSize); // 0.25
         if (!s_water.hasRippleOrigin && charIdx >= 0)
@@ -4192,7 +4563,7 @@ void waterDraw(const RdEnhanceFrame &frame, bool useMsaa) // FEAT-WATER2
         s_water.oceanView[2] == VK_NULL_HANDLE || s_water.coastTravelView == VK_NULL_HANDLE ||
         s_water.obstView == VK_NULL_HANDLE || s_water.obstSampler == VK_NULL_HANDLE ||
         s_water.detailView == VK_NULL_HANDLE || s_water.foamTexView == VK_NULL_HANDLE ||
-        s_water.arrivalView == VK_NULL_HANDLE) // FEAT-T26 FEAT-T30 FEAT-T35 FEAT-T43
+        s_water.arrivalView == VK_NULL_HANDLE || s_water.reflectView == VK_NULL_HANDLE) // FEAT-T26 FEAT-T30 FEAT-T35 FEAT-T43 FEAT-T44
         return;
 
     const bool anisoDevEnabled = ps2xSdlVkSamplerAnisotropy(); // FEAT-WATER4c
@@ -4242,7 +4613,8 @@ void waterDraw(const RdEnhanceFrame &frame, bool useMsaa) // FEAT-WATER2
     const VkDescriptorImageInfo dtImg{sparkleSampler, s_water.detailView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}; // FEAT-T35
     const VkDescriptorImageInfo ftImg{sparkleSampler, s_water.foamTexView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}; // FEAT-T35
     const VkDescriptorImageInfo arrImg{linear, s_water.arrivalView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}; // FEAT-T43
-    VkWriteDescriptorSet sw[18]{};
+    const VkDescriptorImageInfo reflMapImg{linear, s_water.reflectView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}; // FEAT-T44
+    VkWriteDescriptorSet sw[19]{};
     sw[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s_water.surfSets[s_vk.curFrame], 0, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &surfUboInfo, nullptr};
     sw[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s_water.surfSets[s_vk.curFrame], 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &scColImg, nullptr, nullptr};
     sw[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s_water.surfSets[s_vk.curFrame], 2, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &scDepImg, nullptr, nullptr};
@@ -4261,7 +4633,8 @@ void waterDraw(const RdEnhanceFrame &frame, bool useMsaa) // FEAT-WATER2
     sw[15] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s_water.surfSets[s_vk.curFrame], 15, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &dtImg, nullptr, nullptr};
     sw[16] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s_water.surfSets[s_vk.curFrame], 16, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ftImg, nullptr, nullptr};
     sw[17] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s_water.surfSets[s_vk.curFrame], 17, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &arrImg, nullptr, nullptr};
-    vkUpdateDescriptorSets(s_vk.device, 18, sw, 0, nullptr);
+    sw[18] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s_water.surfSets[s_vk.curFrame], 18, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &reflMapImg, nullptr, nullptr};
+    vkUpdateDescriptorSets(s_vk.device, 19, sw, 0, nullptr);
 
     enhColorToAttachment(srcImage, srcLayout);
     enhAttachmentBarrier();
@@ -4303,18 +4676,18 @@ void waterDraw(const RdEnhanceFrame &frame, bool useMsaa) // FEAT-WATER2
     ri.pDepthAttachment = &depthAtt;
 
     vkCmdBeginRendering(s_vk.cmd, &ri);
-    if (s_water.polarVbo[waterQuality].buffer != VK_NULL_HANDLE &&
-        s_water.polarIbo[waterQuality].buffer != VK_NULL_HANDLE &&
-        s_water.polarIndexCount[waterQuality] > 0u) // FEAT-T34
+    if (s_water.clipVbo[waterQuality].buffer != VK_NULL_HANDLE &&
+        s_water.clipIbo[waterQuality].buffer != VK_NULL_HANDLE &&
+        s_water.clipIndexCount[waterQuality] > 0u) // FEAT-T46
     {
         vkCmdBindPipeline(s_vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_water.surfPipeline);
         vkCmdBindDescriptorSets(s_vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_water.surfPipeLayout, 0, 1,
                                 &s_water.surfSets[s_vk.curFrame], 0, nullptr);
         enhSetFullViewport();
         const VkDeviceSize vbOff = 0u;
-        vkCmdBindVertexBuffers(s_vk.cmd, 0u, 1u, &s_water.polarVbo[waterQuality].buffer, &vbOff);
-        vkCmdBindIndexBuffer(s_vk.cmd, s_water.polarIbo[waterQuality].buffer, 0u, VK_INDEX_TYPE_UINT32);
-        vkCmdDrawIndexed(s_vk.cmd, s_water.polarIndexCount[waterQuality], 1u, 0u, 0, 0u);
+        vkCmdBindVertexBuffers(s_vk.cmd, 0u, 1u, &s_water.clipVbo[waterQuality].buffer, &vbOff);
+        vkCmdBindIndexBuffer(s_vk.cmd, s_water.clipIbo[waterQuality].buffer, 0u, VK_INDEX_TYPE_UINT32);
+        vkCmdDrawIndexed(s_vk.cmd, s_water.clipIndexCount[waterQuality], 1u, 0u, 0, 0u);
     }
 
     if (hasSplash) // FEAT-T19 FEAT-T38: draw splash droplets in second pass against scene depth
