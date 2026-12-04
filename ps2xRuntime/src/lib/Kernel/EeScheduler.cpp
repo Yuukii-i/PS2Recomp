@@ -844,12 +844,12 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
     }
 
     // PERF-KM: apply the cycle accounting (EE timers, IOP, deadline/time-slice checks) in steps of >= kBatch cycles instead of at every checkpoint
-    // (~4.5M calls/s). Total emulated cycles are unchanged; timers, deadlines and preemption fire up to kBatch cycles (~1 us at 256) late.
+    // (~4.5M calls/s). Total emulated cycles are unchanged; timers, deadlines and preemption fire up to kBatch cycles (~3.5 us at 1024) late.
     // A pending cross-thread event or stop request still takes the normal path immediately. PS2X_CKPT_BATCH=<cycles> overrides (0 = old behaviour).
     static const uint32_t kCkptBatch = []() -> uint32_t
     {
         const char *e = std::getenv("PS2X_CKPT_BATCH");
-        return e ? static_cast<uint32_t>(std::strtoul(e, nullptr, 10)) : 256u;
+        return e ? static_cast<uint32_t>(std::strtoul(e, nullptr, 10)) : 1024u;
     }();
     if (kCkptBatch > cycles) [[likely]]
     {

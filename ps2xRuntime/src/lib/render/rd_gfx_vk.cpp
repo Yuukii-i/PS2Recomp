@@ -34,6 +34,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream> // FEAT-T15
+#include <memory>
 #include <sstream> // FEAT-T32
 #include <mutex> // FEAT-LIGHT1
 #include <thread> // FEAT-WATER3e
@@ -280,7 +281,8 @@ struct BufferCopy
 struct PendingBufferWrite
 {
     int offset = 0;
-    std::vector<uint8_t> data;
+    int size = 0;
+    std::shared_ptr<const uint8_t[]> data;
 };
 
 struct GpuBuffer
@@ -2076,13 +2078,25 @@ void updateDynBuffer(HandleTable<GpuBuffer> &table, uint32_t id, const void *dat
         std::memcpy(static_cast<uint8_t *>(buf.copies[cur].mapped) + offsetBytes, data, static_cast<size_t>(sizeBytes));
     }
 
-    PendingBufferWrite w;
-    w.offset = offsetBytes;
-    w.data.assign(static_cast<const uint8_t *>(data), static_cast<const uint8_t *>(data) + sizeBytes);
+    if (s_vk.framesInFlight <= 1)
+        return;
+
+    auto shared = std::make_shared_for_overwrite<uint8_t[]>(static_cast<size_t>(sizeBytes));
+    std::memcpy(shared.get(), data, static_cast<size_t>(sizeBytes));
+    PendingBufferWrite w{offsetBytes, sizeBytes, std::move(shared)};
+    const int newEnd = offsetBytes + sizeBytes;
     for (uint32_t i = 0; i < s_vk.framesInFlight; ++i)
     {
-        if (i != cur)
-            buf.pending[i].push_back(w);
+        if (i == cur)
+            continue;
+        auto &list = buf.pending[i];
+        const auto tailBegin = list.size() > 8 ? list.end() - 8 : list.begin();
+        list.erase(std::remove_if(tailBegin, list.end(),
+                                  [offsetBytes, newEnd](const PendingBufferWrite &pw) {
+                                      return pw.offset >= offsetBytes && (pw.offset + pw.size) <= newEnd;
+                                  }),
+                   list.end());
+        list.push_back(w);
     }
 }
 
@@ -2254,7 +2268,7 @@ void applyPendingBufferWrites(uint32_t frameIdx)
             uint8_t *dst = static_cast<uint8_t *>(buf.copies[frameIdx].mapped);
             for (const auto &pw : buf.pending[frameIdx])
             {
-                std::memcpy(dst + pw.offset, pw.data.data(), pw.data.size());
+                std::memcpy(dst + pw.offset, pw.data.get(), static_cast<size_t>(pw.size));
             }
             buf.pending[frameIdx].clear();
         }

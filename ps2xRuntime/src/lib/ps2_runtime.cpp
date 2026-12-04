@@ -4594,6 +4594,7 @@ namespace
     {
         std::string name;
         void (*handler)(uint8_t*, R5900Context*, PS2Runtime*);
+        bool traceNewline = false;
     };
 
     static std::unordered_map<uint32_t, BoundConfigStub> s_boundConfigStubs;
@@ -4621,47 +4622,17 @@ namespace
         auto it = s_boundConfigStubs.find(pc);
         if (it != s_boundConfigStubs.end())
         {
-            static int s_tracePrintf = -1;
-            if (s_tracePrintf == -1)
-            {
+            static const bool s_tracePrintf = []() {
                 const char *env = std::getenv("PS2X_TRACE_PRINTF");
-                s_tracePrintf = (env && (std::strcmp(env, "1") == 0 || std::strcmp(env, "true") == 0)) ? 1 : 0;
-            }
+                return env && (std::strcmp(env, "1") == 0 || std::strcmp(env, "true") == 0);
+            }();
 
-            if (s_tracePrintf == 0 && (it->second.name == "vfprintf" || it->second.name == "_vfprintf_r"))
+            it->second.handler(rdram, ctx, runtime);
+            if (s_tracePrintf && it->second.traceNewline) [[unlikely]]
             {
-#ifdef _WIN32
-                static int s_nullFd = -1;
-                if (s_nullFd == -1) {
-                    s_nullFd = _open("NUL", 0x0002 /* _O_RDWR */);
-                }
+                std::lock_guard<std::mutex> lock(s_logMutex);
+                std::fputc('\n', stderr);
                 std::fflush(stderr);
-                int saved_stderr = _dup(2);
-                if (s_nullFd >= 0) {
-                    _dup2(s_nullFd, 2);
-                }
-                it->second.handler(rdram, ctx, runtime);
-                std::fflush(stderr);
-                if (saved_stderr >= 0) {
-                    _dup2(saved_stderr, 2);
-                    _close(saved_stderr);
-                }
-#else
-                it->second.handler(rdram, ctx, runtime);
-#endif
-            }
-            else
-            {
-                it->second.handler(rdram, ctx, runtime);
-                if (s_tracePrintf == 1 &&
-                    (it->second.name == "vfprintf" || it->second.name == "_vfprintf_r" ||
-                     it->second.name == "sprintf" || it->second.name == "_sprintf_r" ||
-                     it->second.name == "printf" || it->second.name == "_printf_r"))
-                {
-                    std::lock_guard<std::mutex> lock(s_logMutex);
-                    std::fputc('\n', stderr);
-                    std::fflush(stderr);
-                }
             }
         }
         else
@@ -4774,7 +4745,10 @@ static void registerConfigStubs(PS2Runtime &runtime, const std::string &configPa
         auto it = available.find(name);
         if (it != available.end())
         {
-            s_boundConfigStubs[addr] = {name, it->second};
+            const bool traceNewline = (name == "vfprintf" || name == "_vfprintf_r" ||
+                                       name == "sprintf" || name == "_sprintf_r" ||
+                                       name == "printf" || name == "_printf_r");
+            s_boundConfigStubs[addr] = {name, it->second, traceNewline};
             runtime.replaceFunction(addr, genericConfigStubThunk);
             ++matchedCount;
         }
