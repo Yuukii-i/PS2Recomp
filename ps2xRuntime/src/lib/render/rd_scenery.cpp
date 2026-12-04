@@ -1080,3 +1080,19 @@ size_t ps2xScenerySkyPieces(RdSkyPieceInfo *out, size_t max) { // FEAT-T9
     }
     return n;
 }
+
+bool ps2xRdSceneryStageName(char *out, size_t cap) // PROBE-T93
+{
+    if (!out || cap == 0u)
+        return false;
+    std::lock_guard<std::mutex> lock(s_pubMutex);
+    if (s_publishedStage.empty())
+    {
+        out[0] = '\0';
+        return false;
+    }
+    const size_t n = std::min(cap - 1u, s_publishedStage.size());
+    std::memcpy(out, s_publishedStage.data(), n);
+    out[n] = '\0';
+    return true;
+}

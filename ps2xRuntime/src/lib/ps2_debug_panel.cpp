@@ -86,6 +86,10 @@ extern void ps2xProbeSetDrawLimit(int limit); // PROBE-T63
 extern uint32_t ps2xProbeGetLast3dDrawCount(); // PROBE-T63
 extern int ps2xWaterCutoutDepthThreshold(); // FEAT-T65
 extern void ps2xWaterSetCutoutDepthThreshold(int v); // FEAT-T65
+extern bool ps2xCadenceActive(); // PROBE-T85
+extern void ps2xCadenceHudGet(uint32_t &game, uint32_t &slow, uint32_t &half, uint32_t &rep, uint32_t &skip); // PROBE-T85
+extern void ps2xCadencePicHudGet(uint32_t &picRep, uint32_t &picSkip); // FIX-T88
+extern bool ps2xRdOrderGet(); // FIX-T88
 
 namespace
 {
@@ -4469,6 +4473,16 @@ void PS2DebugPanel::draw(PS2Runtime &runtime)
         {
             ImGui::Text("FPS %.1f  avg %.2f ms  worst %.2f ms  1%% low %.1f",
                         ph.fps, ph.avgMs, ph.worstMs, ph.low1Fps);
+            if (ps2xCadenceActive()) // PROBE-T85
+            {
+                uint32_t cadGame = 0, cadSlow = 0, cadHalf = 0, cadRep = 0, cadSkip = 0;
+                ps2xCadenceHudGet(cadGame, cadSlow, cadHalf, cadRep, cadSkip);
+                uint32_t picRep = 0, picSkip = 0; // FIX-T88
+                ps2xCadencePicHudGet(picRep, picSkip); // FIX-T88
+                ImGui::Text("game %u  slow %u (d2+)  half %u  rep %u  skip %u  | pic rep %u skip %u  ORDER %s",
+                            cadGame, cadSlow, cadHalf, cadRep, cadSkip,
+                            picRep, picSkip, ps2xRdOrderGet() ? "ON" : "OFF"); // FIX-T88
+            }
             if (ph.hasGameFps)
                 ImGui::Text("Game (3D) %.1f fps", ph.gameFps);
             if (ph.gpuValid)

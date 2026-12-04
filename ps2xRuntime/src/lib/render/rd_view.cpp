@@ -22,10 +22,12 @@ static bool g_rdAlwaysFunc = false; // FEAT-RD20
 #include <tuple> // PROBE-RD29
 #include <algorithm> // PROBE-RD26
 #include <cmath> // FIX-P1
+#include <deque> // FIX-T88
 #include <mutex>
 #include <vector>
 
 extern void ps2xSafeLog(const char *fmt, ...); // FEAT-RD1
+extern void ps2xCadenceRecordPic(uint64_t seq, uint64_t seq3d, uint64_t seq2d, int64_t step, int stepBucket, int why); // FIX-T88
 extern unsigned int ps2xRdGetTextureForBatch(uint32_t serial, uint64_t tex0, uint64_t texa); // FEAT-RD5
 #if defined(PS2X_HAS_SDL3)
 namespace rdgfx_vk
@@ -668,6 +670,7 @@ struct RdSerialRange // FEAT-RD33
     uint32_t first = 0;
     uint32_t last = 0;
 };
+static bool rdRingCoversRanges(uint32_t ringMin, uint32_t ringMax, const std::vector<RdSerialRange> &ranges); // FIX-T91
 
 struct Rd2DFrame // FEAT-RD13
 {
@@ -679,6 +682,7 @@ struct Rd2DFrame // FEAT-RD13
     uint32_t pointLineSkipped = 0;
     uint32_t gMin = 0;
     uint32_t gMax = 0;
+    uint64_t seq = 0; // FIX-T88: monotonically increasing game-frame publish seq
     bool valid = false;
 };
 
@@ -704,6 +708,54 @@ bool g_rdEverPublished = false;
 
 Rd2DFrame g_rd2dFrames[2]; // FEAT-RD13: [0]=newest, [1]=previous
 uint64_t g_rd2dSeq = 0; // FEAT-RD13
+std::deque<Rd2DFrame> g_rdOrderQueue; // FIX-T88: strict in-order complete composition queue
+std::deque<Rd2DFrame> g_rdOrderPendingQueue; // FIX-T91: pending 2D publishes waiting for 3D serials (never overwrite uncovered first)
+uint64_t g_rdOrderLastQueuedSeq = 0;  // FIX-T88
+void drainRdOrderPendingLocked() // FIX-T91
+{
+    if (g_rdOrderPendingQueue.empty())
+        return;
+    uint32_t pRingMin = 0u, pRingMax = 0u;
+    for (size_t idx = 0; idx < kRdSlotCount; ++idx)
+    {
+        const Rd3DFrame &rf = g_rd3dRing[idx];
+        if (rf.seq == 0u || rf.sMin == 0u)
+            continue;
+        if (pRingMin == 0u || rf.sMin < pRingMin)
+            pRingMin = rf.sMin;
+        if (rf.sMax > pRingMax)
+            pRingMax = rf.sMax;
+    }
+    while (!g_rdOrderPendingQueue.empty())
+    {
+        Rd2DFrame &front = g_rdOrderPendingQueue.front();
+        if (front.seq <= g_rdOrderLastQueuedSeq)
+        {
+            g_rdOrderPendingQueue.pop_front();
+            continue;
+        }
+        if (rdRingCoversRanges(pRingMin, pRingMax, front.mainRanges))
+        {
+            g_rdOrderLastQueuedSeq = front.seq;
+            g_rdOrderQueue.push_back(std::move(front));
+            g_rdOrderPendingQueue.pop_front();
+            while (g_rdOrderQueue.size() > 3u)
+                g_rdOrderQueue.pop_front();
+            continue;
+        }
+        if (pRingMin != 0u && !front.mainRanges.empty() && front.mainRanges.front().first < pRingMin)
+        {
+            g_rdOrderPendingQueue.pop_front();
+            continue;
+        }
+        break;
+    }
+}
+std::atomic<bool> g_rdOrderMode{[]() { // FIX-T88: default ON, PS2X_RD_ORDER=0 = old behaviour
+    const char *e = std::getenv("PS2X_RD_ORDER");
+    return !(e && e[0] == '0' && e[1] == '\0');
+}()};
+std::atomic<bool> g_rdOrderResetPending{false}; // FIX-T88
 std::atomic<uint32_t> g_rdPresentW{640u}; // FEAT-RD8
 std::atomic<uint32_t> g_rdPresentH{448u}; // FEAT-RD8
 
@@ -2373,6 +2425,7 @@ void ps2xRdPublishLean(std::vector<RdVert> &verts, std::vector<uint32_t> &indice
         ++g_rd3dCount;
     g_rdEverPublished = true;
     ++s_publishedSinceFill; // PROBE-E7b
+    drainRdOrderPendingLocked(); // FIX-T91
 }
 
 void ps2xRdPublish(const RdVert *v, size_t n, const RdBatch *b, size_t nb, uint32_t skippedDraws, uint32_t maskedDraws, float vpScaleZ, float vpOffsetZ) // FEAT-RD2 // FEAT-RD11
@@ -2482,10 +2535,15 @@ void ps2xRdPublish2D(const RdVert *v, size_t n, const Rd2DBatch *b, size_t nb, u
     g_rd2dFrames[0].pointLineSkipped = pointLineSkipped;
     g_rd2dFrames[0].gMin = gMin;
     g_rd2dFrames[0].gMax = gMax;
+    g_rd2dFrames[0].seq = ++g_rd2dSeq; // FIX-T88
     g_rd2dFrames[0].valid = true;
-    ++g_rd2dSeq;
     g_rdEverPublished = true;
     ++s_publishedSinceFill; // PROBE-E7b
+    // FIX-T88 / FIX-T91: enqueue complete publish for strict in-order mode without overwriting uncovered pending publishes
+    g_rdOrderPendingQueue.push_back(g_rd2dFrames[0]);
+    while (g_rdOrderPendingQueue.size() > 6u)
+        g_rdOrderPendingQueue.pop_front();
+    drainRdOrderPendingLocked();
 }
 
 void ps2xRdSetPresentSize(uint32_t w, uint32_t h) // FEAT-RD8
@@ -3146,8 +3204,60 @@ static void t1LogCompAndHold(uint32_t present, bool new3d, bool new2d, int chose
     }
 }
 
+bool ps2xRdOrderGet() // FIX-T88
+{
+    return g_rdOrderMode.load(std::memory_order_acquire);
+}
+
+void ps2xRdOrderToggle() // FIX-T88
+{
+    const bool next = !g_rdOrderMode.load(std::memory_order_acquire);
+    g_rdOrderMode.store(next, std::memory_order_release);
+    g_rdOrderResetPending.store(true, std::memory_order_release);
+    ps2xSafeLog("[rdorder] %s\n", next ? "on" : "off");
+}
+
 bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
 {
+    const bool orderOn = ps2xRdOrderGet(); // FIX-T88
+    enum { kPicWhyNew = 0, kPicWhyPrev = 1, kPicWhyPartial = 2, kPicWhyKeep = 3, kPicWhyEmpty = 4 }; // FIX-T88
+    static uint64_t s_drawn2dSeq = 0; // FIX-T88
+    static uint64_t s_drawn3dSeq = 0; // FIX-T88
+    static uint64_t s_prevReportedPicSeq = 0; // FIX-T88
+    static bool s_hasReportedPicSeq = false; // FIX-T88
+    static uint32_t s_orderRepeatPresents = 0u; // FIX-T90
+    int picWhy = g_rdGpu.hasCompleteComposition ? kPicWhyKeep : kPicWhyEmpty; // FIX-T88
+    uint64_t pic3dSeq = s_drawn3dSeq; // FIX-T88
+    uint64_t pic2dSeq = s_drawn2dSeq; // FIX-T88
+    auto recordPicOrder = [&](uint64_t seq, uint64_t seq3d, uint64_t seq2d, int why) { // FIX-T88
+        int64_t picStep = 0;
+        int stepBucket = 1; // 0=back, 1=0(rep), 2=1, 3=2+(skip)
+        if (seq > 0)
+        {
+            if (!s_hasReportedPicSeq)
+            {
+                s_hasReportedPicSeq = true;
+                s_prevReportedPicSeq = seq;
+                picStep = 1;
+                stepBucket = 2;
+            }
+            else
+            {
+                picStep = static_cast<int64_t>(seq) - static_cast<int64_t>(s_prevReportedPicSeq);
+                s_prevReportedPicSeq = seq;
+                if (picStep < 0) stepBucket = 0;
+                else if (picStep == 0) stepBucket = 1;
+                else if (picStep == 1) stepBucket = 2;
+                else stepBucket = 3;
+            }
+        }
+        else if (s_hasReportedPicSeq)
+        {
+            picStep = -static_cast<int64_t>(s_prevReportedPicSeq);
+            stepBucket = 0;
+        }
+        ps2xCadenceRecordPic(seq, seq3d, seq2d, picStep, stepBucket, why);
+    };
     const bool fg10ExtraReq = s_rdInterpOn && s_fg10InterpTSet; // FEAT-FG10
     s_fg10InterpTSet = false; // FEAT-FG10
     const bool drawProfOn = fg5DrawProfEnabled(); // PROBE-FG5
@@ -3171,6 +3281,7 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
     uint32_t evictedMaxSnap = 0u; // FEAT-RD34
     bool v3nNew3d = false; // PROBE-V3N
     bool v3nNew2d = false; // PROBE-V3N
+    bool selfHeal = false; // FIX-T90
     static uint32_t s_t1Present = 0u; // PROBE-T1
     const uint32_t t1Present = ++s_t1Present; // PROBE-T1
     static uint64_t s_t1LastG2dSeq = 0ull; // PROBE-T1
@@ -3180,6 +3291,12 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
     {
         Pace2Scope pace2B1Scope(g_pace2Rd.b1, pace2On); // PROBE-PACE2
         std::lock_guard<std::mutex> lock(g_rdMutex);
+        if (g_rdOrderResetPending.exchange(false, std::memory_order_acq_rel)) // FIX-T88
+        {
+            g_rdOrderQueue.clear();
+            g_rdOrderPendingQueue.clear(); // FIX-T91
+            s_orderRepeatPresents = 0u; // FIX-T90
+        }
         if (g_rd2dSeq != s_t1LastG2dSeq) // PROBE-T1
         {
             s_t1LastG2dSeq = g_rd2dSeq;
@@ -3196,12 +3313,13 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
             s_v3oLastCoverFail = 0;             // PROBE-V3O
             if (t1TransLogOn()) // PROBE-T1
                 t1LogCompAndHold(t1Present, false, false, -1, 0u, false, g_rd2dSeq, g_rdGpu.last2dSeq, 0u, 0u, 0u, 0u);
+            recordPicOrder(0, 0, 0, kPicWhyEmpty); // FIX-T88
             if (ps2xRdTakeoverOn()) // FEAT-RD12: clear to black instead of drawing stale GS texture
                 return true;
             return false;
         }
         evictedMaxSnap = g_rd3dEvictedMaxSerial;
-        if ((!fg10ExtraReq || !g_rdGpu.hasCompleteComposition) && (g_rd3dSeq != g_rdGpu.last3dSeq || g_rd2dSeq != g_rdGpu.last2dSeq)) // FEAT-RD13 // FEAT-RD33 // FIX-FG10b
+        if ((!fg10ExtraReq || !g_rdGpu.hasCompleteComposition) && (orderOn || g_rd3dSeq != g_rdGpu.last3dSeq || g_rd2dSeq != g_rdGpu.last2dSeq)) // FEAT-RD13 // FEAT-RD33 // FIX-FG10b // FIX-T90
         {
             uint32_t ringMin = 0u;
             uint32_t ringMax = 0u;
@@ -3220,77 +3338,123 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                 if (sMax > ringMax)
                     ringMax = sMax;
             }
-            const int firstTry = s_pairLag ? 1 : 0;   // FIX-V3S
-            const int secondTry = s_pairLag ? 0 : 1;  // FIX-V3S
-            if (g_rd2dFrames[firstTry].valid && rdRingCoversRanges(ringMin, ringMax, g_rd2dFrames[firstTry].mainRanges)) // FIX-V3S
-                chosen2dIdx = firstTry; // FIX-V3S
-            else if (g_rd2dFrames[secondTry].valid && rdRingCoversRanges(ringMin, ringMax, g_rd2dFrames[secondTry].mainRanges)) // FIX-V3S
-                chosen2dIdx = secondTry; // FIX-V3S
-            else if (g_rd2dFrames[0].valid || g_rd2dFrames[1].valid) // PROBE-V3O
-            {
-                coverFail = 1; // PROBE-V3O
-                if (s_coverLog && s_coverLogLines < 400u) // PROBE-V3Q
+            auto pickOldMode = [&]() { // FIX-T90
+                const int firstTry = s_pairLag ? 1 : 0;   // FIX-V3S
+                const int secondTry = s_pairLag ? 0 : 1;  // FIX-V3S
+                if (g_rd2dFrames[firstTry].valid && rdRingCoversRanges(ringMin, ringMax, g_rd2dFrames[firstTry].mainRanges)) // FIX-V3S
+                    chosen2dIdx = firstTry; // FIX-V3S
+                else if (g_rd2dFrames[secondTry].valid && rdRingCoversRanges(ringMin, ringMax, g_rd2dFrames[secondTry].mainRanges)) // FIX-V3S
+                    chosen2dIdx = secondTry; // FIX-V3S
+                else if (g_rd2dFrames[0].valid || g_rd2dFrames[1].valid) // PROBE-V3O
                 {
-                    const uint32_t counter = s_coverFailCount++; // PROBE-V3Q
-                    if (counter < 40u || (counter % 5u) == 0u) // PROBE-V3Q
+                    coverFail = 1; // PROBE-V3O
+                    if (s_coverLog && s_coverLogLines < 400u) // PROBE-V3Q
                     {
-                        ++s_coverLogLines; // PROBE-V3Q
-                        std::string slotsStr = "["; // PROBE-V3Q
-                        bool firstSlot = true; // PROBE-V3Q
-                        for (size_t idx = 0; idx < kRdSlotCount; ++idx) // PROBE-V3Q
+                        const uint32_t counter = s_coverFailCount++; // PROBE-V3Q
+                        if (counter < 40u || (counter % 5u) == 0u) // PROBE-V3Q
                         {
-                            const Rd3DFrame &rf = g_rd3dRing[idx]; // PROBE-V3Q
-                            const RdGpuSlot &gs = g_rdGpu.slots[idx]; // PROBE-V3Q
-                            const uint64_t seq = (rf.seq != 0u) ? rf.seq : gs.seq; // PROBE-V3Q
-                            if (seq == 0u) // PROBE-V3Q
-                                continue; // PROBE-V3Q
-                            const uint32_t sMin = (rf.seq != 0u) ? rf.sMin : gs.sMin; // PROBE-V3Q
-                            const uint32_t sMax = (rf.seq != 0u) ? rf.sMax : gs.sMax; // PROBE-V3Q
-                            if (!firstSlot) // PROBE-V3Q
-                                slotsStr += ","; // PROBE-V3Q
-                            char sbuf[64]; // PROBE-V3Q
-                            std::snprintf(sbuf, sizeof(sbuf), "%llu:%u-%u", // PROBE-V3Q
-                                          static_cast<unsigned long long>(seq), sMin, sMax); // PROBE-V3Q
-                            slotsStr += sbuf; // PROBE-V3Q
-                            firstSlot = false; // PROBE-V3Q
-                        }
-                        slotsStr += "]"; // PROBE-V3Q
-                        const uint32_t f0First = g_rd2dFrames[0].mainRanges.empty() ? 0u : g_rd2dFrames[0].mainRanges.front().first; // PROBE-V3Q
-                        const uint32_t f0Last = g_rd2dFrames[0].mainRanges.empty() ? 0u : g_rd2dFrames[0].mainRanges.back().last; // PROBE-V3Q
-                        const uint32_t f1First = g_rd2dFrames[1].mainRanges.empty() ? 0u : g_rd2dFrames[1].mainRanges.front().first; // PROBE-V3Q
-                        const uint32_t f1Last = g_rd2dFrames[1].mainRanges.empty() ? 0u : g_rd2dFrames[1].mainRanges.back().last; // PROBE-V3Q
-                        uint32_t missing0 = 0u; // PROBE-V3Q
-                        for (const RdSerialRange &r : g_rd2dFrames[0].mainRanges) // PROBE-V3Q
-                        {
-                            if (r.last >= r.first) // PROBE-V3Q
+                            ++s_coverLogLines; // PROBE-V3Q
+                            std::string slotsStr = "["; // PROBE-V3Q
+                            bool firstSlot = true; // PROBE-V3Q
+                            for (size_t idx = 0; idx < kRdSlotCount; ++idx) // PROBE-V3Q
                             {
-                                const uint32_t total = r.last - r.first + 1u; // PROBE-V3Q
-                                if (ringMin != 0u && ringMin <= ringMax) // PROBE-V3Q
+                                const Rd3DFrame &rf = g_rd3dRing[idx]; // PROBE-V3Q
+                                const RdGpuSlot &gs = g_rdGpu.slots[idx]; // PROBE-V3Q
+                                const uint64_t seq = (rf.seq != 0u) ? rf.seq : gs.seq; // PROBE-V3Q
+                                if (seq == 0u) // PROBE-V3Q
+                                    continue; // PROBE-V3Q
+                                const uint32_t sMin = (rf.seq != 0u) ? rf.sMin : gs.sMin; // PROBE-V3Q
+                                const uint32_t sMax = (rf.seq != 0u) ? rf.sMax : gs.sMax; // PROBE-V3Q
+                                if (!firstSlot) // PROBE-V3Q
+                                    slotsStr += ","; // PROBE-V3Q
+                                char sbuf[64]; // PROBE-V3Q
+                                std::snprintf(sbuf, sizeof(sbuf), "%llu:%u-%u", // PROBE-V3Q
+                                              static_cast<unsigned long long>(seq), sMin, sMax); // PROBE-V3Q
+                                slotsStr += sbuf; // PROBE-V3Q
+                                firstSlot = false; // PROBE-V3Q
+                            }
+                            slotsStr += "]"; // PROBE-V3Q
+                            const uint32_t f0First = g_rd2dFrames[0].mainRanges.empty() ? 0u : g_rd2dFrames[0].mainRanges.front().first; // PROBE-V3Q
+                            const uint32_t f0Last = g_rd2dFrames[0].mainRanges.empty() ? 0u : g_rd2dFrames[0].mainRanges.back().last; // PROBE-V3Q
+                            const uint32_t f1First = g_rd2dFrames[1].mainRanges.empty() ? 0u : g_rd2dFrames[1].mainRanges.front().first; // PROBE-V3Q
+                            const uint32_t f1Last = g_rd2dFrames[1].mainRanges.empty() ? 0u : g_rd2dFrames[1].mainRanges.back().last; // PROBE-V3Q
+                            uint32_t missing0 = 0u; // PROBE-V3Q
+                            for (const RdSerialRange &r : g_rd2dFrames[0].mainRanges) // PROBE-V3Q
+                            {
+                                if (r.last >= r.first) // PROBE-V3Q
                                 {
-                                    const uint32_t ovFirst = std::max(r.first, ringMin); // PROBE-V3Q
-                                    const uint32_t ovLast = std::min(r.last, ringMax); // PROBE-V3Q
-                                    const uint32_t inside = (ovFirst <= ovLast) ? (ovLast - ovFirst + 1u) : 0u; // PROBE-V3Q
-                                    missing0 += (total - inside); // PROBE-V3Q
-                                }
-                                else // PROBE-V3Q
-                                {
-                                    missing0 += total; // PROBE-V3Q
+                                    const uint32_t total = r.last - r.first + 1u; // PROBE-V3Q
+                                    if (ringMin != 0u && ringMin <= ringMax) // PROBE-V3Q
+                                    {
+                                        const uint32_t ovFirst = std::max(r.first, ringMin); // PROBE-V3Q
+                                        const uint32_t ovLast = std::min(r.last, ringMax); // PROBE-V3Q
+                                        const uint32_t inside = (ovFirst <= ovLast) ? (ovLast - ovFirst + 1u) : 0u; // PROBE-V3Q
+                                        missing0 += (total - inside); // PROBE-V3Q
+                                    }
+                                    else // PROBE-V3Q
+                                    {
+                                        missing0 += total; // PROBE-V3Q
+                                    }
                                 }
                             }
+                            ps2xSafeLog("[cover] g3=%llu g2=%llu ringMin=%u ringMax=%u slots=%s f0.valid=%d f0.ranges=%zu f0.first=%u f0.last=%u f0.n=%u f1.valid=%d f1.ranges=%zu f1.first=%u f1.last=%u f1.n=%u missing0=%u\n", // PROBE-V3Q
+                                        static_cast<unsigned long long>(g_rd3dSeq), // PROBE-V3Q
+                                        static_cast<unsigned long long>(g_rd2dSeq), // PROBE-V3Q
+                                        ringMin, ringMax, slotsStr.c_str(), // PROBE-V3Q
+                                        g_rd2dFrames[0].valid ? 1 : 0, // PROBE-V3Q
+                                        g_rd2dFrames[0].mainRanges.size(), // PROBE-V3Q
+                                        f0First, f0Last, g_rd2dFrames[0].mainSerialCount, // PROBE-V3Q
+                                        g_rd2dFrames[1].valid ? 1 : 0, // PROBE-V3Q
+                                        g_rd2dFrames[1].mainRanges.size(), // PROBE-V3Q
+                                        f1First, f1Last, g_rd2dFrames[1].mainSerialCount, // PROBE-V3Q
+                                        missing0); // PROBE-V3Q
                         }
-                        ps2xSafeLog("[cover] g3=%llu g2=%llu ringMin=%u ringMax=%u slots=%s f0.valid=%d f0.ranges=%zu f0.first=%u f0.last=%u f0.n=%u f1.valid=%d f1.ranges=%zu f1.first=%u f1.last=%u f1.n=%u missing0=%u\n", // PROBE-V3Q
-                                    static_cast<unsigned long long>(g_rd3dSeq), // PROBE-V3Q
-                                    static_cast<unsigned long long>(g_rd2dSeq), // PROBE-V3Q
-                                    ringMin, ringMax, slotsStr.c_str(), // PROBE-V3Q
-                                    g_rd2dFrames[0].valid ? 1 : 0, // PROBE-V3Q
-                                    g_rd2dFrames[0].mainRanges.size(), // PROBE-V3Q
-                                    f0First, f0Last, g_rd2dFrames[0].mainSerialCount, // PROBE-V3Q
-                                    g_rd2dFrames[1].valid ? 1 : 0, // PROBE-V3Q
-                                    g_rd2dFrames[1].mainRanges.size(), // PROBE-V3Q
-                                    f1First, f1Last, g_rd2dFrames[1].mainSerialCount, // PROBE-V3Q
-                                    missing0); // PROBE-V3Q
                     }
                 }
+            };
+            if (orderOn) // FIX-T88 // FIX-T90: strict in-order queue consumption
+            {
+                while (!g_rdOrderQueue.empty() && g_rdOrderQueue.front().seq <= s_drawn2dSeq)
+                    g_rdOrderQueue.pop_front();
+                if (g_rdOrderQueue.size() > 2u)
+                    g_rdOrderQueue.pop_front(); // drop oldest once to catch up
+                while (!g_rdOrderQueue.empty() &&
+                       !rdRingCoversRanges(ringMin, ringMax, g_rdOrderQueue.front().mainRanges)) // FIX-T90
+                {
+                    coverFail = 1;
+                    g_rdOrderQueue.pop_front();
+                }
+                if (!g_rdOrderQueue.empty())
+                {
+                    coverFail = 0;
+                    g_rdGpu.frames2d[0] = std::move(g_rdOrderQueue.front());
+                    g_rdOrderQueue.pop_front();
+                    chosen2dIdx = 0;
+                    v3nNew2d = true;
+                    s_orderRepeatPresents = 0u;
+                }
+                else if (g_rd2dSeq != g_rdGpu.last2dSeq) // FIX-T90: self-heal after >8 repeat presents while new publishes arrive
+                {
+                    ++s_orderRepeatPresents;
+                    if (s_orderRepeatPresents > 8u)
+                    {
+                        pickOldMode();
+                        if (chosen2dIdx >= 0)
+                        {
+                            selfHeal = true;
+                            s_orderRepeatPresents = 0u;
+                        }
+                    }
+                }
+                else
+                {
+                    s_orderRepeatPresents = 0u;
+                }
+            }
+            else
+            {
+                s_orderRepeatPresents = 0u; // FIX-T90
+                pickOldMode();
             }
 
             if (chosen2dIdx >= 0)
@@ -3542,8 +3706,11 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                 }
                 if (g_rd2dSeq != g_rdGpu.last2dSeq) // FEAT-RD13
                 {
-                    g_rdGpu.frames2d[0] = g_rd2dFrames[0];
-                    g_rdGpu.frames2d[1] = g_rd2dFrames[1];
+                    if (!orderOn || selfHeal) // FIX-T88 // FIX-T90: strict mode already populated frames2d[0] from queue unless self-healing
+                    {
+                        g_rdGpu.frames2d[0] = g_rd2dFrames[0];
+                        g_rdGpu.frames2d[1] = g_rd2dFrames[1];
+                    }
                     g_rdGpu.last2dSeq = g_rd2dSeq;
                     v3nNew2d = true; // PROBE-V3N
                 }
@@ -3560,6 +3727,7 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                 s_v3oLastCoverFail = coverFail;     // PROBE-V3O
                 if (t1TransLogOn()) // PROBE-T1
                     t1LogCompAndHold(t1Present, v3nNew3d, v3nNew2d, chosen2dIdx, coverFail, false, g_rd2dSeq, g_rdGpu.last2dSeq, 0u, 0u, 0u, 0u);
+                recordPicOrder(0, 0, 0, kPicWhyEmpty); // FIX-T88
                 return ps2xRdTakeoverOn();
             }
         }
@@ -3657,6 +3825,18 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
         s_avgMainSerials = 0.0;
         s_consecPartial = 0u;
         s_consecKeptPrev = 0u; // FIX-E8g
+        s_drawn2dSeq = 0; // FIX-T88
+        s_drawn3dSeq = 0; // FIX-T88
+        s_hasReportedPicSeq = false; // FIX-T88
+        s_orderRepeatPresents = 0u; // FIX-T90
+        pic3dSeq = 0; // FIX-T88
+        pic2dSeq = 0; // FIX-T88
+        picWhy = kPicWhyEmpty; // FIX-T88
+        {
+            std::lock_guard<std::mutex> lock(g_rdMutex); // FIX-T88
+            g_rdOrderQueue.clear();
+            g_rdOrderPendingQueue.clear(); // FIX-T91
+        }
         g_rdGpu.hasCompleteComposition = false;
         g_rdGpu.prevDrawn3dCount = 0u;
         g_rdGpu.lastMainSerialCount = 0u;
@@ -3821,9 +4001,10 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
         }
 
         // FEAT-RD37: reject partially captured compositions (< 0.6 * exponential average), adapting after 4 consecutive
+        // FIX-T88: in strict order mode, completeness is decided by boundary at queue time, so never reject complete frames here.
         const uint32_t candSerials = chosen2d.mainSerialCount; // FEAT-RD37
         bool rejectPartial = false; // FEAT-RD37
-        if (!(candDrawable3d == 0u && g_rdGpu.prevDrawn3dCount > 0u) &&
+        if (!orderOn && !(candDrawable3d == 0u && g_rdGpu.prevDrawn3dCount > 0u) &&
             g_rdGpu.hasCompleteComposition && s_avgMainSerials > 0.0 &&
             static_cast<double>(candSerials) < 0.6 * s_avgMainSerials) // FEAT-RD37
         {
@@ -3870,6 +4051,9 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                 ++s_e8fKeptPrev;
             if (rejectPartial) // FEAT-RD37
                 ++s_partialFrames; // FEAT-RD37
+            picWhy = rejectPartial ? kPicWhyPartial : kPicWhyKeep; // FIX-T88
+            pic3dSeq = s_drawn3dSeq; // FIX-T88
+            pic2dSeq = s_drawn2dSeq; // FIX-T88
             needRealign = false;
         }
         else
@@ -3882,6 +4066,11 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
             s_consecPartial = 0u; // FEAT-RD37
 
             usedNewComposition = true;
+            s_drawn2dSeq = chosen2d.seq; // FIX-T88
+            s_drawn3dSeq = candBatches.empty() ? 0ull : chosen2d.seq; // FIX-T88
+            pic2dSeq = s_drawn2dSeq; // FIX-T88
+            pic3dSeq = s_drawn3dSeq; // FIX-T88
+            picWhy = selfHeal ? kPicWhyKeep : ((chosen2dIdx == 0) ? kPicWhyNew : kPicWhyPrev); // FIX-T88 // FIX-T90
             s_t1Used2dPubPresent = s_t1G2dPubPresent; // PROBE-T1
             s_t1LastChosen2d = chosen2dIdx; // PROBE-T1
             g_rdGpu.lastEmptyReason = candEmptyReason;
@@ -8640,6 +8829,7 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
         const uint32_t age2d = (s_t1Used2dPubPresent > 0u && t1Present >= s_t1Used2dPubPresent) ? (t1Present - s_t1Used2dPubPresent) : 0u;
         t1LogCompAndHold(t1Present, v3nNew3d, v3nNew2d, chosen2dIdx >= 0 ? chosen2dIdx : s_t1LastChosen2d, coverFail, !usedNewComposition && g_rdGpu.hasCompleteComposition, g_rd2dSeq, g_rdGpu.last2dSeq, static_cast<uint32_t>(g_rdGpu.local2dBatches.size()), uf, ua, age2d);
     }
+    recordPicOrder(pic2dSeq, pic3dSeq, pic2dSeq, picWhy); // FIX-T88
     return true;
 }
 

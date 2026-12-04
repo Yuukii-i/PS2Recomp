@@ -439,6 +439,7 @@ add_library(ps2_runtime STATIC
     src/lib/config/ps2x_config.cpp # FEAT-CFG
     src/lib/platform/ps2x_discord.cpp # FEAT-DRP
     src/lib/render/rd_texture.cpp # FEAT-RD3
+    src/lib/render/rd_memprobe.cpp # PROBE-T94
 )
 
 if(PS2X_ENABLE_SDL3 AND NOT PS2X_IS_ANDROID AND NOT PS2X_IS_VITA) # SDL-PLAT

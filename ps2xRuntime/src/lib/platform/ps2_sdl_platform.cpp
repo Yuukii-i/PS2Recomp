@@ -87,6 +87,10 @@ extern int g_ps2xWsMode; // FIX-WS2
 extern bool g_an1;           // PROBE-AN1b
 extern void ps2xAn1Poll(bool f9, bool f10); // PROBE-AN1b
 extern void ps2xAn1DumpAll();               // PROBE-AN1b
+extern bool ps2xCadenceActive();            // PROBE-T85
+extern void ps2xCadenceMark();              // PROBE-T85
+extern double ps2xGetPacerHz();             // PROBE-T85
+extern void ps2xRdOrderToggle();            // FIX-T88
 
 namespace
 {
@@ -251,6 +255,50 @@ namespace
     };
 
     SdlPlatformState g_sdl;
+
+    // PROBE-T91: late-present segment timing (always on when PS2X_PACE_LOG=1)
+    bool sdlPaceLogEnabled()
+    {
+        static const bool s_on = []() {
+            const char *e = std::getenv("PS2X_PACE_LOG");
+            return e && e[0] == '1';
+        }();
+        return s_on;
+    }
+    int64_t sdlLateQpcNow()
+    {
+#ifdef _WIN32
+        LARGE_INTEGER t{};
+        QueryPerformanceCounter(&t);
+        return static_cast<int64_t>(t.QuadPart);
+#else
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(
+                   std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+#endif
+    }
+    struct SdlLateTicksState
+    {
+        int64_t sdlPoll = 0;
+        int64_t fenceWait = 0;
+        int64_t swpAcq = 0;
+        int64_t cmdSub = 0;
+        int64_t presCall = 0;
+    };
+    SdlLateTicksState s_sdlLateTicks;
+    struct SdlLateScope
+    {
+        int64_t *dst;
+        int64_t t0;
+        explicit SdlLateScope(int64_t &target, bool on) : dst(on ? &target : nullptr), t0(on ? sdlLateQpcNow() : 0) {}
+        ~SdlLateScope()
+        {
+            if (dst)
+                *dst += (sdlLateQpcNow() - t0);
+        }
+        SdlLateScope(const SdlLateScope &) = delete;
+        SdlLateScope &operator=(const SdlLateScope &) = delete;
+    };
 
     // PROBE-RDG4P
     bool rdvkLogEnabled()
@@ -1348,6 +1396,29 @@ namespace
         }
     }
 
+    void logCadenceDisplayInfo() // PROBE-T85
+    {
+        if (!ps2xCadenceActive() || !g_sdl.window)
+            return;
+        const SDL_DisplayID dispId = SDL_GetDisplayForWindow(g_sdl.window);
+        const SDL_DisplayMode *dm = dispId ? SDL_GetCurrentDisplayMode(dispId) : nullptr;
+        const char *pmName = presentModeName(s_actualPresentMode);
+        const double pacerHz = ps2xGetPacerHz();
+        if (dm && dm->refresh_rate_numerator > 0 && dm->refresh_rate_denominator > 0)
+        {
+            const double hz = static_cast<double>(dm->refresh_rate_numerator) / static_cast<double>(dm->refresh_rate_denominator);
+            ps2xSafeLog("[cad] display %u refresh=%.6f (%d/%d) (SDL current mode) present=%s pacer=%.2fHz\n",
+                        static_cast<unsigned>(dispId), hz, dm->refresh_rate_numerator, dm->refresh_rate_denominator,
+                        pmName, pacerHz);
+        }
+        else
+        {
+            const double hz = dm ? static_cast<double>(dm->refresh_rate) : 0.0;
+            ps2xSafeLog("[cad] display %u refresh=%.6f (SDL current mode) present=%s pacer=%.2fHz\n",
+                        static_cast<unsigned>(dispId), hz, pmName, pacerHz);
+        }
+    }
+
     void SDLCALL SdlAudioCallback(void * /*userdata*/, SDL_AudioStream *stream, int additionalAmount, int /*totalAmount*/)
     {
         if (!stream || additionalAmount <= 0 || !g_sdl.audioFill)
@@ -1364,6 +1435,7 @@ namespace
             totalFrames -= chunk;
         }
     }
+
 } // namespace
 
 bool ps2xSdlWanted()
@@ -1458,6 +1530,7 @@ bool ps2xSdlInit(const char *title, int w, int h)
     }
 
     g_sdl.active = true;
+    logCadenceDisplayInfo(); // PROBE-T85
     return true;
 }
 
@@ -1475,6 +1548,7 @@ namespace // FIX-RDG4Q
 
     void pollSdlEventsNow()
     {
+        SdlLateScope latePollScope(s_sdlLateTicks.sdlPoll, sdlPaceLogEnabled()); // PROBE-T91
         SDL_Event ev{};
         bool an1F9 = false, an1F10 = false; // PROBE-AN1b
         struct An1PollGuard // PROBE-AN1b: runs after the event loop on every exit path
@@ -1508,6 +1582,9 @@ namespace // FIX-RDG4Q
             case SDL_EVENT_WINDOW_RESIZED:
             case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
                 g_sdl.framebufferResized = true;
+                break;
+            case SDL_EVENT_WINDOW_DISPLAY_CHANGED: // PROBE-T85
+                logCadenceDisplayInfo();
                 break;
             case SDL_EVENT_KEY_DOWN:
             case SDL_EVENT_KEY_UP:
@@ -1696,6 +1773,14 @@ namespace // FIX-RDG4Q
                     an1F9 = an1F9 || ev.key.scancode == SDL_SCANCODE_F9;
                     an1F10 = an1F10 || ev.key.scancode == SDL_SCANCODE_F10;
                 } // PROBE-AN1b
+                if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat && ev.key.scancode == SDL_SCANCODE_F6 && !ps2xSdlImGuiWantsKeyboard()) // FIX-T88 (F11 taken by fullscreen)
+                {
+                    ps2xRdOrderToggle();
+                }
+                if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat && ev.key.scancode == SDL_SCANCODE_F12) // PROBE-T85 (F9 used by PROBE-AN1b/FEAT-PA1)
+                {
+                    ps2xCadenceMark();
+                }
                 break;
             case SDL_EVENT_MOUSE_BUTTON_DOWN: // FEAT-FREECAM
             case SDL_EVENT_MOUSE_BUTTON_UP:
@@ -2563,6 +2648,15 @@ uint32_t ps2xSdlVkQueueFamily() { return g_sdl.queueFamily; }
 VkFormat ps2xSdlVkSwapFormat() { return g_sdl.swapchainFormat; }
 uint32_t ps2xSdlVkFramesInFlight() { return kMaxFramesInFlight; }
 double ps2xSdlVkLastBeginWaitMs() { return g_sdl.rdLastBeginWaitMs; } // PROBE-RDG4P
+extern "C" void ps2xSdlLateProbeTake(int64_t *out5) // PROBE-T91
+{
+    out5[0] = s_sdlLateTicks.sdlPoll;
+    out5[1] = s_sdlLateTicks.fenceWait;
+    out5[2] = s_sdlLateTicks.swpAcq;
+    out5[3] = s_sdlLateTicks.cmdSub;
+    out5[4] = s_sdlLateTicks.presCall;
+    s_sdlLateTicks = SdlLateTicksState{};
+}
 
 bool ps2xSdlVkBeginRdFrame(VkCommandBuffer *cb, VkImage *swapImage, uint32_t *w, uint32_t *h, uint32_t *frameIdx)
 {
@@ -2589,11 +2683,18 @@ bool ps2xSdlVkBeginRdFrame(VkCommandBuffer *cb, VkImage *swapImage, uint32_t *w,
     const uint32_t curFrame = g_sdl.frameInFlight;
     g_sdl.rdPresenting.store(true, std::memory_order_relaxed); // FIX-PICKMAP
     ps2xFsrVkMark("frame fence wait"); // FEAT-FSR2
-    vkWaitForFences(g_sdl.device, 1, &g_sdl.inFlightFences[curFrame], VK_TRUE, UINT64_MAX);
+    {
+        SdlLateScope lateFenceScope(s_sdlLateTicks.fenceWait, sdlPaceLogEnabled()); // PROBE-T91
+        vkWaitForFences(g_sdl.device, 1, &g_sdl.inFlightFences[curFrame], VK_TRUE, UINT64_MAX);
+    }
     ps2xFsrVkMark(nullptr); // FEAT-FSR2
 
     uint32_t imageIndex = 0;
-    VkResult acqRes = AcquireSwapImage(g_sdl.imageAvailableSemaphores[curFrame], &imageIndex); // FEAT-FSR2
+    VkResult acqRes = VK_SUCCESS;
+    {
+        SdlLateScope lateAcqScope(s_sdlLateTicks.swpAcq, sdlPaceLogEnabled()); // PROBE-T91
+        acqRes = AcquireSwapImage(g_sdl.imageAvailableSemaphores[curFrame], &imageIndex); // FEAT-FSR2
+    }
     if (acqRes == VK_ERROR_OUT_OF_DATE_KHR)
     {
         g_sdl.framebufferResized = true;
@@ -2645,32 +2746,37 @@ void ps2xSdlVkEndRdFrame()
     const uint32_t imageIndex = g_sdl.rdImageIndex;
     VkCommandBuffer cmd = g_sdl.commandBuffers[curFrame];
 
-    vkEndCommandBuffer(cmd);
+    bool subOk = false;
+    {
+        SdlLateScope lateSubScope(s_sdlLateTicks.cmdSub, sdlPaceLogEnabled()); // PROBE-T91
+        vkEndCommandBuffer(cmd);
 
-    VkSemaphoreSubmitInfo waitSem{};
-    waitSem.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
-    waitSem.semaphore = g_sdl.imageAvailableSemaphores[curFrame];
-    waitSem.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        VkSemaphoreSubmitInfo waitSem{};
+        waitSem.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+        waitSem.semaphore = g_sdl.imageAvailableSemaphores[curFrame];
+        waitSem.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
 
-    VkCommandBufferSubmitInfo cmdInfo{};
-    cmdInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
-    cmdInfo.commandBuffer = cmd;
+        VkCommandBufferSubmitInfo cmdInfo{};
+        cmdInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
+        cmdInfo.commandBuffer = cmd;
 
-    VkSemaphoreSubmitInfo sigSem{};
-    sigSem.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
-    sigSem.semaphore = g_sdl.renderFinishedSemaphores[imageIndex];
-    sigSem.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        VkSemaphoreSubmitInfo sigSem{};
+        sigSem.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+        sigSem.semaphore = g_sdl.renderFinishedSemaphores[imageIndex];
+        sigSem.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
 
-    VkSubmitInfo2 submitInfo{};
-    submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
-    submitInfo.waitSemaphoreInfoCount = 1;
-    submitInfo.pWaitSemaphoreInfos = &waitSem;
-    submitInfo.commandBufferInfoCount = 1;
-    submitInfo.pCommandBufferInfos = &cmdInfo;
-    submitInfo.signalSemaphoreInfoCount = 1;
-    submitInfo.pSignalSemaphoreInfos = &sigSem;
+        VkSubmitInfo2 submitInfo{};
+        submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
+        submitInfo.waitSemaphoreInfoCount = 1;
+        submitInfo.pWaitSemaphoreInfos = &waitSem;
+        submitInfo.commandBufferInfoCount = 1;
+        submitInfo.pCommandBufferInfos = &cmdInfo;
+        submitInfo.signalSemaphoreInfoCount = 1;
+        submitInfo.pSignalSemaphoreInfos = &sigSem;
 
-    if (vkQueueSubmit2(g_sdl.queue, 1, &submitInfo, g_sdl.inFlightFences[curFrame]) != VK_SUCCESS)
+        subOk = (vkQueueSubmit2(g_sdl.queue, 1, &submitInfo, g_sdl.inFlightFences[curFrame]) == VK_SUCCESS);
+    }
+    if (!subOk)
     {
         return;
     }
@@ -2683,7 +2789,11 @@ void ps2xSdlVkEndRdFrame()
     presentInfo.pSwapchains = &g_sdl.swapchain;
     presentInfo.pImageIndices = &imageIndex;
 
-    VkResult presRes = PresentSwapImage(&presentInfo); // FEAT-FSR2
+    VkResult presRes = VK_SUCCESS;
+    {
+        SdlLateScope latePresScope(s_sdlLateTicks.presCall, sdlPaceLogEnabled()); // PROBE-T91
+        presRes = PresentSwapImage(&presentInfo); // FEAT-FSR2
+    }
     if (presRes == VK_ERROR_OUT_OF_DATE_KHR || presRes == VK_SUBOPTIMAL_KHR || g_sdl.rdSuboptimal)
     {
         g_sdl.framebufferResized = true;

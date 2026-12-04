@@ -112,6 +112,86 @@ static std::atomic<int> s_cutoutDepthThresh{8}; // FEAT-T65: 0..96, default 8, 0
 namespace
 {
 
+// PROBE-T93: Vulkan memory allocation tracking
+inline bool probeMemLogOn() // PROBE-T93
+{
+    static const bool s_on = []() {
+        const char *e = std::getenv("PS2X_MEM_LOG");
+        return e && e[0] == '1';
+    }();
+    return s_on;
+}
+
+struct ProbeVkMemInfo // PROBE-T93
+{
+    uint64_t bytes = 0;
+    bool deviceLocal = false;
+    const char *file = "";
+};
+
+std::mutex s_probeVkMemMtx; // PROBE-T93
+std::unordered_map<VkDeviceMemory, ProbeVkMemInfo> s_probeVkMemMap; // PROBE-T93
+
+inline const char *probeBaseName(const char *path) // PROBE-T93
+{
+    if (!path)
+        return "";
+    const char *last = path;
+    for (const char *p = path; *p; ++p)
+    {
+        if (*p == '/' || *p == '\\')
+            last = p + 1;
+    }
+    return last;
+}
+
+VkResult probeVkAlloc(VkDevice dev, const VkMemoryAllocateInfo *pAllocInfo,
+                      const VkAllocationCallbacks *pAlloc, VkDeviceMemory *pMem, const char *file) // PROBE-T93
+{
+    const VkResult res = vkAllocateMemory(dev, pAllocInfo, pAlloc, pMem);
+    if (probeMemLogOn() && res == VK_SUCCESS && pAllocInfo && pMem && *pMem != VK_NULL_HANDLE)
+    {
+        static VkPhysicalDeviceMemoryProperties s_memProps{};
+        static bool s_memPropsInit = false;
+        bool devLocal = false;
+        {
+            std::lock_guard<std::mutex> lk(s_probeVkMemMtx);
+            if (!s_memPropsInit)
+            {
+                VkPhysicalDevice pd = ps2xSdlVkPhysicalDevice();
+                if (pd != VK_NULL_HANDLE)
+                {
+                    vkGetPhysicalDeviceMemoryProperties(pd, &s_memProps);
+                    s_memPropsInit = true;
+                }
+            }
+            if (s_memPropsInit && pAllocInfo->memoryTypeIndex < s_memProps.memoryTypeCount)
+            {
+                devLocal = (s_memProps.memoryTypes[pAllocInfo->memoryTypeIndex].propertyFlags &
+                            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
+            }
+            s_probeVkMemMap[*pMem] = ProbeVkMemInfo{
+                static_cast<uint64_t>(pAllocInfo->allocationSize),
+                devLocal,
+                probeBaseName(file)};
+        }
+    }
+    return res;
+}
+
+void probeVkFree(VkDevice dev, VkDeviceMemory mem, const VkAllocationCallbacks *pAlloc) // PROBE-T93
+{
+    if (probeMemLogOn() && mem != VK_NULL_HANDLE)
+    {
+        std::lock_guard<std::mutex> lk(s_probeVkMemMtx);
+        s_probeVkMemMap.erase(mem);
+    }
+    vkFreeMemory(dev, mem, pAlloc);
+}
+
+#define vkAllocateMemory(dev, pAi, pCb, pMem) probeVkAlloc((dev), (pAi), (pCb), (pMem), __FILE__) // PROBE-T93
+#define vkFreeMemory(dev, mem, pCb) probeVkFree((dev), (mem), (pCb)) // PROBE-T93
+
 struct PushConstants
 {
     float uFlip[4];
@@ -4955,6 +5035,57 @@ void waterDrawDebug(const RdEnhanceFrame &frame, bool useMsaa); // FEAT-WATER1
 #include "rd_dof_vk.inc" // FEAT-DOF1
 #include "rd_water_vk.inc" // FEAT-WATER1
 
+#undef vkAllocateMemory // PROBE-T93
+#undef vkFreeMemory // PROBE-T93
+
+void logVkMemStatsInternal() // PROBE-T93
+{
+    if (!probeMemLogOn())
+        return;
+    uint64_t totalBytes = 0;
+    uint64_t devBytes = 0;
+    uint64_t hostBytes = 0;
+    size_t totalCount = 0;
+    struct FileAgg { uint64_t bytes = 0; uint32_t count = 0; };
+    std::unordered_map<std::string, FileAgg> byFile;
+    {
+        std::lock_guard<std::mutex> lk(s_probeVkMemMtx);
+        totalCount = s_probeVkMemMap.size();
+        for (const auto &kv : s_probeVkMemMap)
+        {
+            const ProbeVkMemInfo &info = kv.second;
+            totalBytes += info.bytes;
+            if (info.deviceLocal)
+                devBytes += info.bytes;
+            else
+                hostBytes += info.bytes;
+            auto &agg = byFile[info.file];
+            agg.bytes += info.bytes;
+            ++agg.count;
+        }
+    }
+    std::vector<std::pair<std::string, FileAgg>> sorted(byFile.begin(), byFile.end());
+    std::sort(sorted.begin(), sorted.end(), [](const auto &a, const auto &b) {
+        return a.second.bytes > b.second.bytes;
+    });
+    std::string detail;
+    for (const auto &kv : sorted)
+    {
+        char buf[96];
+        std::snprintf(buf, sizeof(buf), " %s=%.2fMB(%u)",
+                      kv.first.c_str(),
+                      static_cast<double>(kv.second.bytes) / (1024.0 * 1024.0),
+                      kv.second.count);
+        detail += buf;
+    }
+    ps2xSafeLog("[mem] vk: total=%.2fMB dev=%.2fMB host=%.2fMB cnt=%zu%s\n",
+                static_cast<double>(totalBytes) / (1024.0 * 1024.0),
+                static_cast<double>(devBytes) / (1024.0 * 1024.0),
+                static_cast<double>(hostBytes) / (1024.0 * 1024.0),
+                totalCount,
+                detail.c_str());
+}
+
 } // namespace rdgfx_vk
 
 // FEAT-ENH1
@@ -5065,4 +5196,8 @@ uint32_t ps2xProbeGetLast3dDrawCount() { return rdgfx_vk::s_probeLast3dCount.loa
 int ps2xWaterCutoutDepthThreshold() { return rdgfx_vk::s_cutoutDepthThresh.load(std::memory_order_relaxed); }
 void ps2xWaterSetCutoutDepthThreshold(int v) { rdgfx_vk::s_cutoutDepthThresh.store(std::clamp(v, 0, 96), std::memory_order_relaxed); }
 
+void ps2xRdVkLogMemStats() { rdgfx_vk::logVkMemStatsInternal(); } // PROBE-T93
+
+#else
+void ps2xRdVkLogMemStats() {} // PROBE-T93
 #endif // PS2X_HAS_SDL3
