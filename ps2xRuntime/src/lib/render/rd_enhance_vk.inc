@@ -4154,6 +4154,16 @@ void enhEnsureGlossStage(const std::string &stage)
         return;
     s_glossStage = stage;
     enhComputeGlossBoundsLocked();
+    if (ps2xReadyLogEnabled()) // PROBE-T100
+    {
+        static uint64_t s_readyGlossSeq = 0;
+        const uint64_t rseq = ps2xReadyStageSeq();
+        if (rseq != 0 && rseq != s_readyGlossSeq)
+        {
+            s_readyGlossSeq = rseq;
+            ps2xReadyLog(stage.c_str(), "ready", "item=gloss_stage");
+        }
+    }
     std::fill(s_glossCpu.begin(), s_glossCpu.end(), uint8_t{0});
     s_glossUnsaved = false;
     if (!stage.empty())
@@ -5935,6 +5945,16 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
     {
         s_loggedStage = stage;
         ps2xSafeLog("[enh] effects on stage=%s\n", stage.c_str());
+    }
+    if (ps2xReadyLogEnabled()) // PROBE-T100
+    {
+        static uint64_t s_readyEnhSeq = 0;
+        const uint64_t rseq = ps2xReadyStageSeq();
+        if (rseq != 0 && rseq != s_readyEnhSeq)
+        {
+            s_readyEnhSeq = rseq;
+            ps2xReadyLog(stage.c_str(), "ready", "item=effects_on");
+        }
     }
 
     perfHudWriteTimestamp(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, kPerfTsShadow0); // FEAT-PERFHUD

@@ -57,6 +57,12 @@ VkImageView ps2xSdlVkCurrentSwapView();
 bool ps2xSdlImGuiRecord(VkCommandBuffer cb, VkImage swapImage, VkImageView swapView, uint32_t w, uint32_t h);
 extern int ps2xGfxGetAspectMode(); // FIX-P2
 extern void ps2xSafeLog(const char *fmt, ...); // FEAT-ENH1: raw stderr is redirected to NUL
+extern bool ps2xReadyLogEnabled(); // PROBE-T100
+extern uint64_t ps2xReadyStageSeq(); // PROBE-T100
+extern double ps2xReadySinceEntryMs(); // PROBE-T100
+extern void ps2xReadyLog(const char *stageOverride, const char *ev, const char *fmt, ...); // PROBE-T100
+extern uint64_t ps2xSceneryStageSeq();
+extern void ps2xSceneryNoteWaterDrawn(uint64_t stageSeq, uint64_t scnGen);
 extern "C" bool ps2xRdDrawProfIn3d(); // PROBE-FG5
 extern "C" void ps2xRdDrawProfAddVk(int64_t stateBindTicks, int64_t uniformTicks, int64_t drawCallTicks,
                                     uint64_t nStateChanges, uint64_t nUniformUpdates, uint64_t nDraws); // PROBE-FG5
@@ -192,6 +198,53 @@ void probeVkFree(VkDevice dev, VkDeviceMemory mem, const VkAllocationCallbacks *
 
 #define vkAllocateMemory(dev, pAi, pCb, pMem) probeVkAlloc((dev), (pAi), (pCb), (pMem), __FILE__) // PROBE-T93
 #define vkFreeMemory(dev, mem, pCb) probeVkFree((dev), (mem), (pCb)) // PROBE-T93
+
+VkResult probeVkCreateGraphicsPipelines(VkDevice dev, VkPipelineCache cache, uint32_t count,
+                                        const VkGraphicsPipelineCreateInfo *pInfos,
+                                        const VkAllocationCallbacks *pAlloc, VkPipeline *pPipes,
+                                        const char *file, int line) // PROBE-T100
+{
+    const bool logOn = ps2xReadyLogEnabled();
+    const auto t0 = logOn ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const VkResult res = vkCreateGraphicsPipelines(dev, cache, count, pInfos, pAlloc, pPipes);
+    if (logOn && res == VK_SUCCESS)
+    {
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        const double sinceEntry = ps2xReadySinceEntryMs();
+        if (ms > 2.0 && sinceEntry >= 0.0 && sinceEntry <= 10000.0)
+        {
+            ps2xReadyLog(nullptr, "pipe", "kind=gfx count=%u ms=%.2f loc=%s:%d",
+                         count, ms, probeBaseName(file), line);
+        }
+    }
+    return res;
+}
+
+VkResult probeVkCreateComputePipelines(VkDevice dev, VkPipelineCache cache, uint32_t count,
+                                       const VkComputePipelineCreateInfo *pInfos,
+                                       const VkAllocationCallbacks *pAlloc, VkPipeline *pPipes,
+                                       const char *file, int line) // PROBE-T100
+{
+    const bool logOn = ps2xReadyLogEnabled();
+    const auto t0 = logOn ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const VkResult res = vkCreateComputePipelines(dev, cache, count, pInfos, pAlloc, pPipes);
+    if (logOn && res == VK_SUCCESS)
+    {
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        const double sinceEntry = ps2xReadySinceEntryMs();
+        if (ms > 2.0 && sinceEntry >= 0.0 && sinceEntry <= 10000.0)
+        {
+            ps2xReadyLog(nullptr, "pipe", "kind=comp count=%u ms=%.2f loc=%s:%d",
+                         count, ms, probeBaseName(file), line);
+        }
+    }
+    return res;
+}
+
+#define vkCreateGraphicsPipelines(dev, cache, count, pInfos, pAlloc, pPipes) \
+    probeVkCreateGraphicsPipelines((dev), (cache), (count), (pInfos), (pAlloc), (pPipes), __FILE__, __LINE__) // PROBE-T100
+#define vkCreateComputePipelines(dev, cache, count, pInfos, pAlloc, pPipes) \
+    probeVkCreateComputePipelines((dev), (cache), (count), (pInfos), (pAlloc), (pPipes), __FILE__, __LINE__) // PROBE-T100
 
 struct PushConstants
 {
@@ -600,6 +653,7 @@ struct RdVkState
     // FEAT-ENH2: transform of this frame's largest 3D draw (tracked only with a debug view)
     bool enhTrack = false;
     uint32_t enh3dCount = 0;
+    uint64_t ready3dTris = 0; // PROBE-T100
     float enhFlip[4] = {};
     float enhVpA[4] = {};
     float enhVpB[4] = {};
@@ -2917,6 +2971,7 @@ void beginFrame()
     s_vk.stStatScreen = 0;
     s_vk.stStatZWrite = 0; // FEAT-T65
     s_vk.probe3dDrawIdx = 0; // PROBE-T63
+    s_vk.ready3dTris = 0; // PROBE-T100
     s_vk.probeEnhanceMarkerIdx = -1;
     s_vk.probeDrawOrder.clear();
     s_vk.probeDumpingThisFrame = s_probeDumpReq.exchange(false, std::memory_order_relaxed);
@@ -3012,6 +3067,32 @@ void endFrame()
     if (!s_vk.initialized || !s_vk.frameActive)
         return;
     s_probeLast3dCount.store(s_vk.probe3dDrawIdx, std::memory_order_relaxed); // PROBE-T63
+    if (ps2xReadyLogEnabled()) // PROBE-T100
+    {
+        static bool s_readyHas3d = false;
+        static uint32_t s_readyPrevBatches = 0;
+        static uint64_t s_readyPrevTris = 0;
+        const bool has3d = (s_vk.probe3dDrawIdx > 0u);
+        if (has3d != s_readyHas3d)
+        {
+            if (has3d)
+            {
+                ps2xReadyLog(nullptr, "view3d", "state=resume batches=%u tris=%llu",
+                             s_vk.probe3dDrawIdx, static_cast<unsigned long long>(s_vk.ready3dTris));
+            }
+            else
+            {
+                ps2xReadyLog(nullptr, "view3d", "state=stop batches=0 tris=0 prevBatches=%u prevTris=%llu",
+                             s_readyPrevBatches, static_cast<unsigned long long>(s_readyPrevTris));
+            }
+            s_readyHas3d = has3d;
+        }
+        if (has3d)
+        {
+            s_readyPrevBatches = s_vk.probe3dDrawIdx;
+            s_readyPrevTris = s_vk.ready3dTris;
+        }
+    }
     if (s_vk.probeDumpingThisFrame)
     {
         s_vk.probeDumpingThisFrame = false;
@@ -3759,6 +3840,7 @@ bool probeHandle3dDraw(uint32_t vertCount) // PROBE-T63: count, optionally dump,
     if (!is3d)
         return true;
     const uint32_t drawIdx = ++s_vk.probe3dDrawIdx;
+    s_vk.ready3dTris += vertCount / 3u; // PROBE-T100
     if (s_vk.probeDumpingThisFrame)
     {
         RdVkState::DrawOrderEntry e{};
@@ -5051,6 +5133,8 @@ void waterDrawDebug(const RdEnhanceFrame &frame, bool useMsaa); // FEAT-WATER1
 
 #undef vkAllocateMemory // PROBE-T93
 #undef vkFreeMemory // PROBE-T93
+#undef vkCreateGraphicsPipelines // PROBE-T100
+#undef vkCreateComputePipelines // PROBE-T100
 
 void logVkMemStatsInternal() // PROBE-T93
 {

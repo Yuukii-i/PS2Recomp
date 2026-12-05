@@ -2,6 +2,16 @@
 #include "rd_bounce.h"
 #include "rd_lamps.h" // FEAT-T5
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -15,6 +25,9 @@
 #include <vector>
 
 extern void ps2xSafeLog(const char *fmt, ...);
+extern bool ps2xReadyLogEnabled();
+extern uint64_t ps2xReadyStageSeq();
+extern void ps2xReadyLog(const char *stageOverride, const char *ev, const char *fmt, ...);
 
 namespace
 {
@@ -408,6 +421,13 @@ struct BounceState
 
 BounceState s_bounce;
 
+void setBelowNormalThreadPriority()
+{
+#ifdef _WIN32
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
+}
+
 std::vector<Vec3> makeSphereRays()
 {
     std::vector<Vec3> dirs(kRaysPerProbe);
@@ -616,19 +636,38 @@ std::shared_ptr<const RdBounceGrid> runBakeJob(const BakeJob &job)
         {0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, -1.0f}};
     const Vec3 skyTerm{0.15f, 0.20f, 0.28f};
 
-    size_t raysTraced = 0;
-    for (uint32_t iz = 0; iz < nz; ++iz)
-    {
-        for (uint32_t iy = 0; iy < ny; ++iy)
+    const unsigned hc = std::thread::hardware_concurrency();
+    const unsigned avail = (hc > 2u) ? (hc - 2u) : 1u;
+    const unsigned numThreads = std::clamp(avail, 1u, 8u);
+    const size_t workerCount = std::min<size_t>(numThreads, std::max<size_t>(1u, totalProbes));
+
+    std::atomic<size_t> nextProbe{0};
+    std::atomic<bool> cancelled{false};
+    std::atomic<size_t> raysTraced{0};
+
+    auto bakeWorker = [&](bool isHelper) {
+        if (isHelper)
+            setBelowNormalThreadPriority();
+        size_t localRays = 0;
+        constexpr size_t kChunk = 64u;
+        for (;;)
         {
-            for (uint32_t ix = 0; ix < nx; ++ix)
+            if (s_bounce.stop || s_bounce.activeJobId.load(std::memory_order_relaxed) != job.id ||
+                cancelled.load(std::memory_order_relaxed))
             {
-                const size_t pIdx = (static_cast<size_t>(iz) * ny + iy) * nx + ix;
-                if ((pIdx & 63u) == 0u)
-                {
-                    if (s_bounce.stop || s_bounce.activeJobId.load(std::memory_order_relaxed) != job.id)
-                        return nullptr;
-                }
+                cancelled.store(true, std::memory_order_relaxed);
+                break;
+            }
+            const size_t start = nextProbe.fetch_add(kChunk, std::memory_order_relaxed);
+            if (start >= totalProbes)
+                break;
+            const size_t end = std::min(start + kChunk, totalProbes);
+            for (size_t pIdx = start; pIdx < end; ++pIdx)
+            {
+                const uint32_t ix = static_cast<uint32_t>(pIdx % nx);
+                const uint32_t rem = static_cast<uint32_t>(pIdx / nx);
+                const uint32_t iy = rem % ny;
+                const uint32_t iz = rem / ny;
 
                 const Vec3 probePos{
                     minX + static_cast<float>(ix) * cell,
@@ -645,7 +684,7 @@ std::shared_ptr<const RdBounceGrid> runBakeJob(const BakeJob &job)
                     float hitT = 0.0f, bu = 0.0f, bv = 0.0f;
                     uint32_t triIdx = UINT32_MAX;
                     const bool hit = bvh.closestHit(probePos, rd, hitT, triIdx, bu, bv);
-                    ++raysTraced;
+                    ++localRays;
 
                     Vec3 rad{0.0f, 0.0f, 0.0f};
                     if (hit)
@@ -669,7 +708,7 @@ std::shared_ptr<const RdBounceGrid> runBakeJob(const BakeJob &job)
                         {
                             const Vec3 hitPos = probePos + rd * hitT + nSide * kShadowEps;
                             vis = bvh.anyHit(hitPos, job.sunDir) ? 0.0f : 1.0f;
-                            ++raysTraced;
+                            ++localRays;
                         }
                         const Vec3 irr = job.sunColor * (ndotl * vis) + skyTerm;
                         rad = albedo * irr;
@@ -703,16 +742,35 @@ std::shared_ptr<const RdBounceGrid> runBakeJob(const BakeJob &job)
                 }
             }
         }
+        raysTraced.fetch_add(localRays, std::memory_order_relaxed);
+    };
+
+    std::vector<std::thread> helpers;
+    if (workerCount > 1u)
+    {
+        helpers.reserve(workerCount - 1u);
+        for (size_t t = 1u; t < workerCount; ++t)
+            helpers.emplace_back(bakeWorker, true);
     }
+    bakeWorker(false);
+    for (std::thread &th : helpers)
+    {
+        if (th.joinable())
+            th.join();
+    }
+    if (cancelled.load(std::memory_order_relaxed) ||
+        s_bounce.stop || s_bounce.activeJobId.load(std::memory_order_relaxed) != job.id)
+        return nullptr;
 
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     ps2xSafeLog("[bounce] probes=%zu tris=%zu rays=%zu ms=%.0f reason=%s\n",
-                totalProbes, bvh.tris.size(), raysTraced, ms, job.reason); // FEAT-BOUNCE2
+                totalProbes, bvh.tris.size(), raysTraced.load(std::memory_order_relaxed), ms, job.reason); // FEAT-BOUNCE2
     return grid;
 }
 
 void workerLoop()
 {
+    setBelowNormalThreadPriority();
     for (;;)
     {
         BakeJob job;
@@ -734,10 +792,26 @@ void workerLoop()
 
         auto mutableResult = std::const_pointer_cast<RdBounceGrid>(result);
         mutableResult->generation = s_bounce.generation.fetch_add(1u, std::memory_order_relaxed) + 1u;
+        const size_t totalProbesPub = mutableResult->nx * mutableResult->ny * mutableResult->nz;
+        bool publishedNow = false;
         {
             std::lock_guard<std::mutex> lock(s_bounce.pubMutex);
             if (!s_bounce.stop && s_bounce.activeJobId.load(std::memory_order_relaxed) == job.id)
+            {
                 s_bounce.published = std::move(mutableResult);
+                publishedNow = true;
+            }
+        }
+        if (publishedNow && ps2xReadyLogEnabled())
+        {
+            static uint64_t s_readyBounceSeq = 0;
+            const uint64_t rseq = ps2xReadyStageSeq();
+            if (rseq != 0 && rseq != s_readyBounceSeq)
+            {
+                s_readyBounceSeq = rseq;
+                ps2xReadyLog(job.stage.c_str(), "ready", "item=bounce probes=%zu reason=%s",
+                             totalProbesPub, job.reason ? job.reason : "-");
+            }
         }
     }
 }

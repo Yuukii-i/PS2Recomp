@@ -9,6 +9,8 @@
 #include <chrono>
 #include <cmath> // FEAT-SCN8
 #include <condition_variable>
+#include <cstdarg>
+#include <cstdio>
 #include <cstdlib> // FEAT-SCN5
 #include <cstring>
 #include <mutex>
@@ -16,6 +18,63 @@
 #include <thread>
 
 extern void ps2xSafeLog(const char *fmt, ...);
+
+namespace { // PROBE-T100: shared ready-log steady clock & per-level-entry state
+const auto s_readyClockT0 = std::chrono::steady_clock::now();
+std::atomic<uint64_t> s_readyEntrySeq{0};
+std::atomic<int64_t> s_readyEntryNs{0};
+std::mutex s_readyStageMutex;
+std::string s_readyStageName;
+} // namespace
+
+bool ps2xReadyLogEnabled() {
+    static const bool s_on = []() {
+        const char *e = std::getenv("PS2X_READY_LOG");
+        return e && std::strcmp(e, "1") == 0;
+    }();
+    return s_on;
+}
+
+double ps2xReadyLogMs() {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - s_readyClockT0).count();
+}
+
+uint64_t ps2xReadyStageSeq() {
+    return s_readyEntrySeq.load(std::memory_order_acquire);
+}
+
+double ps2xReadySinceEntryMs() {
+    const int64_t entryNs = s_readyEntryNs.load(std::memory_order_acquire);
+    if (entryNs <= 0) return -1.0;
+    const int64_t nowNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now() - s_readyClockT0).count();
+    return static_cast<double>(nowNs - entryNs) * 1e-6;
+}
+
+void ps2xReadyLog(const char *stageOverride, const char *ev, const char *fmt, ...) {
+    if (!ps2xReadyLogEnabled()) return;
+    const double tMs = ps2xReadyLogMs();
+    std::string st;
+    if (stageOverride) {
+        st = stageOverride;
+    } else {
+        std::lock_guard<std::mutex> lock(s_readyStageMutex);
+        st = s_readyStageName;
+    }
+    if (st.empty()) st = "-";
+    char detail[512];
+    detail[0] = '\0';
+    if (fmt && *fmt) {
+        va_list ap;
+        va_start(ap, fmt);
+        std::vsnprintf(detail, sizeof(detail), fmt, ap);
+        va_end(ap);
+    }
+    if (detail[0] != '\0')
+        ps2xSafeLog("[ready] t=%.1f stage=%s ev=%s %s\n", tMs, st.c_str(), ev, detail);
+    else
+        ps2xSafeLog("[ready] t=%.1f stage=%s ev=%s\n", tMs, st.c_str(), ev);
+}
 
 namespace {
 
@@ -182,37 +241,57 @@ void workerLoop() {
     uint64_t pendingLayoutHash = 0;
     uint64_t publishedLayoutHash = 0;
     uint64_t publishedMatrixHash = 0;
+    std::string lastDataLogStage;
+    uint64_t lastDataLogHash = 0;
+    uint64_t lastReadyPubSeq = 0;
+    bool slowCadence = true;
+    auto pendingSince = std::chrono::steady_clock::now();
+    auto unchangedSince = std::chrono::steady_clock::now();
 
     for (;;) {
+        const bool readyLog = ps2xReadyLogEnabled();
         {
             std::unique_lock<std::mutex> lock(s_ctrlMutex);
-            s_cv.wait_for(lock, std::chrono::milliseconds(1000), [] { return s_stop; });
+            s_cv.wait_for(lock, std::chrono::milliseconds(slowCadence ? 1000 : 100), [] { return s_stop; });
             if (s_stop) break;
         }
+
+        const auto now = std::chrono::steady_clock::now();
 
         const uint8_t *rdram = s_rdram.load(std::memory_order_acquire);
         if (!rdram || !ps2xEnhanceOn()) {
             hasPending = false;
+            pendingLayoutHash = 0;
             publishedLayoutHash = 0;
             publishedMatrixHash = 0;
+            slowCadence = true;
             dropPublished();
             continue;
         }
 
         const uint64_t seqBefore = s_stageSeq.load(std::memory_order_acquire); // FEAT-SCN2
         const std::string stage = readStageName(rdram);
+        if (readyLog && stage != lastDataLogStage) {
+            lastDataLogStage = stage;
+            lastDataLogHash = 0;
+        }
+        const bool inStage = (stage.rfind("/stage/", 0) == 0);
         if (stage != lastStage) {
             lastStage = stage;
             hasPending = false;
+            pendingLayoutHash = 0;
             publishedLayoutHash = 0;
             publishedMatrixHash = 0;
+            slowCadence = !inStage;
             dropPublished();
         }
 
-        if (stage.rfind("/stage/", 0) != 0) {
+        if (!inStage) {
             hasPending = false;
+            pendingLayoutHash = 0;
             publishedLayoutHash = 0;
             publishedMatrixHash = 0;
+            slowCadence = true;
             dropPublished();
             continue;
         }
@@ -224,9 +303,18 @@ void workerLoop() {
 
         if (s_stageSeq.load(std::memory_order_acquire) != seqBefore || readStageName(rdram) != stage) { // FEAT-SCN2
             hasPending = false;
+            pendingLayoutHash = 0;
             publishedLayoutHash = 0;
             publishedMatrixHash = 0;
+            slowCadence = false;
             continue;
+        }
+
+        if (readyLog && ok && decoded->layoutHash != lastDataLogHash) {
+            lastDataLogHash = decoded->layoutHash;
+            ps2xReadyLog(stage.c_str(), "data", "hash=%016llx tris=%zu decodeMs=%.1f",
+                         static_cast<unsigned long long>(decoded->layoutHash),
+                         decoded->triangleCount(), ms);
         }
 
         if (!ok) {
@@ -237,6 +325,11 @@ void workerLoop() {
         if (!hasPending || decoded->layoutHash != pendingLayoutHash) {
             hasPending = true;
             pendingLayoutHash = decoded->layoutHash;
+            pendingSince = now;
+            continue;
+        }
+
+        if (!slowCadence && (now - pendingSince < std::chrono::milliseconds(300))) {
             continue;
         }
 
@@ -250,8 +343,10 @@ void workerLoop() {
             std::lock_guard<std::mutex> lock(s_pubMutex);
             if (s_stageSeq.load(std::memory_order_acquire) != seqBefore || stage != s_liveStage) { // FEAT-SCN2
                 hasPending = false;
+                pendingLayoutHash = 0;
                 publishedLayoutHash = 0;
                 publishedMatrixHash = 0;
+                slowCadence = false;
                 continue;
             }
             const bool needPublish = (!s_published || layoutChanged || matrixChanged);
@@ -263,8 +358,15 @@ void workerLoop() {
                 s_generation++;
                 publishedLayoutHash = decoded->layoutHash;
                 publishedMatrixHash = decoded->matrixHash;
+                unchangedSince = now;
                 publishShadowModels(decoded->shadowModels); // FEAT-SCN5
                 if (isNewLayout) {
+                    const uint64_t rseq = ps2xReadyStageSeq();
+                    if (readyLog && rseq != 0 && rseq != lastReadyPubSeq) {
+                        lastReadyPubSeq = rseq;
+                        ps2xReadyLog(stage.c_str(), "ready", "item=scenery_publish pieces=%zu tris=%zu ms=%.1f",
+                                     decoded->pieces.size(), decoded->triangleCount(), ms);
+                    }
                     ps2xSafeLog("[scenery] stage=%s pieces=%zu triangles=%zu ms=%.1f\n",
                                 stage.c_str(), decoded->pieces.size(), decoded->triangleCount(), ms);
                     size_t trisTextured = 0; // FEAT-GRASSTEX
@@ -280,6 +382,8 @@ void workerLoop() {
                                 decoded->textures.size(), decoded->missingTextures, trisTextured, trisTotal);
                     ps2xSafeLog("[scenery] overlays=%zu\n", decoded->shadowModels.size()); // FEAT-SCN5
                 }
+            } else if (!slowCadence && s_published && (now - unchangedSince >= std::chrono::seconds(5))) {
+                slowCadence = true;
             }
         }
     }
@@ -295,6 +399,8 @@ struct WaterTransBackup {
     float origTy = 0.0f;
 };
 std::atomic<bool> s_hideGameWater{false};
+std::atomic<uint64_t> s_waterDrawnStageSeq{0};
+std::atomic<uint64_t> s_waterDrawnScnGen{0};
 std::mutex s_waterPatchMutex;
 std::vector<WaterTransBackup> s_waterPatched;
 
@@ -440,25 +546,61 @@ void ps2xSetHideGameWater(bool on) { // FEAT-WATER1
     s_hideGameWater.store(on, std::memory_order_release);
 }
 
+uint64_t ps2xSceneryStageSeq() {
+    return s_stageSeq.load(std::memory_order_acquire);
+}
+
+void ps2xSceneryNoteWaterDrawn(uint64_t stageSeq, uint64_t scnGen) {
+    s_waterDrawnStageSeq.store(stageSeq, std::memory_order_release);
+    s_waterDrawnScnGen.store(scnGen, std::memory_order_release);
+}
+
 void ps2xSceneryTick(const uint8_t *rdram) {
     if (!rdram) return;
     s_rdram.store(rdram, std::memory_order_release);
 
     std::shared_ptr<const RdScenery> curPub; // FEAT-SCN8
+    uint64_t curPubGen = 0;
     const std::string stage = readStageName(rdram); // FEAT-SCN2
     bool stageChanged = false;
+    bool nameChanged = false;
+    std::string prevStage;
     {
         std::lock_guard<std::mutex> lock(s_pubMutex);
         if (stage != s_liveStage) {
+            prevStage = s_liveStage;
             s_liveStage = stage;
             s_stageSeq.fetch_add(1u, std::memory_order_release);
             stageChanged = true;
+            nameChanged = true;
         }
         if (s_published && stage != s_publishedStage) {
             dropPublishedLocked();
             stageChanged = true;
         }
         curPub = s_published; // FEAT-SCN8
+        curPubGen = s_generation;
+    }
+    const uint64_t curStageSeq = s_stageSeq.load(std::memory_order_acquire);
+    if (stageChanged) {
+        s_waterDrawnStageSeq.store(0u, std::memory_order_release);
+        s_waterDrawnScnGen.store(0u, std::memory_order_release);
+    }
+    if (nameChanged) {
+        s_cv.notify_one();
+        {
+            std::lock_guard<std::mutex> rlock(s_readyStageMutex);
+            s_readyStageName = stage;
+        }
+        const int64_t nowNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - s_readyClockT0).count();
+        s_readyEntryNs.store(nowNs, std::memory_order_release);
+        const uint64_t rseq = s_readyEntrySeq.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+        if (ps2xReadyLogEnabled()) {
+            ps2xReadyLog(stage.c_str(), "name", "prev=%s seq=%llu",
+                         prevStage.empty() ? "-" : prevStage.c_str(),
+                         static_cast<unsigned long long>(rseq));
+        }
     }
     if (stageChanged && !stage.empty()) { // FEAT-T11 FEAT-T12
         ps2xTodOnStageChanged(stage.c_str());
@@ -469,8 +611,14 @@ void ps2xSceneryTick(const uint8_t *rdram) {
     const bool enhanceOn = ps2xEnhanceOn();
     const bool hideTest = s_hideGameWater.load(std::memory_order_acquire);
     const RdEnhanceSettings enhSettings = enhanceOn ? ps2xEnhanceSettings() : RdEnhanceSettings{};
-    const bool hideSea = enhanceOn && (hideTest || enhSettings.water.on);
-    const bool hideFoam = enhanceOn && (hideTest || (enhSettings.water.on && !enhSettings.water.foam));
+    const bool waterDrawn = (curPub != nullptr) &&
+                            (curStageSeq != 0u) &&
+                            (curPubGen != 0u) &&
+                            (s_waterDrawnStageSeq.load(std::memory_order_acquire) == curStageSeq) &&
+                            (s_waterDrawnScnGen.load(std::memory_order_acquire) == curPubGen);
+    const bool replaceReady = enhSettings.water.on && waterDrawn;
+    const bool hideSea = enhanceOn && (hideTest || replaceReady);
+    const bool hideFoam = enhanceOn && (hideTest || (replaceReady && !enhSettings.water.foam));
     if (stageChanged || !enhanceOn || (!hideSea && !hideFoam) || !curPub) {
         restoreWaterFlags(rwRdram);
     } else if (!curPub->water.empty()) {
@@ -493,6 +641,15 @@ void ps2xSceneryTick(const uint8_t *rdram) {
                     s_waterPatched.push_back(WaterTransBackup{wp.piece.record, wp.name, origTy});
                 }
                 std::memcpy(rwRdram + wp.piece.record + 0x84u, &kWaterHiddenTy, sizeof(float));
+                if (!wp.isFoam && ps2xReadyLogEnabled()) {
+                    static uint64_t s_readySeaOffSeq = 0;
+                    const uint64_t rseq = ps2xReadyStageSeq();
+                    if (rseq != 0 && rseq != s_readySeaOffSeq) {
+                        s_readySeaOffSeq = rseq;
+                        ps2xReadyLog(stage.c_str(), "seaoff", "record=0x%x name=%s",
+                                     wp.piece.record, wp.name.c_str());
+                    }
+                }
             } else {
                 for (size_t i = 0; i < s_waterPatched.size(); ++i) {
                     if (s_waterPatched[i].record == wp.piece.record) {

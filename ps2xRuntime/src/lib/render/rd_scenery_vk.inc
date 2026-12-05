@@ -306,6 +306,17 @@ bool sceneryEnsureBuffers()
         s_scn.lastLoggedLines = lineCount; // FEAT-SCN4
         ps2xSafeLog("[scenery] gpu verts=%zu lines=%zu\n", s_scn.vertexCount, lineCount);
     }
+    if (ps2xReadyLogEnabled()) // PROBE-T100
+    {
+        static uint64_t s_readyScnGpuSeq = 0;
+        const uint64_t rseq = ps2xReadyStageSeq();
+        if (rseq != 0 && rseq != s_readyScnGpuSeq)
+        {
+            s_readyScnGpuSeq = rseq;
+            ps2xReadyLog(nullptr, "ready", "item=scenery_gpu verts=%zu tris=%zu",
+                         s_scn.vertexCount, s_scn.triIndexCount / 3u);
+        }
+    }
     return true;
 }
 
@@ -880,6 +891,16 @@ bool sceneryUpdateSunMap(const float camPos[3], const float camFwd[3], const flo
 
     s_scn.sunLayoutInit = true;
     s_scn.sunMapValid = true;
+    if (ps2xReadyLogEnabled()) // PROBE-T100
+    {
+        static uint64_t s_readySunSeq = 0;
+        const uint64_t rseq = ps2xReadyStageSeq();
+        if (rseq != 0 && rseq != s_readySunSeq)
+        {
+            s_readySunSeq = rseq;
+            ps2xReadyLog(nullptr, "ready", "item=shadow_sun");
+        }
+    }
     s_scn.sunCachedGen = s_scn.uploadedGen;
     s_scn.sunCachedSnapX = snapX;
     s_scn.sunCachedSnapY = snapY;
@@ -1090,6 +1111,16 @@ bool sceneryUpdateFarMap(const float camPos[3], const float sunDir[3]) // FIX-SC
 
     s_scn.farLayoutInit = true;
     s_scn.farMapValid = true;
+    if (ps2xReadyLogEnabled()) // PROBE-T100
+    {
+        static uint64_t s_readyFarSeq = 0;
+        const uint64_t rseq = ps2xReadyStageSeq();
+        if (rseq != 0 && rseq != s_readyFarSeq)
+        {
+            s_readyFarSeq = rseq;
+            ps2xReadyLog(nullptr, "ready", "item=shadow_far");
+        }
+    }
     s_scn.farCachedGen = s_scn.uploadedGen;
     s_scn.farCachedSnapX = snapX;
     s_scn.farCachedSnapY = snapY;
@@ -1814,6 +1845,16 @@ bool sceneryUpdateCharMap(const float camPos[3], const float camFwd[3], const fl
 
     s_scn.charLayoutInit = true;
     s_scn.charMapValid = true;
+    if (ps2xReadyLogEnabled()) // PROBE-T100
+    {
+        static uint64_t s_readyCharSeq = 0;
+        const uint64_t rseq = ps2xReadyStageSeq();
+        if (rseq != 0 && rseq != s_readyCharSeq)
+        {
+            s_readyCharSeq = rseq;
+            ps2xReadyLog(nullptr, "ready", "item=shadow_char");
+        }
+    }
 
     // Second character map: 2048^2, half extent 1000, centred 800 ahead. // FIX-SCN16
     {

@@ -598,6 +598,17 @@ void reliefEnsureGeometry(const std::shared_ptr<const RdScenery> &scn, uint64_t 
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     ps2xSafeLog("[relief] tris=%zu layers=%u skippedPieces=%zu ms=%.1f\n",
                 verts.size() / 3u, layers, skippedPieces, ms);
+    if (ps2xReadyLogEnabled()) // PROBE-T100
+    {
+        static uint64_t s_readyReliefSeq = 0;
+        const uint64_t rseq = ps2xReadyStageSeq();
+        if (rseq != 0 && rseq != s_readyReliefSeq)
+        {
+            s_readyReliefSeq = rseq;
+            ps2xReadyLog(nullptr, "ready", "item=relief tris=%zu layers=%u ms=%.1f",
+                         verts.size() / 3u, layers, ms);
+        }
+    }
 }
 
 VkImageView reliefView()

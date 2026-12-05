@@ -68,6 +68,7 @@ struct RdWaterVkState
     BufferCopy foamVertexBuffer{}; // FEAT-WATER2
     uint32_t foamVertexCount = 0;
     uint64_t uploadedLayoutHash = 0;
+    uint64_t curScnGen = 0;
     std::vector<WaterRetiredRes> retired;
 
     // FEAT-WATER2 FEAT-WATER3e: 2048x2048 seabed height map + shore distance map (built off hot path)
@@ -919,6 +920,7 @@ void waterEnsureGeometry()
     const std::shared_ptr<const RdScenery> scn = ps2xSceneryCurrent(scnGen);
     if (!scn || scn->water.empty())
     {
+        s_water.curScnGen = 0;
         if (s_water.vertexBuffer.buffer != VK_NULL_HANDLE || s_water.seabedImg != VK_NULL_HANDLE)
         {
             waterRetireGeometry();
@@ -927,6 +929,7 @@ void waterEnsureGeometry()
         }
         return;
     }
+    s_water.curScnGen = scnGen;
     if (scn->layoutHash == s_water.uploadedLayoutHash && s_water.uploadedLayoutHash != 0)
         return;
 
@@ -1098,7 +1101,18 @@ void waterEnsureGeometry()
         }
 
         const float baseY = s_water.baseWaterY;
-        s_waterBuildThread = std::thread([scn, baseY, maxWaterY, minX, minZ, maxX, maxZ, foamMinX, foamMinZ, foamMaxX, foamMaxZ, hasFoamBounds, gen]() {
+        const uint64_t readySeq = ps2xReadyStageSeq(); // PROBE-T100
+        if (ps2xReadyLogEnabled() && readySeq != 0)
+        {
+            static uint64_t s_readyWaterStartSeq = 0;
+            if (readySeq != s_readyWaterStartSeq)
+            {
+                s_readyWaterStartSeq = readySeq;
+                ps2xReadyLog(nullptr, "ready", "item=water_build_start gen=%llu",
+                             static_cast<unsigned long long>(gen));
+            }
+        }
+        s_waterBuildThread = std::thread([scn, baseY, maxWaterY, minX, minZ, maxX, maxZ, foamMinX, foamMinZ, foamMaxX, foamMaxZ, hasFoamBounds, gen, readySeq]() {
             const auto t0 = std::chrono::steady_clock::now();
             const float initMinX = minX - 20.0f, initMinZ = minZ - 20.0f;
             const float initMaxX = maxX + 20.0f, initMaxZ = maxZ + 20.0f;
@@ -1236,6 +1250,16 @@ void waterEnsureGeometry()
                 s_waterCompletedBuild.wh = std::move(wh);
                 s_waterCompletedBuild.travel = std::move(travel);
                 s_waterCompletedBuild.ready = true;
+                if (ps2xReadyLogEnabled() && readySeq != 0) // PROBE-T100
+                {
+                    static uint64_t s_readyWaterDoneSeq = 0;
+                    if (readySeq != s_readyWaterDoneSeq)
+                    {
+                        s_readyWaterDoneSeq = readySeq;
+                        ps2xReadyLog(nullptr, "ready", "item=water_build_done gen=%llu ms=%.1f",
+                                     static_cast<unsigned long long>(gen), ms);
+                    }
+                }
             }
         });
     }
@@ -1878,6 +1902,17 @@ void oceanEnsureAndUpload(float timeSec, const RdEnhanceSettings &s)
         }
         s_oceanFft.uploadedGen = rGen;
         upload = true;
+        if (ps2xReadyLogEnabled()) // PROBE-T100
+        {
+            static uint64_t s_readyOceanSeq = 0;
+            const uint64_t rseq = ps2xReadyStageSeq();
+            if (rseq != 0 && rseq != s_readyOceanSeq)
+            {
+                s_readyOceanSeq = rseq;
+                ps2xReadyLog(nullptr, "ready", "item=water_ocean gen=%llu",
+                             static_cast<unsigned long long>(rGen));
+            }
+        }
     }
     for (uint32_t ci = 0u; ci < kFftCas; ++ci)
     {
@@ -2957,6 +2992,17 @@ void obstEnsureAndUpload(const RdEnhanceSettings &s)
             std::memcpy(s_water.obstStaging.mapped, src.data(), src.size() * sizeof(uint16_t));
             s_obst.uploadedGen = rGen;
             upload = true;
+            if (ps2xReadyLogEnabled() && s_obst.builtMapSeq > 0u) // PROBE-T100
+            {
+                static uint64_t s_readyObstSeq = 0;
+                const uint64_t rseq = ps2xReadyStageSeq();
+                if (rseq != 0 && rseq != s_readyObstSeq)
+                {
+                    s_readyObstSeq = rseq;
+                    ps2xReadyLog(nullptr, "ready", "item=water_obstacle gen=%llu",
+                                 static_cast<unsigned long long>(rGen));
+                }
+            }
         }
         const auto &arrSrc = s_obst.arrivalBufs[fi];
         if (s_water.arrivalStaging.mapped && !arrSrc.empty())
@@ -4304,6 +4350,16 @@ bool waterEnsureDetailAndFoamTex() // FEAT-T35
             s_water.detailUploaded = true;
         if (!s_water.foamTexUploaded && uploadMips(s_water.foamTexImg, RdWaterVkState::kFoamTexSize, RdWaterVkState::kFoamTexMips, 2u, fBytes)) // FEAT-T55
             s_water.foamTexUploaded = true;
+        if (ps2xReadyLogEnabled() && s_water.detailUploaded && s_water.foamTexUploaded) // PROBE-T100
+        {
+            static uint64_t s_readyWaterTexSeq = 0;
+            const uint64_t rseq = ps2xReadyStageSeq();
+            if (rseq != 0 && rseq != s_readyWaterTexSeq)
+            {
+                s_readyWaterTexSeq = rseq;
+                ps2xReadyLog(nullptr, "ready", "item=water_tex");
+            }
+        }
     }
     return true;
 }
@@ -4427,6 +4483,17 @@ void waterDraw(const RdEnhanceFrame &frame, bool useMsaa) // FEAT-WATER2
             s_water.cpuWh = std::move(readyBuild.wh); // FEAT-T6
             s_water.cpuShoreDist = std::move(readyBuild.dist); // FEAT-T14
             ++s_water.mapBuildSeq; // FEAT-T30
+            if (ps2xReadyLogEnabled()) // PROBE-T100
+            {
+                static uint64_t s_readyWaterMapSeq = 0;
+                const uint64_t rseq = ps2xReadyStageSeq();
+                if (rseq != 0 && rseq != s_readyWaterMapSeq)
+                {
+                    s_readyWaterMapSeq = rseq;
+                    ps2xReadyLog(stage.c_str(), "ready", "item=water_map_applied gen=%llu",
+                                 static_cast<unsigned long long>(readyBuild.gen));
+                }
+            }
         }
     }
     if (!s_water.hasWaterBounds || s_water.seabedView == VK_NULL_HANDLE ||
@@ -5275,6 +5342,16 @@ void waterDraw(const RdEnhanceFrame &frame, bool useMsaa) // FEAT-WATER2
         else if (rippleReady)
         {
             s_water.rippleClearedIdle = false;
+            if (ps2xReadyLogEnabled()) // PROBE-T100
+            {
+                static uint64_t s_readyRippleSeq = 0;
+                const uint64_t rseq = ps2xReadyStageSeq();
+                if (rseq != 0 && rseq != s_readyRippleSeq)
+                {
+                    s_readyRippleSeq = rseq;
+                    ps2xReadyLog(stage.c_str(), "ready", "item=water_ripple");
+                }
+            }
             perfHudWriteTimestamp(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, kPerfTsWaterRipple0); // FEAT-T68
         for (int sub = 0; sub < 2; ++sub) // FEAT-T19: 2 simulation sub-steps per frame at fixed dt
         {
@@ -5447,6 +5524,16 @@ void waterDraw(const RdEnhanceFrame &frame, bool useMsaa) // FEAT-WATER2
                      VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         s_water.foamSimActiveIdx = fWrite;
         s_water.foamSimWriteIdx = 1u - s_water.foamSimWriteIdx;
+        if (ps2xReadyLogEnabled()) // PROBE-T100
+        {
+            static uint64_t s_readyFoamSeq = 0;
+            const uint64_t rseq = ps2xReadyStageSeq();
+            if (rseq != 0 && rseq != s_readyFoamSeq)
+            {
+                s_readyFoamSeq = rseq;
+                ps2xReadyLog(stage.c_str(), "ready", "item=water_foam");
+            }
+        }
 
         // FEAT-T52: async 128x128 foam density readback every 5s + auto limiter
         if (s_water.foamReadPending)
@@ -5837,6 +5924,19 @@ void waterDraw(const RdEnhanceFrame &frame, bool useMsaa) // FEAT-WATER2
         vkCmdBindVertexBuffers(s_vk.cmd, 0u, 1u, &s_water.clipVbo[waterQuality].buffer, &vbOff);
         vkCmdBindIndexBuffer(s_vk.cmd, s_water.clipIbo[waterQuality].buffer, 0u, VK_INDEX_TYPE_UINT32);
         vkCmdDrawIndexed(s_vk.cmd, s_water.clipIndexCount[waterQuality], 1u, 0u, 0, 0u);
+        if (settings.water.on && s_water.curScnGen != 0u)
+            ::ps2xSceneryNoteWaterDrawn(::ps2xSceneryStageSeq(), s_water.curScnGen);
+        if (ps2xReadyLogEnabled()) // PROBE-T100
+        {
+            static uint64_t s_readySeaOnSeq = 0;
+            const uint64_t rseq = ps2xReadyStageSeq();
+            if (rseq != 0 && rseq != s_readySeaOnSeq)
+            {
+                s_readySeaOnSeq = rseq;
+                ps2xReadyLog(stage.c_str(), "seaon", "quality=%d indices=%u",
+                             waterQuality, s_water.clipIndexCount[waterQuality]);
+            }
+        }
     }
 
     if (hasSplash) // FEAT-T19 FEAT-T38: draw splash droplets in second pass against scene depth
@@ -5913,6 +6013,16 @@ void waterDraw(const RdEnhanceFrame &frame, bool useMsaa) // FEAT-WATER2
                                     &s_water.splashSets[s_vk.curFrame], 0, nullptr);
             vkCmdPushConstants(s_vk.cmd, s_water.splashPipeLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(spPush), &spPush);
             vkCmdDraw(s_vk.cmd, 6u, static_cast<uint32_t>(gpuData.size()), 0u, 0u);
+            if (ps2xReadyLogEnabled()) // PROBE-T100
+            {
+                static uint64_t s_readySplashSeq = 0;
+                const uint64_t rseq = ps2xReadyStageSeq();
+                if (rseq != 0 && rseq != s_readySplashSeq)
+                {
+                    s_readySplashSeq = rseq;
+                    ps2xReadyLog(stage.c_str(), "ready", "item=water_splash count=%zu", splashCount);
+                }
+            }
         }
     }
     vkCmdEndRendering(s_vk.cmd);
