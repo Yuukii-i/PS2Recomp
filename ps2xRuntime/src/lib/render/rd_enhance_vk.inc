@@ -7598,6 +7598,466 @@ void enhFsrFrame(const RdEnhanceFrame &frame, bool motionValid)
     s_vk.curAtInvert = savedAtInvert;
 }
 
+// FEAT-T112: click-to-identify 3D draws + periodic additive glow measurement (only runs while checkbox is on)
+void emitPickProcessFrame(const RdEnhanceFrame &frame)
+{
+    double clipFromWorld[4][4]{}, inv[4][4]{};
+    const bool hasMat = enhBuildMatrices(frame, clipFromWorld, inv);
+
+    auto wrapGsCoord = [](float num, float vw, float prim) -> float {
+        if (vw == 0.0f || !std::isfinite(prim))
+        {
+            if (num == 0.0f && vw == 0.0f)
+            {
+                prim = 0.0f;
+            }
+            else
+            {
+                uint32_t nu = 0u, wu = 0u;
+                std::memcpy(&nu, &num, 4);
+                std::memcpy(&wu, &vw, 4);
+                const bool signXor = ((nu ^ wu) & 0x80000000u) != 0u;
+                prim = signXor ? -3.4e38f : 3.4e38f;
+            }
+        }
+        const float v16 = prim * 16.0f;
+        if (v16 >= 2147483648.0f) return 4095.9375f;
+        if (v16 <= -2147483648.0f) return 0.0f;
+        return prim - 4096.0f * std::floor(prim / 4096.0f);
+    };
+
+    auto projectVert = [&](const uint8_t *vbBase, size_t vbSize, VkDeviceSize vbOff, uint32_t vIdx,
+                           const PushConstants &pc, const VkViewport &vp,
+                           float &outSx, float &outSy, float &outSz, float &outNdcX, float &outNdcY) -> bool {
+        const size_t vByteOff = static_cast<size_t>(vbOff) + static_cast<size_t>(vIdx) * 32u;
+        if (vByteOff + 16u > vbSize)
+            return false;
+        float pos[4]{};
+        std::memcpy(pos, vbBase + vByteOff, 16u);
+        float clipX = 0.0f, clipY = 0.0f, clipZ = 0.0f, clipW = pos[3];
+        if (pc.uVpB[3] > 0.5f)
+        {
+            const float numX = pos[0] * pc.uVpA[0] + clipW * pc.uVpA[2];
+            const float numY = pos[1] * pc.uVpA[1] + clipW * pc.uVpA[3];
+            const float primX = numX / clipW;
+            const float primY = numY / clipW;
+            float px = numX - clipW * pc.uVpB[0] * (1.0f / 16.0f);
+            float py = numY - clipW * pc.uVpB[1] * (1.0f / 16.0f);
+            if (clipW == 0.0f || !std::isfinite(primX) || primX < 0.0f || primX >= 4096.0f ||
+                !std::isfinite(primY) || primY < 0.0f || primY >= 4096.0f)
+            {
+                px = wrapGsCoord(numX, clipW, primX) * clipW - clipW * pc.uVpB[0] * (1.0f / 16.0f);
+                py = wrapGsCoord(numY, clipW, primY) * clipW - clipW * pc.uVpB[1] * (1.0f / 16.0f);
+            }
+            const float nx = (2.0f * px / pc.uFbSize[0] - clipW) / pc.uVpB[2];
+            const float ny = clipW - 2.0f * py / pc.uFbSize[1];
+            clipX = nx * pc.uFlip[0];
+            clipY = ny * (-pc.uFlip[1]);
+            clipZ = pos[2] * pc.uFlip[2];
+        }
+        else
+        {
+            clipX = pos[0] * pc.uFlip[0];
+            clipY = pos[1] * pc.uFlip[1];
+            clipZ = pos[2] * pc.uFlip[2];
+        }
+        if (pc.uZBias != 0.0f)
+            clipZ -= pc.uZBias * clipW;
+        clipY = -clipY;
+        clipZ = (clipZ + clipW) * 0.5f;
+        if (!(clipW > 1e-6f) || !std::isfinite(clipX) || !std::isfinite(clipY) || !std::isfinite(clipZ))
+            return false;
+        outNdcX = clipX / clipW;
+        outNdcY = clipY / clipW;
+        const float ndcZ = clipZ / clipW;
+        outSx = vp.x + (outNdcX * 0.5f + 0.5f) * vp.width;
+        outSy = vp.y + (outNdcY * 0.5f + 0.5f) * vp.height;
+        outSz = vp.minDepth + ndcZ * (vp.maxDepth - vp.minDepth);
+        return std::isfinite(outSx) && std::isfinite(outSy) && std::isfinite(outSz);
+    };
+
+    auto unprojectNdc = [&](double ndcX, double ndcY, double ndcZ, float outW[3]) -> bool {
+        if (!hasMat)
+            return false;
+        double h[4]{};
+        for (int r = 0; r < 4; ++r)
+            h[r] = inv[r][0] * ndcX + inv[r][1] * ndcY + inv[r][2] * ndcZ + inv[r][3];
+        if (!(std::fabs(h[3]) > 1e-12))
+            return false;
+        outW[0] = static_cast<float>(h[0] / h[3]);
+        outW[1] = static_cast<float>(h[1] / h[3]);
+        outW[2] = static_cast<float>(h[2] / h[3]);
+        return std::isfinite(outW[0]) && std::isfinite(outW[1]) && std::isfinite(outW[2]);
+    };
+
+    auto getDrawBuffers = [&](const RdVkState::EmitDrawRecord &d,
+                              const uint8_t *&vbBase, size_t &vbSize,
+                              const uint8_t *&ibBase, size_t &ibSize) -> bool {
+        const GpuBuffer *vbo = s_vk.vbos.find(d.vboId);
+        if (!vbo || s_vk.curFrame >= vbo->copies.size() || !vbo->copies[s_vk.curFrame].mapped)
+            return false;
+        vbBase = static_cast<const uint8_t *>(vbo->copies[s_vk.curFrame].mapped);
+        vbSize = static_cast<size_t>(vbo->sizeBytes);
+        ibBase = nullptr;
+        ibSize = 0;
+        if (d.indexed)
+        {
+            const GpuBuffer *ebo = s_vk.ebos.find(d.eboId);
+            if (!ebo || s_vk.curFrame >= ebo->copies.size() || !ebo->copies[s_vk.curFrame].mapped)
+                return false;
+            ibBase = static_cast<const uint8_t *>(ebo->copies[s_vk.curFrame].mapped);
+            ibSize = static_cast<size_t>(ebo->sizeBytes);
+        }
+        return true;
+    };
+
+    auto readIndex = [](const RdVkState::EmitDrawRecord &d, const uint8_t *ibBase, size_t ibSize,
+                        uint32_t i, uint32_t &outIdx) -> bool {
+        if (!d.indexed)
+        {
+            outIdx = d.first + i;
+            return true;
+        }
+        if (d.idxType == VK_INDEX_TYPE_UINT32)
+        {
+            const size_t ioff = static_cast<size_t>(d.first + i) * 4u;
+            if (ioff + 4u > ibSize) return false;
+            std::memcpy(&outIdx, ibBase + ioff, 4u);
+            return true;
+        }
+        const size_t ioff = static_cast<size_t>(d.first + i) * 2u;
+        if (ioff + 2u > ibSize) return false;
+        uint16_t idx16 = 0u;
+        std::memcpy(&idx16, ibBase + ioff, 2u);
+        outIdx = idx16;
+        return true;
+    };
+
+    auto computeDrawStats = [&](const RdVkState::EmitDrawRecord &d,
+                                float &outW, float &outH, float outCentroid[3], bool &outHasWorld) -> bool {
+        const uint8_t *vbBase = nullptr, *ibBase = nullptr;
+        size_t vbSize = 0, ibSize = 0;
+        if (!getDrawBuffers(d, vbBase, vbSize, ibBase, ibSize))
+            return false;
+        float minSx = 1e30f, minSy = 1e30f, maxSx = -1e30f, maxSy = -1e30f;
+        double sumW[3] = {0.0, 0.0, 0.0};
+        uint32_t nScreen = 0u, nWorld = 0u;
+        const uint32_t step = (d.count > 1200u) ? (d.count / 600u) : 1u;
+        for (uint32_t i = 0u; i < d.count; i += step)
+        {
+            uint32_t vIdx = 0u;
+            if (!readIndex(d, ibBase, ibSize, i, vIdx))
+                continue;
+            float sx = 0.0f, sy = 0.0f, sz = 0.0f, nx = 0.0f, ny = 0.0f;
+            if (!projectVert(vbBase, vbSize, d.vbOffset, vIdx, d.pc, d.vp, sx, sy, sz, nx, ny))
+                continue;
+            minSx = std::min(minSx, sx); maxSx = std::max(maxSx, sx);
+            minSy = std::min(minSy, sy); maxSy = std::max(maxSy, sy);
+            ++nScreen;
+            float wp[3]{};
+            if (unprojectNdc(nx, ny, sz, wp))
+            {
+                sumW[0] += wp[0]; sumW[1] += wp[1]; sumW[2] += wp[2];
+                ++nWorld;
+            }
+        }
+        if (nScreen == 0u)
+            return false;
+        outW = std::max(0.0f, maxSx - minSx);
+        outH = std::max(0.0f, maxSy - minSy);
+        if (nWorld > 0u)
+        {
+            const double invN = 1.0 / static_cast<double>(nWorld);
+            outCentroid[0] = static_cast<float>(sumW[0] * invN);
+            outCentroid[1] = static_cast<float>(sumW[1] * invN);
+            outCentroid[2] = static_cast<float>(sumW[2] * invN);
+            outHasWorld = true;
+        }
+        else
+        {
+            outCentroid[0] = outCentroid[1] = outCentroid[2] = 0.0f;
+            outHasWorld = false;
+        }
+        return true;
+    };
+
+    // 1. Handle click-to-identify
+    if (s_emitClickPending.exchange(false, std::memory_order_acquire))
+    {
+        float normX = 0.0f, normY = 0.0f;
+        {
+            std::lock_guard<std::mutex> lk(s_emitMutex);
+            normX = s_emitClickNormX;
+            normY = s_emitClickNormY;
+        }
+        const float clickPx = normX * static_cast<float>(s_vk.targetW);
+        const float clickPy = normY * static_cast<float>(s_vk.targetH);
+
+        float curDepth = 1.0f;
+        int bestIdx = -1;
+        float bestZ = 1.0f;
+
+        for (size_t di = 0; di < s_vk.emitDraws.size(); ++di)
+        {
+            const RdVkState::EmitDrawRecord &d = s_vk.emitDraws[di];
+            if (clickPx < static_cast<float>(d.sc.offset.x) ||
+                clickPx >= static_cast<float>(d.sc.offset.x + static_cast<int32_t>(d.sc.extent.width)) ||
+                clickPy < static_cast<float>(d.sc.offset.y) ||
+                clickPy >= static_cast<float>(d.sc.offset.y + static_cast<int32_t>(d.sc.extent.height)))
+                continue;
+
+            const uint8_t *vbBase = nullptr, *ibBase = nullptr;
+            size_t vbSize = 0, ibSize = 0;
+            if (!getDrawBuffers(d, vbBase, vbSize, ibBase, ibSize))
+                continue;
+
+            bool hitDraw = false;
+            float minDrawZ = 1.0f;
+            for (uint32_t ti = 0u; ti + 2u < d.count; ti += 3u)
+            {
+                uint32_t i0 = 0u, i1 = 0u, i2 = 0u;
+                if (!readIndex(d, ibBase, ibSize, ti + 0u, i0) ||
+                    !readIndex(d, ibBase, ibSize, ti + 1u, i1) ||
+                    !readIndex(d, ibBase, ibSize, ti + 2u, i2))
+                    continue;
+                float x0, y0, z0, nx0, ny0;
+                float x1, y1, z1, nx1, ny1;
+                float x2, y2, z2, nx2, ny2;
+                if (!projectVert(vbBase, vbSize, d.vbOffset, i0, d.pc, d.vp, x0, y0, z0, nx0, ny0) ||
+                    !projectVert(vbBase, vbSize, d.vbOffset, i1, d.pc, d.vp, x1, y1, z1, nx1, ny1) ||
+                    !projectVert(vbBase, vbSize, d.vbOffset, i2, d.pc, d.vp, x2, y2, z2, nx2, ny2))
+                    continue;
+                if (clickPx < std::min({x0, x1, x2}) - 0.5f || clickPx > std::max({x0, x1, x2}) + 0.5f ||
+                    clickPy < std::min({y0, y1, y2}) - 0.5f || clickPy > std::max({y0, y1, y2}) + 0.5f)
+                    continue;
+                const float area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
+                if (std::fabs(area) < 1e-6f)
+                    continue;
+                const float invArea = 1.0f / area;
+                const float w0 = ((x1 - clickPx) * (y2 - clickPy) - (y1 - clickPy) * (x2 - clickPx)) * invArea;
+                const float w1 = ((x2 - clickPx) * (y0 - clickPy) - (y2 - clickPy) * (x0 - clickPx)) * invArea;
+                const float w2 = 1.0f - w0 - w1;
+                if (w0 < -1e-4f || w1 < -1e-4f || w2 < -1e-4f)
+                    continue;
+                const float triZ = w0 * z0 + w1 * z1 + w2 * z2;
+                if (triZ < 0.0f || triZ > 1.0f)
+                    continue;
+                if (!hitDraw || triZ < minDrawZ)
+                {
+                    minDrawZ = triZ;
+                    hitDraw = true;
+                }
+            }
+            if (!hitDraw)
+                continue;
+            const bool passes = !d.depthTest || d.depthFunc == rdgfx::DepthFunc::Always || (minDrawZ <= curDepth + 1e-5f);
+            if (!passes)
+                continue;
+            if (d.depthMask)
+                curDepth = minDrawZ;
+            bestIdx = static_cast<int>(di);
+            bestZ = minDrawZ;
+        }
+
+        std::string resultLine;
+        if (bestIdx >= 0)
+        {
+            const RdVkState::EmitDrawRecord &best = s_vk.emitDraws[static_cast<size_t>(bestIdx)];
+            uint64_t texHash = 0ull;
+            uint32_t texW = 0u, texH = 0u;
+            ::ps2xRdLookupTexMeta(best.texId, texHash, texW, texH);
+            const char *blendStr = best.isAdditive ? "add" : (best.blendEnable ? "alpha" : "opaque");
+
+            float scrW = 0.0f, scrH = 0.0f, dummyC[3]{};
+            bool dummyHw = false;
+            computeDrawStats(best, scrW, scrH, dummyC, dummyHw);
+
+            float hitWorld[3]{};
+            if (best.vp.width > 0.0f && best.vp.height > 0.0f)
+            {
+                const double ndcX = (static_cast<double>(clickPx - best.vp.x) / static_cast<double>(best.vp.width)) * 2.0 - 1.0;
+                const double ndcY = (static_cast<double>(clickPy - best.vp.y) / static_cast<double>(best.vp.height)) * 2.0 - 1.0;
+                unprojectNdc(ndcX, ndcY, static_cast<double>(bestZ), hitWorld);
+            }
+
+            uint32_t sameTexDraws = 0u;
+            std::string othersStr;
+            uint32_t othersCount = 0u;
+            for (size_t di = 0; di < s_vk.emitDraws.size(); ++di)
+            {
+                const RdVkState::EmitDrawRecord &other = s_vk.emitDraws[di];
+                uint64_t oh = 0ull;
+                uint32_t ow = 0u, oht = 0u;
+                ::ps2xRdLookupTexMeta(other.texId, oh, ow, oht);
+                const bool same = (texHash != 0ull) ? (oh == texHash) : (other.texId == best.texId);
+                if (!same)
+                    continue;
+                ++sameTexDraws;
+                if (static_cast<int>(di) != bestIdx && othersCount < 4u)
+                {
+                    float sw = 0.0f, sh = 0.0f, oc[3]{};
+                    bool ohw = false;
+                    if (computeDrawStats(other, sw, sh, oc, ohw) && ohw)
+                    {
+                        char obuf[64];
+                        std::snprintf(obuf, sizeof(obuf), "%s(%.1f,%.1f,%.1f)",
+                                      (othersCount > 0u) ? ";" : "", oc[0], oc[1], oc[2]);
+                        othersStr += obuf;
+                        ++othersCount;
+                    }
+                }
+            }
+            if (othersStr.empty())
+                othersStr = "none";
+
+            char buf[512];
+            std::snprintf(buf, sizeof(buf),
+                          "[emit] click tex=%016llx size=%ux%u blend=%s zwrite=%d screen=%ldx%ldpx world=%.1f,%.1f,%.1f model=0 sameTexDraws=%u others=%s",
+                          static_cast<unsigned long long>(texHash), texW, texH, blendStr,
+                          best.depthMask ? 1 : 0,
+                          std::lround(scrW), std::lround(scrH),
+                          hitWorld[0], hitWorld[1], hitWorld[2],
+                          sameTexDraws, othersStr.c_str());
+            resultLine = buf;
+        }
+        else
+        {
+            resultLine = "[emit] click (no 3D draw under cursor)";
+        }
+
+        ps2xSafeLog("%s\n", resultLine.c_str());
+        {
+            std::lock_guard<std::mutex> lk(s_emitMutex);
+            s_emitLastText = std::move(resultLine);
+        }
+    }
+
+    // 2. Periodic [emitscan] of additive 3D draws grouped by texture hash
+    struct EmitScanGroup
+    {
+        uint32_t texW = 0u, texH = 0u;
+        uint32_t count = 0u;
+        double sumW = 0.0, sumH = 0.0;
+        float maxW = 0.0f, maxH = 0.0f;
+        float maxArea = -1.0f;
+        float bigCentroid[3]{};
+        bool bigHasWorld = false;
+    };
+    struct EmitScanTrack
+    {
+        float prevCentroid[3]{};
+        bool hasPrev = false;
+        uint32_t stableFrames = 0u;
+        uint64_t lastSeenFrame = 0ull;
+    };
+    static uint32_t s_lastGen = 0u;
+    static std::unordered_map<uint64_t, EmitScanTrack> s_track;
+    static std::chrono::steady_clock::time_point s_lastLog{};
+    static bool s_hasLastLog = false;
+
+    const uint32_t curGen = s_emitPickGen.load(std::memory_order_relaxed);
+    if (curGen != s_lastGen)
+    {
+        s_track.clear();
+        s_hasLastLog = false;
+        s_lastGen = curGen;
+    }
+
+    std::unordered_map<uint64_t, EmitScanGroup> groups;
+    for (const RdVkState::EmitDrawRecord &d : s_vk.emitDraws)
+    {
+        if (!d.isAdditive || d.isScreenGeo)
+            continue;
+        uint64_t texHash = 0ull;
+        uint32_t texW = 0u, texH = 0u;
+        ::ps2xRdLookupTexMeta(d.texId, texHash, texW, texH);
+        float sw = 0.0f, sh = 0.0f, cen[3]{};
+        bool hw = false;
+        if (!computeDrawStats(d, sw, sh, cen, hw))
+            continue;
+        EmitScanGroup &g = groups[texHash];
+        if (g.count == 0u)
+        {
+            g.texW = texW;
+            g.texH = texH;
+        }
+        ++g.count;
+        g.sumW += sw;
+        g.sumH += sh;
+        g.maxW = std::max(g.maxW, sw);
+        g.maxH = std::max(g.maxH, sh);
+        const float area = sw * sh;
+        if (area > g.maxArea)
+        {
+            g.maxArea = area;
+            g.bigCentroid[0] = cen[0];
+            g.bigCentroid[1] = cen[1];
+            g.bigCentroid[2] = cen[2];
+            g.bigHasWorld = hw;
+        }
+    }
+
+    for (const auto &kv : groups)
+    {
+        const EmitScanGroup &g = kv.second;
+        EmitScanTrack &tr = s_track[kv.first];
+        if (tr.hasPrev && g.bigHasWorld && tr.lastSeenFrame + 1ull == s_vk.enhHostFrame)
+        {
+            const float dx = g.bigCentroid[0] - tr.prevCentroid[0];
+            const float dy = g.bigCentroid[1] - tr.prevCentroid[1];
+            const float dz = g.bigCentroid[2] - tr.prevCentroid[2];
+            if (dx * dx + dy * dy + dz * dz < 1.0f)
+                ++tr.stableFrames;
+            else
+                tr.stableFrames = 0u;
+        }
+        else
+        {
+            tr.stableFrames = 0u;
+        }
+        if (g.bigHasWorld)
+        {
+            tr.prevCentroid[0] = g.bigCentroid[0];
+            tr.prevCentroid[1] = g.bigCentroid[1];
+            tr.prevCentroid[2] = g.bigCentroid[2];
+            tr.hasPrev = true;
+        }
+        tr.lastSeenFrame = s_vk.enhHostFrame;
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+    if (!s_hasLastLog)
+    {
+        s_lastLog = now;
+        s_hasLastLog = true;
+    }
+    else if (std::chrono::duration<double>(now - s_lastLog).count() >= 2.0)
+    {
+        s_lastLog = now;
+        for (auto it = s_track.begin(); it != s_track.end();)
+        {
+            if (s_vk.enhHostFrame > it->second.lastSeenFrame + 120ull)
+                it = s_track.erase(it);
+            else
+                ++it;
+        }
+        std::vector<std::pair<uint64_t, EmitScanGroup>> sorted(groups.begin(), groups.end());
+        std::sort(sorted.begin(), sorted.end(), [](const auto &a, const auto &b) {
+            return a.second.maxArea > b.second.maxArea;
+        });
+        for (const auto &kv : sorted)
+        {
+            const EmitScanGroup &g = kv.second;
+            const uint32_t stable = s_track[kv.first].stableFrames;
+            const double invC = 1.0 / static_cast<double>(g.count);
+            ps2xSafeLog("[emitscan] tex=%016llx size=%ux%u count=%u mean=%.0fx%.0fpx max=%.0fx%.0fpx world=%.1f,%.1f,%.1f stable=%u\n",
+                        static_cast<unsigned long long>(kv.first), g.texW, g.texH, g.count,
+                        g.sumW * invC, g.sumH * invC, g.maxW, g.maxH,
+                        g.bigCentroid[0], g.bigCentroid[1], g.bigCentroid[2], stable);
+        }
+    }
+}
+
 } // namespace
 
 void enhanceApply(const RdEnhanceFrame &frame)
@@ -7661,6 +8121,9 @@ void enhanceApply(const RdEnhanceFrame &frame)
         if (ps2xEnhanceOn()) enhFxGapRecord(kFxGapOther); // FIX-SCN17
         return; // not recording, or nothing rendered yet: the colour target has no content
     }
+
+    if (s_vk.enhEmitPick) // FEAT-T112
+        emitPickProcessFrame(frame);
 
     const bool motionValid = enhStage(frame);
     if (::ps2xFsrVkActive()) // FEAT-FSR2

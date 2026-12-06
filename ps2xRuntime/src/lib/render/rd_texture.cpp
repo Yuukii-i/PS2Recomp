@@ -185,10 +185,33 @@ bool isSharedRegionTexture(unsigned int glId) // FIX-T84
     return glId != 0u && g_regionSharedGlIds.find(glId) != g_regionSharedGlIds.end();
 }
 
+struct RdTexMeta // FEAT-T112
+{
+    uint64_t contentHash = 0;
+    uint32_t w = 0;
+    uint32_t h = 0;
+};
+std::mutex g_texMetaMutex; // FEAT-T112
+std::unordered_map<unsigned int, RdTexMeta> g_texMetaByGlId; // FEAT-T112
+
+void noteGlIdMeta(unsigned int glId, uint64_t cid, uint32_t w, uint32_t h) // FEAT-T112
+{
+    if (glId == 0u)
+        return;
+    std::lock_guard<std::mutex> lk(g_texMetaMutex);
+    g_texMetaByGlId[glId] = RdTexMeta{cid, w, h};
+}
+
 void freeOwnedTexture(unsigned int glId) // FIX-T84
 {
     if (glId != 0u && !isSharedRegionTexture(glId))
+    {
+        {
+            std::lock_guard<std::mutex> lk(g_texMetaMutex);
+            g_texMetaByGlId.erase(glId);
+        }
         rdgfx::freeTexture(glId); // RDG1
+    }
 }
 
 uint64_t fnv1a64(const void *data, size_t len, uint64_t seed = 14695981039346656037ull);
@@ -602,6 +625,7 @@ unsigned int rd6Upload(uint64_t cid, uint32_t w, uint32_t h, uint32_t psm, const
             ps2xSafeLog("[texrep] %s <- %s (%dx%d)\n", idStr, rit->second.c_str(), img.width, img.height);
             UnloadImage(img);
             ++g_replacedSinceLog;
+            noteGlIdMeta(glId, cid, w, h); // FEAT-T112
             return glId;
         }
         if (img.data != nullptr)
@@ -610,8 +634,13 @@ unsigned int rd6Upload(uint64_t cid, uint32_t w, uint32_t h, uint32_t psm, const
         ps2xSafeLog("[texrep] %s: failed to load %s, using decoded texture\n", idStr, rit->second.c_str());
     }
     if (const unsigned int regGlId = rd6TryRegionReplace(cid, w, h, rgba); regGlId != 0u) // FEAT-T70
+    {
+        noteGlIdMeta(regGlId, cid, w, h); // FEAT-T112
         return regGlId;
-    return rdgfx::createTextureRGBA8(rgba.data(), static_cast<int>(w), static_cast<int>(h)); // RDG1
+    }
+    const unsigned int glId = rdgfx::createTextureRGBA8(rgba.data(), static_cast<int>(w), static_cast<int>(h)); // RDG1
+    noteGlIdMeta(glId, cid, w, h); // FEAT-T112
+    return glId;
 }
 
 struct RdTexKey // FEAT-RD3
@@ -2934,5 +2963,29 @@ bool ps2xRdGetClutRgba256(uint64_t tex0, uint64_t texa, uint32_t out[256]) // FI
         else
             out[i] = raw;
     }
+    return true;
+}
+
+bool ps2xRdLookupTexMeta(uint32_t glId, uint64_t &outContentHash, uint32_t &outW, uint32_t &outH) // FEAT-T112
+{
+    if (glId == 0u)
+    {
+        outContentHash = 0ull;
+        outW = 0u;
+        outH = 0u;
+        return false;
+    }
+    std::lock_guard<std::mutex> lk(g_texMetaMutex);
+    auto it = g_texMetaByGlId.find(glId);
+    if (it == g_texMetaByGlId.end())
+    {
+        outContentHash = 0ull;
+        outW = 0u;
+        outH = 0u;
+        return false;
+    }
+    outContentHash = it->second.contentHash;
+    outW = it->second.w;
+    outH = it->second.h;
     return true;
 }

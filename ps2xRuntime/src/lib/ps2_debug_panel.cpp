@@ -90,6 +90,10 @@ extern bool ps2xCadenceActive(); // PROBE-T85
 extern void ps2xCadenceHudGet(uint32_t &game, uint32_t &slow, uint32_t &half, uint32_t &rep, uint32_t &skip); // PROBE-T85
 extern void ps2xCadencePicHudGet(uint32_t &picRep, uint32_t &picSkip); // FIX-T88
 extern bool ps2xRdOrderGet(); // FIX-T88
+extern bool ps2xEmitPickGet(); // FEAT-T112
+extern void ps2xEmitPickSet(bool on); // FEAT-T112
+extern void ps2xEmitPickClick(float normX, float normY); // FEAT-T112
+extern std::string ps2xEmitPickLastText(); // FEAT-T112
 
 namespace
 {
@@ -2502,6 +2506,28 @@ namespace
             slider("Keep bright##darkKeepBright", s.dark.keepbright, 0.0f, 2.0f);
         }
         ImGui::PopID();
+
+        if (group("Emitter pick")) // FEAT-T112
+        {
+            bool emitPick = ::ps2xEmitPickGet();
+            if (ImGui::Checkbox("Pick emitter on click##emitPickOn", &emitPick))
+                ::ps2xEmitPickSet(emitPick);
+            if (emitPick)
+                ImGui::TextDisabled("Left-click in game view to identify draw");
+            const std::string lastEmit = ::ps2xEmitPickLastText();
+            if (!lastEmit.empty())
+                ImGui::TextWrapped("%s", lastEmit.c_str());
+        }
+        ImGui::PopID();
+        if (::ps2xEmitPickGet()) // FEAT-T112
+        {
+            const ImGuiIO &io = ImGui::GetIO();
+            if (!io.WantCaptureMouse && io.DisplaySize.x > 1.0f && io.DisplaySize.y > 1.0f &&
+                ImGui::IsMouseClicked(ImGuiMouseButton_Left))
+            {
+                ::ps2xEmitPickClick(io.MousePos.x / io.DisplaySize.x, io.MousePos.y / io.DisplaySize.y);
+            }
+        }
 
         if (group("Surface shading")) // FEAT-FORM
         {

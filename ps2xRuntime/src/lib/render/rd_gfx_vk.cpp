@@ -57,6 +57,7 @@ VkImageView ps2xSdlVkCurrentSwapView();
 bool ps2xSdlImGuiRecord(VkCommandBuffer cb, VkImage swapImage, VkImageView swapView, uint32_t w, uint32_t h);
 extern int ps2xGfxGetAspectMode(); // FIX-P2
 extern void ps2xSafeLog(const char *fmt, ...); // FEAT-ENH1: raw stderr is redirected to NUL
+extern bool ps2xRdLookupTexMeta(uint32_t glId, uint64_t &outContentHash, uint32_t &outW, uint32_t &outH); // FEAT-T112
 extern bool ps2xReadyLogEnabled(); // PROBE-T100
 extern uint64_t ps2xReadyStageSeq(); // PROBE-T100
 extern double ps2xReadySinceEntryMs(); // PROBE-T100
@@ -495,6 +496,14 @@ struct HandleTable
     }
 };
 
+static std::atomic<bool> s_emitPickOn{false}; // FEAT-T112
+static std::atomic<uint32_t> s_emitPickGen{0u}; // FEAT-T112
+static std::atomic<bool> s_emitClickPending{false}; // FEAT-T112
+static std::mutex s_emitMutex; // FEAT-T112
+static float s_emitClickNormX = 0.0f; // FEAT-T112
+static float s_emitClickNormY = 0.0f; // FEAT-T112
+static std::string s_emitLastText; // FEAT-T112
+
 struct RdVkState
 {
     bool initialized = false;
@@ -705,9 +714,31 @@ struct RdVkState
     };
     bool enhRecordSeeThrough = false; // FEAT-T60
     bool enhRecordAdditive = false; // FEAT-T111
+    bool enhEmitPick = false; // FEAT-T112
     int enhCutoutThresh = 0; // FEAT-T65
     std::vector<SeeThroughDraw> seeThroughDraws; // FEAT-T60
     std::vector<SeeThroughDraw> additiveDraws; // FEAT-T62
+    struct EmitDrawRecord // FEAT-T112
+    {
+        PushConstants pc{};
+        VkViewport vp{};
+        VkRect2D sc{};
+        uint32_t texId = 0;
+        uint32_t vboId = 0;
+        VkDeviceSize vbOffset = 0;
+        uint32_t eboId = 0;
+        VkIndexType idxType = VK_INDEX_TYPE_UINT16;
+        bool indexed = false;
+        uint32_t first = 0;
+        uint32_t count = 0;
+        bool depthTest = false;
+        bool depthMask = true;
+        rdgfx::DepthFunc depthFunc = rdgfx::DepthFunc::Lequal;
+        bool blendEnable = false;
+        bool isAdditive = false;
+        bool isScreenGeo = false;
+    };
+    std::vector<EmitDrawRecord> emitDraws; // FEAT-T112
     uint32_t stStatIncluded = 0; // FEAT-T62
     uint32_t stStatAdditive = 0;
     uint32_t stStatLowAlpha = 0;
@@ -2991,9 +3022,12 @@ void beginFrame()
     s_vk.curFrame = frameIdx;
     s_vk.inRenderPass = false;
     s_vk.firstPassInFrame = true;
-    s_vk.enhTrack = ps2xEnhanceOn() || ps2xEnhanceFgInputsOn(); // FEAT-ENH2 FEAT-ENH4 FEAT-FSR1: need the 3D mapping
+    s_vk.enhEmitPick = s_emitPickOn.load(std::memory_order_relaxed); // FEAT-T112
+    s_vk.enhTrack = ps2xEnhanceOn() || ps2xEnhanceFgInputsOn() || s_vk.enhEmitPick; // FEAT-ENH2 FEAT-ENH4 FEAT-FSR1 FEAT-T112
     s_vk.seeThroughDraws.clear(); // FEAT-T60
     s_vk.additiveDraws.clear(); // FEAT-T62
+    if (s_vk.enhEmitPick || !s_vk.emitDraws.empty()) // FEAT-T112
+        s_vk.emitDraws.clear();
     s_vk.stStatIncluded = 0;
     s_vk.stStatAdditive = 0;
     s_vk.stStatLowAlpha = 0;
@@ -4270,6 +4304,42 @@ static void recordSeeThroughDraw(bool indexed, uint32_t first, uint32_t count, u
     }
 }
 
+static void recordEmitDraw(bool indexed, uint32_t first, uint32_t count, VkIndexType idxType) // FEAT-T112
+{
+    if (!s_vk.enhEmitPick || s_vk.pc.uMode2d != 0 ||
+        ((s_vk.pipeKey.colorMask & 0x07u) == 0u && !s_vk.pipeKey.depthMask) ||
+        !s_vk.lastVpValid || count < 3u)
+        return;
+
+    RdVkState::EmitDrawRecord d{};
+    d.pc = s_vk.pc;
+    d.vp = s_vk.lastVp;
+    d.sc = computeVkScissor();
+    d.texId = (s_vk.pc.uTex != 0) ? s_vk.boundTex[0] : 0u;
+    d.vboId = resolveBoundVbo(&d.vbOffset);
+    if (d.vboId == 0u)
+        return;
+    if (indexed)
+    {
+        d.eboId = resolveBoundEbo();
+        if (d.eboId == 0u)
+            return;
+        d.idxType = idxType;
+    }
+    d.indexed = indexed;
+    d.first = first;
+    d.count = count;
+    d.depthTest = s_vk.pipeKey.depthTest;
+    d.depthMask = s_vk.pipeKey.depthMask;
+    d.depthFunc = s_vk.pipeKey.depthFunc;
+    d.blendEnable = s_vk.pipeKey.blendEnable;
+    d.isAdditive = s_vk.pipeKey.blendEnable &&
+                   (s_vk.pipeKey.eqRgb != rdgfx::BlendEq::Add || s_vk.pipeKey.dstRgb == rdgfx::BlendFactor::One);
+    d.isScreenGeo = !s_vk.pipeKey.depthTest || s_vk.pipeKey.depthFunc == rdgfx::DepthFunc::Always ||
+                    !(s_vk.pc.uVpB[3] > 0.5f);
+    s_vk.emitDraws.push_back(d);
+}
+
 void drawArrays(rdgfx::PrimitiveTopology, int first, int count)
 {
     ProbeDrawScope drawProbe; // PROBE-RDG4P
@@ -4291,6 +4361,8 @@ void drawArrays(rdgfx::PrimitiveTopology, int first, int count)
     const uint32_t firstInst = (fg6StateCacheEnabled() && !s_vk.curDrawCutoutOverride) ? (s_vk.curAtInvert != 0 ? 1u : 0u) : 0u; // FIX-FG8 FEAT-T65
     vkCmdDraw(s_vk.cmd, static_cast<uint32_t>(count), 1, static_cast<uint32_t>(first), firstInst); // FIX-FG8
     recordSeeThroughDraw(false, static_cast<uint32_t>(first), static_cast<uint32_t>(count), firstInst, VK_INDEX_TYPE_UINT16); // FEAT-T60 FEAT-T62 FEAT-T65
+    if (s_vk.enhEmitPick) // FEAT-T112
+        recordEmitDraw(false, static_cast<uint32_t>(first), static_cast<uint32_t>(count), VK_INDEX_TYPE_UINT16);
     if (s_vk.enhTrack) // FEAT-ENH2
         enhTrackDraw(count);
     if (fg5On) // PROBE-FG5
@@ -4341,6 +4413,8 @@ void drawIndexed(rdgfx::PrimitiveTopology, uint32_t first, uint32_t count, bool 
     const uint32_t firstInst = (fg6StateCacheEnabled() && !s_vk.curDrawCutoutOverride) ? (s_vk.curAtInvert != 0 ? 1u : 0u) : 0u; // FIX-FG8 FEAT-T65
     vkCmdDrawIndexed(s_vk.cmd, count, 1, first, 0, firstInst); // FIX-FG8
     recordSeeThroughDraw(true, first, count, firstInst, idxType); // FEAT-T60 FEAT-T62 FEAT-T65
+    if (s_vk.enhEmitPick) // FEAT-T112
+        recordEmitDraw(true, first, count, idxType);
     if (s_vk.enhTrack) // FEAT-ENH2
         enhTrackDraw(count);
     if (fg5On) // PROBE-FG5 / PROBE-FG9
@@ -5695,10 +5769,39 @@ void ps2xWaterSetCutoutDepthThreshold(int v) { rdgfx_vk::s_cutoutDepthThresh.sto
 
 void ps2xRdVkLogMemStats() { rdgfx_vk::logVkMemStatsInternal(); } // PROBE-T93
 
+// FEAT-T112: Emitter pick runtime-only state
+bool ps2xEmitPickGet() { return rdgfx_vk::s_emitPickOn.load(std::memory_order_relaxed); }
+void ps2xEmitPickSet(bool on)
+{
+    const bool prev = rdgfx_vk::s_emitPickOn.exchange(on, std::memory_order_relaxed);
+    if (on && !prev)
+        rdgfx_vk::s_emitPickGen.fetch_add(1u, std::memory_order_relaxed);
+    if (!on)
+        rdgfx_vk::s_emitClickPending.store(false, std::memory_order_relaxed);
+}
+void ps2xEmitPickClick(float normX, float normY)
+{
+    if (!rdgfx_vk::s_emitPickOn.load(std::memory_order_relaxed))
+        return;
+    std::lock_guard<std::mutex> lk(rdgfx_vk::s_emitMutex);
+    rdgfx_vk::s_emitClickNormX = normX;
+    rdgfx_vk::s_emitClickNormY = normY;
+    rdgfx_vk::s_emitClickPending.store(true, std::memory_order_release);
+}
+std::string ps2xEmitPickLastText()
+{
+    std::lock_guard<std::mutex> lk(rdgfx_vk::s_emitMutex);
+    return rdgfx_vk::s_emitLastText;
+}
+
 #else
 void ps2xRdVkLogMemStats() {} // PROBE-T93
 void ps2xLevelHoldQueryWaterDiag(uint64_t &outHoldAppliedGen, bool &outHasSeabedView) { outHoldAppliedGen = 0; outHasSeabedView = false; } // FEAT-T108
 void ps2xLevelHoldVkCheckCapture() {} // FEAT-T108
 void ps2xLevelHoldVkNoteClassicPresent() {} // FEAT-T108
 bool ps2xLevelHoldVkHasCopyOrPending() { return false; } // FEAT-T108
+bool ps2xEmitPickGet() { return false; } // FEAT-T112
+void ps2xEmitPickSet(bool) {} // FEAT-T112
+void ps2xEmitPickClick(float, float) {} // FEAT-T112
+std::string ps2xEmitPickLastText() { return {}; } // FEAT-T112
 #endif // PS2X_HAS_SDL3
