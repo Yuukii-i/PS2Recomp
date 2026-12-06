@@ -704,6 +704,7 @@ struct RdVkState
         uint32_t firstInst = 0;
     };
     bool enhRecordSeeThrough = false; // FEAT-T60
+    bool enhRecordAdditive = false; // FEAT-T111
     int enhCutoutThresh = 0; // FEAT-T65
     std::vector<SeeThroughDraw> seeThroughDraws; // FEAT-T60
     std::vector<SeeThroughDraw> additiveDraws; // FEAT-T62
@@ -3011,6 +3012,7 @@ void beginFrame()
     {
         const RdEnhanceSettings stEnh = ps2xEnhanceSettings();
         s_vk.enhRecordSeeThrough = s_vk.enhTrack && stEnh.water.on && stEnh.water.seethrough;
+        s_vk.enhRecordAdditive = s_vk.enhTrack && stEnh.dark.on; // FEAT-T111
         const int thresh = s_cutoutDepthThresh.load(std::memory_order_relaxed); // FEAT-T65
         s_vk.enhCutoutThresh = s_vk.enhRecordSeeThrough ? std::clamp(thresh, 0, 96) : 0; // FEAT-T65
     }
@@ -4187,9 +4189,9 @@ void probeTrack2dOverlay(bool indexed, uint32_t first, uint32_t count, VkIndexTy
     }
 }
 
-static void recordSeeThroughDraw(bool indexed, uint32_t first, uint32_t count, uint32_t firstInst, VkIndexType idxType) // FEAT-T60 FEAT-T62 FEAT-T65
+static void recordSeeThroughDraw(bool indexed, uint32_t first, uint32_t count, uint32_t firstInst, VkIndexType idxType) // FEAT-T60 FEAT-T62 FEAT-T65 FEAT-T111
 {
-    if (!s_vk.enhRecordSeeThrough || s_vk.pc.uMode2d != 0 ||
+    if ((!s_vk.enhRecordSeeThrough && !s_vk.enhRecordAdditive) || s_vk.pc.uMode2d != 0 ||
         (!s_vk.pipeKey.blendEnable && s_vk.pipeKey.depthMask) ||
         (s_vk.pipeKey.colorMask & 0x07u) == 0u ||
         s_vk.lastBoundVb == VK_NULL_HANDLE || s_vk.lastBoundDescSet == VK_NULL_HANDLE || !s_vk.lastVpValid)
@@ -4197,14 +4199,12 @@ static void recordSeeThroughDraw(bool indexed, uint32_t first, uint32_t count, u
 
     const bool isScreen = !s_vk.pipeKey.depthTest || s_vk.pipeKey.depthFunc == rdgfx::DepthFunc::Always ||
                           !(s_vk.pc.uVpB[3] > 0.5f) || s_vk.pc.uTex == 0;
+    const bool isScreenGeo = !s_vk.pipeKey.depthTest || s_vk.pipeKey.depthFunc == rdgfx::DepthFunc::Always ||
+                             !(s_vk.pc.uVpB[3] > 0.5f);
     const bool isAdditive = s_vk.pipeKey.blendEnable &&
                             (s_vk.pipeKey.eqRgb != rdgfx::BlendEq::Add || s_vk.pipeKey.dstRgb == rdgfx::BlendFactor::One);
     const bool isLowAlpha = (s_vk.pc.uFixAlpha >= 0.0f) || (s_vk.pc.uTcc == 0);
-    if (isScreen)
-    {
-        ++s_vk.stStatScreen;
-    }
-    else if (isAdditive)
+    if (isAdditive && !isScreenGeo && (!isScreen || s_vk.enhRecordAdditive))
     {
         ++s_vk.stStatAdditive;
         RdVkState::SeeThroughDraw d{};
@@ -4228,6 +4228,14 @@ static void recordSeeThroughDraw(bool indexed, uint32_t first, uint32_t count, u
         d.count = count;
         d.firstInst = firstInst;
         s_vk.additiveDraws.push_back(d);
+    }
+    else if (!s_vk.enhRecordSeeThrough)
+    {
+        return;
+    }
+    else if (isScreen)
+    {
+        ++s_vk.stStatScreen;
     }
     else if (isLowAlpha)
     {

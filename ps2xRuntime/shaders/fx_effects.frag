@@ -106,6 +106,8 @@ layout(std140, set = 0, binding = 6) uniform Settings {
     vec4 uRef0;             // FEAT-T14: x = strength (0 when off), y = fresnel, z = steps, w = rough
     vec4 uRef1;             // FEAT-T14: x = wetdark, y = debugView12 (0/1), z = 0, w = 0
     vec4 uGlossBounds;      // FEAT-T14: xy = minXZ, zw = spanXZ
+    vec4 uDarkParam;        // FEAT-T111: x = on (0/1), y = strength, z = keepbright, w = 0
+    vec4 uDarkColor;        // FEAT-T111: rgb = color, w = 0
 };
 
 layout(set = 0, binding = 7) uniform sampler2DShadow uSunMap; // FEAT-SCN4
@@ -130,6 +132,7 @@ layout(set = 0, binding = 23) uniform sampler2D uWaterWaveGrad; // FEAT-T7
 layout(set = 0, binding = 24) uniform sampler2D uCloudsTex; // FEAT-T9
 layout(set = 0, binding = 25) uniform sampler2D uGroundTrail; // FEAT-T13
 layout(set = 0, binding = 26) uniform sampler2D uGlossMap; // FEAT-T14
+layout(set = 0, binding = 27) uniform sampler2D uAddMask; // FEAT-T111
 
 layout(location = 0) out vec4 oColor;
 
@@ -766,6 +769,7 @@ void main()
         return;
     }
 
+    bool darkOn = (uDarkParam.x > 0.5); // FEAT-T111
     vec3 worldFactor = uWorldTint.rgb * (s.sky ? uWorldExtra.x : uWorldTint.w); // FEAT-NIGHT
     vec3 color = source.rgb * worldFactor;
     float shade = 1.0;
@@ -775,7 +779,7 @@ void main()
     vec4 gm = s.sky ? vec4(0.0) : texelFetch(uGrassMask, ivec2(p), 0); // FEAT-GRASSMASK
     vec3 gmGroundN = (gm.a > 0.0) ? normalize(gm.rgb * 2.0 - 1.0) : vec3(0.0, 1.0, 0.0);
 
-    if (!s.sky && (uAo.x > 0.0 || uShadow.x > 0.0))
+    if (!s.sky && !darkOn && (uAo.x > 0.0 || uShadow.x > 0.0))
     {
         vec3 n = normalAt(s, p);
         if (gm.a > 0.0) // FEAT-GRASSMASK
@@ -798,7 +802,7 @@ void main()
         color *= shade;
     }
 
-    if (!s.sky && uLightSun.w > 0.0 && uShadow.x > 0.0 && uScenery.x > 0.5 && uSunDir.w > 0.5) // FEAT-LIGHT1
+    if (!s.sky && !darkOn && uLightSun.w > 0.0 && uShadow.x > 0.0 && uScenery.x > 0.5 && uSunDir.w > 0.5) // FEAT-LIGHT1
     {
         float lit = clamp((vShadow - (1.0 - uShadow.x)) / uShadow.x, 0.0, 1.0) * smoothstep(0.0, 0.35, dot(nSurf, uSunDir.xyz));
         color *= mix(vec3(1.0), mix(uLightShade.rgb, uLightSun.rgb, lit), uLightSun.w);
@@ -823,7 +827,7 @@ void main()
 
     int lampCount = clamp(int(uLampInfo.x + 0.5), 0, 32); // FEAT-LAMP
     vec3 nUse = nSurf; // FEAT-FORM
-    if (!s.sky && (uFormSky.w > 0.0 || lampCount > 0)) // FEAT-FORM FEAT-LAMP
+    if (!s.sky && (uFormSky.w > 0.0 || lampCount > 0 || darkOn)) // FEAT-FORM FEAT-LAMP FEAT-T111
     {
         if (!hasNormal)
         {
@@ -836,7 +840,18 @@ void main()
     }
 
     vec3 nShadeUse = hasRelief ? normalize(nUse + reliefDelta) : nUse; // FEAT-RELIEF2
-    if (!s.sky && uFormSky.w > 0.0) // FEAT-FORM
+    if (!s.sky && darkOn) // FEAT-T111: faint cold silhouette shaped by surface normal + trace of source luminance
+    {
+        vec3 toCamDir = normalize(uCamPos.xyz - s.world);
+        float dirShape = 0.55 + 0.30 * clamp(nShadeUse.y * 0.5 + 0.5, 0.0, 1.0)
+                       + 0.15 * clamp(dot(nShadeUse, normalize(vec3(0.4, 0.7, 0.3))) * 0.5 + 0.5, 0.0, 1.0);
+        float ndv = clamp(abs(dot(nShadeUse, toCamDir)), 0.0, 1.0);
+        float edgeShape = mix(0.70, 1.05, ndv);
+        float srcLum = dot(source.rgb, vec3(0.2126, 0.7152, 0.0722));
+        float lumTrace = mix(0.85, 1.15, clamp(srcLum, 0.0, 1.0));
+        color = uDarkColor.rgb * uDarkParam.y * (dirShape * edgeShape * lumTrace);
+    }
+    if (!s.sky && !darkOn && uFormSky.w > 0.0) // FEAT-FORM
     {
         vec3 hemi = mix(uFormGround.rgb, uFormSky.rgb, clamp(nShadeUse.y * 0.5 + 0.5, 0.0, 1.0));
         float ndlForm = (uSunDir.w > 0.5) ? dot(nShadeUse, uSunDir.xyz) : 0.0;
@@ -929,8 +944,13 @@ void main()
         }
         color += lampSum;
     }
+    if (!s.sky && darkOn) // FEAT-T111: self-bright additive content stays bright
+    {
+        vec3 addCol = texelFetch(uAddMask, ivec2(p), 0).rgb;
+        color += addCol * uDarkParam.z;
+    }
 
-    if (!s.sky && uBounceParams.w > 0.0 && uBounceOriginCell.w > 0.0) // FEAT-BOUNCE2
+    if (!s.sky && !darkOn && uBounceParams.w > 0.0 && uBounceOriginCell.w > 0.0) // FEAT-BOUNCE2
     {
         if (!hasNormal)
         {
@@ -959,7 +979,7 @@ void main()
 
     if (hasRelief) // FEAT-RELIEF2
     {
-        if (uSunDir.w > 0.5)
+        if (uSunDir.w > 0.5 && !darkOn)
         {
             vec3 L = normalize(uSunDir.xyz);
             float sunDiff = dot(reliefDelta, L);
@@ -1039,9 +1059,10 @@ void main()
                     vec3 depTint = isSnow ? vec3(0.74, 0.84, 1.0) : vec3(0.76, 0.65, 0.52);
                     color = mix(color, color * depTint * 0.62, dep * 0.72);
                     float rimHi = max(rimLit, 0.0) * clamp(slopeLen * 1.4, 0.0, 1.0) * uGround0.y * gMask * winEdge;
-                    color += uSunColor.rgb * (rimHi * 0.22);
+                    if (!darkOn)
+                        color += uSunColor.rgb * (rimHi * 0.22);
                 }
-                if (isSnow && uGround0.z > 0.001)
+                if (isSnow && uGround0.z > 0.001 && !darkOn)
                 {
                     color += vec3(0.06, 0.07, 0.09) * (gMask * uGround0.z * vShadow);
                     vec3 spCell = floor(s.world * 3.8);
@@ -1072,7 +1093,8 @@ void main()
             vec3 lDir = (uSunDir.w > 0.5) ? normalize(uSunDir.xyz) : normalize(vec3(0.3, 0.9, 0.3));
             vec3 hVec = normalize(lDir - viewDir);
             float wetSpec = pow(max(dot(nSurf, hVec), 0.0), 40.0) * upWet * 0.35;
-            color += uSunColor.rgb * wetSpec;
+            if (!darkOn)
+                color += uSunColor.rgb * wetSpec;
         }
     }
 
@@ -1276,7 +1298,7 @@ void main()
             color = mix(colNoHaze, colFull, skyAmt);
             fog = clamp(1.0 - mix(fogNh.a, fogVal.a, skyAmt), 0.0, 1.0);
         }
-        else
+        else if (!darkOn)
         {
             fog = clamp(1.0 - fogVal.a, 0.0, 1.0);
             color = color * fogVal.a + fogVal.rgb;
@@ -1292,7 +1314,8 @@ void main()
         }
 
         fog = uFogColor.a > 0.0 ? fogAmount(s) : 0.0;
-        color = mix(color, fogCol, fog);
+        if (!darkOn || s.sky)
+            color = mix(color, fogCol, fog);
     }
 
     int puffCount = clamp(int(uMistInfo.x + 0.5), 0, 128); // FEAT-MIST FIX-MISTPERF: painted fog volumes
@@ -1762,7 +1785,7 @@ void main()
     // Only the picture's detail is blurred; the darkening and fog above stay.
     if (uBloom.x > 0.0) // FEAT-DOF1 FEAT-T3: old depthOfFieldDelta removed
     {
-        vec3 bCol = bloomColor(p) * worldFactor; // FEAT-NIGHT
+        vec3 bCol = bloomColor(p) * ((darkOn && !s.sky) ? vec3(1.0) : worldFactor); // FEAT-NIGHT FEAT-T111
         if (uGlowTint.w > 0.5)
             bCol *= uGlowTint.rgb;
         color += bCol;

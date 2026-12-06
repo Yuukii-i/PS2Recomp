@@ -2494,6 +2494,15 @@ namespace
         }
         ImGui::PopID();
 
+        if (group("True darkness")) // FEAT-T111
+        {
+            changed |= ImGui::Checkbox("On##darkOn", &s.dark.on);
+            slider("Strength##darkStrength", s.dark.strength, 0.0f, 0.5f);
+            color("Color##darkColor", s.dark.color);
+            slider("Keep bright##darkKeepBright", s.dark.keepbright, 0.0f, 2.0f);
+        }
+        ImGui::PopID();
+
         if (group("Surface shading")) // FEAT-FORM
         {
             slider("Strength", s.form.strength, 0.0f, 1.0f);

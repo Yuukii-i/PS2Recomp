@@ -136,6 +136,12 @@ static const FieldAccessor kFields[] = {
     SETTING_FIELD("world.tint", ValueType::Float3, world.tint),
     SETTING_FIELD("world.sky", ValueType::Float, world.sky),
 
+    // FEAT-T111: true darkness mode
+    SETTING_FIELD("dark.on", ValueType::Bool, dark.on),
+    SETTING_FIELD("dark.strength", ValueType::Float, dark.strength),
+    SETTING_FIELD("dark.color", ValueType::Float3, dark.color),
+    SETTING_FIELD("dark.keepbright", ValueType::Float, dark.keepbright),
+
     // FEAT-MIST: painted fog
     SETTING_FIELD("mist.on", ValueType::Bool, mist.on),
     SETTING_FIELD("mist.wisp", ValueType::Float, mist.wisp),

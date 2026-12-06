@@ -116,8 +116,10 @@ struct EnhFxUniforms // FEAT-ENH4: std140, matches shaders/fx_effects.frag
     float ref0[4];              // FEAT-T14: x = strength (0 when off), y = fresnel, z = steps, w = rough
     float ref1[4];              // FEAT-T14: x = wetdark, y = debugView12 (0/1), z = 0, w = 0
     float glossBounds[4];       // FEAT-T14: xy = minXZ, zw = spanXZ
+    float darkParam[4];         // FEAT-T111: x = on (0/1), y = strength, z = keepbright, w = 0
+    float darkColor[4];         // FEAT-T111: rgb = color, w = 0
 };
-static_assert(sizeof(EnhFxUniforms) == (6 * 16 + 616 * 4) * sizeof(float), "std140 layout"); // FEAT-ENH4 FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FEAT-LIGHT1 FEAT-ATMO FIX-SHAFT2 FEAT-LAMP FEAT-NIGHT FEAT-PICK FEAT-BEAM FEAT-MIST FEAT-GLOW FEAT-FORM FIX-PREVIEW FEAT-GRASS2 FEAT-OURSUN FEAT-SHAPE FEAT-AREA FEAT-AREA2 FEAT-BEAMDRAFT FEAT-VOLFOG FEAT-BEAMRAYS FEAT-BOUNCE FEAT-BOUNCE2 FEAT-RELIEF FEAT-RELIEF2 FEAT-T1 FEAT-T3 FEAT-T7 FEAT-T8 FEAT-T9 FEAT-T10 FEAT-T12 FEAT-T13 FEAT-T14
+static_assert(sizeof(EnhFxUniforms) == (6 * 16 + 618 * 4) * sizeof(float), "std140 layout"); // FEAT-ENH4 FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FEAT-LIGHT1 FEAT-ATMO FIX-SHAFT2 FEAT-LAMP FEAT-NIGHT FEAT-PICK FEAT-BEAM FEAT-MIST FEAT-GLOW FEAT-FORM FIX-PREVIEW FEAT-GRASS2 FEAT-OURSUN FEAT-SHAPE FEAT-AREA FEAT-AREA2 FEAT-BEAMDRAFT FEAT-VOLFOG FEAT-BEAMRAYS FEAT-BOUNCE FEAT-BOUNCE2 FEAT-RELIEF FEAT-RELIEF2 FEAT-T1 FEAT-T3 FEAT-T7 FEAT-T8 FEAT-T9 FEAT-T10 FEAT-T12 FEAT-T13 FEAT-T14 FEAT-T111
 
 struct EnhVolFogUniforms // FEAT-VOLFOG: std140, matches shaders/fog_light.frag & shaders/fog_integrate.frag
 {
@@ -285,6 +287,14 @@ struct EnhFx // FEAT-ENH4: created on first use, destroyed with the other post t
     VkImageView glossView = VK_NULL_HANDLE;
     BufferCopy glossStaging{};
     bool glossInit = false;
+    // FEAT-T111: additive self-bright mask for true darkness
+    VkImage addMaskImg = VK_NULL_HANDLE;
+    VkDeviceMemory addMaskMem = VK_NULL_HANDLE;
+    VkImageView addMaskView = VK_NULL_HANDLE;
+    VkImage addMaskResolveImg = VK_NULL_HANDLE;
+    VkDeviceMemory addMaskResolveMem = VK_NULL_HANDLE;
+    VkImageView addMaskResolveView = VK_NULL_HANDLE;
+    bool addMaskInit = false;
     // FEAT-VOLFOG: 160x90x64 froxel atlases (8x8 tiles in 1280x720 RGBA16F)
     static constexpr uint32_t kFogAtlasW = 2560u; // FEAT-T8: max 320x180x64
     static constexpr uint32_t kFogAtlasH = 1440u;
@@ -656,6 +666,18 @@ void enhDestroyEffects()
         vkDestroyImage(s_vk.device, fx.fogVolNonHazeImg, nullptr);
     if (fx.fogVolNonHazeMem != VK_NULL_HANDLE)
         vkFreeMemory(s_vk.device, fx.fogVolNonHazeMem, nullptr);
+    if (fx.addMaskView != VK_NULL_HANDLE) // FEAT-T111
+        vkDestroyImageView(s_vk.device, fx.addMaskView, nullptr);
+    if (fx.addMaskImg != VK_NULL_HANDLE)
+        vkDestroyImage(s_vk.device, fx.addMaskImg, nullptr);
+    if (fx.addMaskMem != VK_NULL_HANDLE)
+        vkFreeMemory(s_vk.device, fx.addMaskMem, nullptr);
+    if (fx.addMaskResolveView != VK_NULL_HANDLE)
+        vkDestroyImageView(s_vk.device, fx.addMaskResolveView, nullptr);
+    if (fx.addMaskResolveImg != VK_NULL_HANDLE)
+        vkDestroyImage(s_vk.device, fx.addMaskResolveImg, nullptr);
+    if (fx.addMaskResolveMem != VK_NULL_HANDLE)
+        vkFreeMemory(s_vk.device, fx.addMaskResolveMem, nullptr);
     enhDestroyBuffer(fx.bounceBuf); // FEAT-BOUNCE
     enhDestroyBuffer(fx.bounceDummyBuf); // FEAT-BOUNCE
     for (EnhFx::RetiredBounceBuf &rb : fx.bounceRetired) // FEAT-BOUNCE
@@ -2271,6 +2293,7 @@ bool enhAnyEffect(const RdEnhanceSettings &s)
            (ps2xWeatherMode() != 0 && s.weather.allow) || // FEAT-T12
            (s.ground.type > 0) || // FEAT-T13
            (s.ref.on) || // FEAT-T14
+           (s.dark.on) || // FEAT-T111
            (s.glow.on && s.glow.strength > 0.0f) || // FEAT-T3
            (s.rim.on && s.rim.strength > 0.0f); // FEAT-T3
 }
@@ -2455,6 +2478,14 @@ bool enhBuildFxUniforms(const RdEnhanceFrame &frame, const RdEnhanceSettings &s,
     u.skySun[2] = s.skySun.color[2];                       // FEAT-OURSUN
     u.skySun[3] = s.skySun.on ? (std::clamp(s.skySun.size, 0.2f, 10.0f) * (3.14159265358979323846f / 180.0f)) : 0.0f; // FEAT-OURSUN
     u.skySunExtra[0] = std::clamp(s.skySun.glow, 0.0f, 2.0f); // FEAT-OURSUN
+    u.darkParam[0] = s.dark.on ? 1.0f : 0.0f; // FEAT-T111
+    u.darkParam[1] = std::max(s.dark.strength, 0.0f);
+    u.darkParam[2] = std::max(s.dark.keepbright, 0.0f);
+    u.darkParam[3] = 0.0f;
+    u.darkColor[0] = s.dark.color[0];
+    u.darkColor[1] = s.dark.color[1];
+    u.darkColor[2] = s.dark.color[2];
+    u.darkColor[3] = 0.0f;
     return true;
 }
 
@@ -2730,7 +2761,20 @@ bool enhCreateEffects()
         return false;
     fx.glossInit = false;
 
-    // 0: colour copy, 1: depth, 2..5: downsampled colour, 6: settings, 7: near sun map, 8: char map, 9: far sun map, 10: far char map, 11: shadow history, 12: bloom, 13: grass mask, 14: volfog integrated, 15: volfog light end, 16: volfog non-haze, 17: bounce probes, 18: surface relief, 19: relief geo normal
+    if (!createImageAndView(s_vk.targetW, s_vk.targetH, VK_FORMAT_R8G8B8A8_UNORM, s_vk.msaaSamples, // FEAT-T111
+                            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                            VK_IMAGE_ASPECT_COLOR_BIT, fx.addMaskImg, fx.addMaskMem, fx.addMaskView))
+        return false;
+    if (s_vk.msaaSamples > VK_SAMPLE_COUNT_1_BIT)
+    {
+        if (!createImageAndView(s_vk.targetW, s_vk.targetH, VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_1_BIT,
+                                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                VK_IMAGE_ASPECT_COLOR_BIT, fx.addMaskResolveImg, fx.addMaskResolveMem, fx.addMaskResolveView))
+            return false;
+    }
+    fx.addMaskInit = false;
+
+    // 0: colour copy, 1: depth, 2..5: downsampled colour, 6: settings, 7: near sun map, 8: char map, 9: far sun map, 10: far char map, 11: shadow history, 12: bloom, 13: grass mask, 14: volfog integrated, 15: volfog light end, 16: volfog non-haze, 17: bounce probes, 18: surface relief, 19: relief geo normal, 27: additive mask
     constexpr uint32_t kImages = 2 + kEnhLevels;
     constexpr uint32_t kUboBinding = kImages; // 6
     constexpr uint32_t kSunBinding = kImages + 1; // 7 FEAT-SCN4
@@ -2753,7 +2797,8 @@ bool enhCreateEffects()
     constexpr uint32_t kCloudsBinding = kImages + 18; // 24 FEAT-T9
     constexpr uint32_t kGroundTrailBinding = kImages + 19; // 25 FEAT-T13
     constexpr uint32_t kGlossBinding = kImages + 20; // 26 FEAT-T14
-    VkDescriptorSetLayoutBinding bindings[kImages + 21]{}; // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22 FIX-ATMO2 FEAT-GRASSMASK FEAT-VOLFOG FEAT-VOLFOG2 FEAT-BOUNCE FEAT-RELIEF FEAT-RELIEF2 FEAT-T7 FEAT-T9 FEAT-T13 FEAT-T14
+    constexpr uint32_t kAddMaskBinding = kImages + 21; // 27 FEAT-T111
+    VkDescriptorSetLayoutBinding bindings[kImages + 22]{}; // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22 FIX-ATMO2 FEAT-GRASSMASK FEAT-VOLFOG FEAT-VOLFOG2 FEAT-BOUNCE FEAT-RELIEF FEAT-RELIEF2 FEAT-T7 FEAT-T9 FEAT-T13 FEAT-T14 FEAT-T111
     for (uint32_t i = 0; i < kImages; ++i)
         bindings[i] = {i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
     bindings[kUboBinding] = {kUboBinding, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
@@ -2777,9 +2822,10 @@ bool enhCreateEffects()
     bindings[kCloudsBinding] = {kCloudsBinding, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}; // FEAT-T9
     bindings[kGroundTrailBinding] = {kGroundTrailBinding, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}; // FEAT-T13
     bindings[kGlossBinding] = {kGlossBinding, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}; // FEAT-T14
+    bindings[kAddMaskBinding] = {kAddMaskBinding, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}; // FEAT-T111
     VkDescriptorSetLayoutCreateInfo dslci{};
     dslci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-    dslci.bindingCount = kImages + 21; // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22 FIX-ATMO2 FEAT-GRASSMASK FEAT-VOLFOG FEAT-VOLFOG2 FEAT-BOUNCE FEAT-RELIEF FEAT-RELIEF2 FEAT-T7 FEAT-T9 FEAT-T13 FEAT-T14
+    dslci.bindingCount = kImages + 22; // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22 FIX-ATMO2 FEAT-GRASSMASK FEAT-VOLFOG FEAT-VOLFOG2 FEAT-BOUNCE FEAT-RELIEF FEAT-RELIEF2 FEAT-T7 FEAT-T9 FEAT-T13 FEAT-T14 FEAT-T111
     dslci.pBindings = bindings;
     if (vkCreateDescriptorSetLayout(s_vk.device, &dslci, nullptr, &fx.setLayout) != VK_SUCCESS)
         return false;
@@ -2792,7 +2838,7 @@ bool enhCreateEffects()
         return false;
 
     const VkDescriptorPoolSize poolSizes[3] = {
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, (kImages + 19u) * s_vk.framesInFlight}, // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22 FIX-ATMO2 FEAT-GRASSMASK FEAT-VOLFOG FEAT-VOLFOG2 FEAT-RELIEF FEAT-RELIEF2 FEAT-T7 FEAT-T9 FEAT-T13 FEAT-T14
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, (kImages + 20u) * s_vk.framesInFlight}, // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22 FIX-ATMO2 FEAT-GRASSMASK FEAT-VOLFOG FEAT-VOLFOG2 FEAT-RELIEF FEAT-RELIEF2 FEAT-T7 FEAT-T9 FEAT-T13 FEAT-T14 FEAT-T111
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, s_vk.framesInFlight},
         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, s_vk.framesInFlight}}; // FEAT-BOUNCE
     VkDescriptorPoolCreateInfo dpci{};
@@ -2851,9 +2897,10 @@ bool enhCreateEffects()
         const VkDescriptorImageInfo cloudsInitImg{linear, fx.cloudsView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}; // FEAT-T9
         const VkDescriptorImageInfo groundTrailInitImg{linear, fx.groundTrailView[0], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}; // FEAT-T13
         const VkDescriptorImageInfo glossInitImg{linear, fx.glossView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}; // FEAT-T14
+        const VkDescriptorImageInfo addMaskInitImg{nearest, (fx.addMaskResolveView != VK_NULL_HANDLE) ? fx.addMaskResolveView : fx.addMaskView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}; // FEAT-T111
 
-        VkWriteDescriptorSet writes[kImages + 21]{}; // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22 FIX-ATMO2 FEAT-GRASSMASK FEAT-VOLFOG FEAT-VOLFOG2 FEAT-BOUNCE FEAT-RELIEF FEAT-RELIEF2 FEAT-T7 FEAT-T9 FEAT-T13 FEAT-T14
-        for (uint32_t i = 0; i <= kImages + 20; ++i) // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22 FIX-ATMO2 FEAT-GRASSMASK FEAT-VOLFOG FEAT-VOLFOG2 FEAT-BOUNCE FEAT-RELIEF FEAT-RELIEF2 FEAT-T7 FEAT-T9 FEAT-T13 FEAT-T14
+        VkWriteDescriptorSet writes[kImages + 22]{}; // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22 FIX-ATMO2 FEAT-GRASSMASK FEAT-VOLFOG FEAT-VOLFOG2 FEAT-BOUNCE FEAT-RELIEF FEAT-RELIEF2 FEAT-T7 FEAT-T9 FEAT-T13 FEAT-T14 FEAT-T111
+        for (uint32_t i = 0; i <= kImages + 21; ++i) // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22 FIX-ATMO2 FEAT-GRASSMASK FEAT-VOLFOG FEAT-VOLFOG2 FEAT-BOUNCE FEAT-RELIEF FEAT-RELIEF2 FEAT-T7 FEAT-T9 FEAT-T13 FEAT-T14 FEAT-T111
         {
             writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             writes[i].dstSet = fx.sets[f];
@@ -2944,13 +2991,18 @@ bool enhCreateEffects()
                 writes[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
                 writes[i].pImageInfo = &glossInitImg;
             }
+            else if (i == kAddMaskBinding) // FEAT-T111
+            {
+                writes[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                writes[i].pImageInfo = &addMaskInitImg;
+            }
             else // FEAT-RELIEF2 FEAT-T7: kReliefGeoBinding and kWater*Binding
             {
                 writes[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
                 writes[i].pImageInfo = &grassMaskImg;
             }
         }
-        vkUpdateDescriptorSets(s_vk.device, kImages + 21, writes, 0, nullptr); // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22 FIX-ATMO2 FEAT-GRASSMASK FEAT-VOLFOG FEAT-VOLFOG2 FEAT-BOUNCE FEAT-RELIEF FEAT-RELIEF2 FEAT-T7 FEAT-T9 FEAT-T13 FEAT-T14
+        vkUpdateDescriptorSets(s_vk.device, kImages + 22, writes, 0, nullptr); // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22 FIX-ATMO2 FEAT-GRASSMASK FEAT-VOLFOG FEAT-VOLFOG2 FEAT-BOUNCE FEAT-RELIEF FEAT-RELIEF2 FEAT-T7 FEAT-T9 FEAT-T13 FEAT-T14 FEAT-T111
     }
 
     // FIX-SCN22: shadow history pass descriptor layout, pool, sets, and RG16F pipeline
@@ -4246,6 +4298,161 @@ void enhUploadGlossIfNeeded()
                  VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
                  VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     fx.glossInit = true;
+}
+
+VkImageView enhRunAddMask(bool active, bool useMsaa) // FEAT-T111: render 3D additive draws into mask for true darkness
+{
+    EnhFx &fx = s_enh.fx;
+    const bool useResolve = useMsaa && (fx.addMaskResolveImg != VK_NULL_HANDLE) && (fx.addMaskResolveView != VK_NULL_HANDLE);
+    const VkImage readImg = useResolve ? fx.addMaskResolveImg : fx.addMaskImg;
+    const VkImageView readView = useResolve ? fx.addMaskResolveView : fx.addMaskView;
+    if (readImg == VK_NULL_HANDLE || readView == VK_NULL_HANDLE)
+        return VK_NULL_HANDLE;
+
+    if (!active || s_vk.additiveDraws.empty())
+    {
+        if (active || !fx.addMaskInit)
+        {
+            const VkImageLayout oldLay = fx.addMaskInit ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
+            imageBarrier(s_vk.cmd, readImg, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0,
+                         VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                         oldLay, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            const VkClearColorValue zero{};
+            const VkImageSubresourceRange sub{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            vkCmdClearColorImage(s_vk.cmd, readImg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &sub);
+            imageBarrier(s_vk.cmd, readImg, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                         VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            fx.addMaskInit = true;
+        }
+        return readView;
+    }
+
+    const VkPipelineStageFlags2 depthStages = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                                              VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+    if (s_vk.depthLayout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+    {
+        imageBarrier(s_vk.cmd, s_vk.depthImage, VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1,
+                     VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0,
+                     depthStages,
+                     VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                     s_vk.depthLayout, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+        s_vk.depthLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    }
+
+    const VkImageLayout msaaOld = (!useResolve && fx.addMaskInit) ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
+    imageBarrier(s_vk.cmd, fx.addMaskImg, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                 VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0,
+                 VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                 msaaOld, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    if (useResolve)
+    {
+        const VkImageLayout resOld = fx.addMaskInit ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
+        imageBarrier(s_vk.cmd, fx.addMaskResolveImg, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                     VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0,
+                     VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                     resOld, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    }
+
+    VkRenderingAttachmentInfo colAtt{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+    colAtt.imageView = fx.addMaskView;
+    colAtt.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    colAtt.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    colAtt.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    colAtt.clearValue.color = {{0.0f, 0.0f, 0.0f, 0.0f}};
+    if (useResolve)
+    {
+        colAtt.resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
+        colAtt.resolveImageView = fx.addMaskResolveView;
+        colAtt.resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    }
+
+    VkRenderingAttachmentInfo depAtt{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+    depAtt.imageView = s_vk.depthView;
+    depAtt.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    depAtt.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+    depAtt.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+
+    VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+    ri.renderArea = {{0, 0}, {s_vk.targetW, s_vk.targetH}};
+    ri.layerCount = 1;
+    ri.colorAttachmentCount = 1;
+    ri.pColorAttachments = &colAtt;
+    ri.pDepthAttachment = &depAtt;
+
+    vkCmdBeginRendering(s_vk.cmd, &ri);
+    VkPipeline lastPipe = VK_NULL_HANDLE;
+    VkDescriptorSet lastDs = VK_NULL_HANDLE;
+    VkBuffer lastVb = VK_NULL_HANDLE;
+    VkDeviceSize lastVbOff = 0;
+    VkBuffer lastIb = VK_NULL_HANDLE;
+    VkIndexType lastIdxType = VK_INDEX_TYPE_UINT16;
+    for (const auto &d : s_vk.additiveDraws)
+    {
+        PipelineKey stKey{};
+        stKey.blendEnable = true;
+        stKey.srcRgb = d.srcRgb;
+        stKey.dstRgb = rdgfx::BlendFactor::One;
+        stKey.eqRgb = d.eqRgb;
+        stKey.srcAlpha = rdgfx::BlendFactor::Zero;
+        stKey.dstAlpha = rdgfx::BlendFactor::One;
+        stKey.eqAlpha = rdgfx::BlendEq::Add;
+        stKey.colorMask = 0x07u;
+        stKey.depthTest = true;
+        stKey.depthMask = false;
+        stKey.depthFunc = d.depthFunc;
+        stKey.cull = d.cull;
+        stKey.samples = static_cast<uint8_t>(s_vk.msaaSamples);
+        VkPipeline stPipe = getOrCreatePipeline(stKey);
+        if (stPipe == VK_NULL_HANDLE)
+            continue;
+        if (stPipe != lastPipe)
+        {
+            vkCmdBindPipeline(s_vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, stPipe);
+            lastPipe = stPipe;
+        }
+        if (d.descSet != lastDs)
+        {
+            vkCmdBindDescriptorSets(s_vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_vk.pipelineLayout, 0, 1, &d.descSet, 0, nullptr);
+            lastDs = d.descSet;
+        }
+        if (d.vb != lastVb || d.vbOffset != lastVbOff)
+        {
+            vkCmdBindVertexBuffers(s_vk.cmd, 0, 1, &d.vb, &d.vbOffset);
+            lastVb = d.vb;
+            lastVbOff = d.vbOffset;
+        }
+        vkCmdSetViewport(s_vk.cmd, 0, 1, &d.vp);
+        vkCmdSetScissor(s_vk.cmd, 0, 1, &d.sc);
+        vkCmdPushConstants(s_vk.cmd, s_vk.pipelineLayout,
+                           VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                           0, sizeof(PushConstants), &d.pc);
+        if (d.indexed)
+        {
+            if (d.ib != lastIb || d.idxType != lastIdxType)
+            {
+                vkCmdBindIndexBuffer(s_vk.cmd, d.ib, 0, d.idxType);
+                lastIb = d.ib;
+                lastIdxType = d.idxType;
+            }
+            vkCmdDrawIndexed(s_vk.cmd, d.count, 1, d.first, 0, d.firstInst);
+        }
+        else
+        {
+            vkCmdDraw(s_vk.cmd, d.count, 1, d.first, d.firstInst);
+        }
+    }
+    vkCmdEndRendering(s_vk.cmd);
+
+    imageBarrier(s_vk.cmd, readImg, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                 VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                 VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+                 VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    fx.addMaskInit = true;
+    invalidateCommandBufferState();
+    return readView;
 }
 } // namespace
 
@@ -6263,8 +6470,10 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
         u.glossBounds[3] = s_glossSpanZ;
     }
     const VkDescriptorImageInfo glossImgInfo{linear, s_enh.fx.glossView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}; // FEAT-T14
+    const VkImageView addMaskReadView = enhRunAddMask(settings.dark.on, useMsaa); // FEAT-T111
+    const VkDescriptorImageInfo addMaskImgInfo{nearest, (addMaskReadView != VK_NULL_HANDLE) ? addMaskReadView : s_enh.grassMaskView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}; // FEAT-T111
 
-    VkWriteDescriptorSet mapWrites[18]{}; // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22 FEAT-VOLFOG FEAT-VOLFOG2 FEAT-BOUNCE FEAT-RELIEF FEAT-RELIEF2 FEAT-T7 FEAT-T9 FEAT-T13 FEAT-T14
+    VkWriteDescriptorSet mapWrites[19]{}; // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22 FEAT-VOLFOG FEAT-VOLFOG2 FEAT-BOUNCE FEAT-RELIEF FEAT-RELIEF2 FEAT-T7 FEAT-T9 FEAT-T13 FEAT-T14 FEAT-T111
     mapWrites[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
     mapWrites[0].dstSet = s_enh.fx.sets[s_vk.curFrame];
     mapWrites[0].dstBinding = 7;
@@ -6338,7 +6547,8 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
     mapWrites[15] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s_enh.fx.sets[s_vk.curFrame], 24, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &cloudsImgInfo, nullptr, nullptr}; // FEAT-T9
     mapWrites[16] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s_enh.fx.sets[s_vk.curFrame], 25, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &groundTrailImgInfo, nullptr, nullptr}; // FEAT-T13
     mapWrites[17] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s_enh.fx.sets[s_vk.curFrame], 26, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &glossImgInfo, nullptr, nullptr}; // FEAT-T14
-    vkUpdateDescriptorSets(s_vk.device, 18, mapWrites, 0, nullptr); // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22 FEAT-VOLFOG FEAT-VOLFOG2 FEAT-BOUNCE FEAT-RELIEF FEAT-RELIEF2 FEAT-T7 FEAT-T9 FEAT-T13 FEAT-T14
+    mapWrites[18] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s_enh.fx.sets[s_vk.curFrame], 27, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &addMaskImgInfo, nullptr, nullptr}; // FEAT-T111
+    vkUpdateDescriptorSets(s_vk.device, 19, mapWrites, 0, nullptr); // FEAT-SCN4 FEAT-SCN10 FIX-SCN14 FIX-SCN16 FIX-SCN22 FEAT-VOLFOG FEAT-VOLFOG2 FEAT-BOUNCE FEAT-RELIEF FEAT-RELIEF2 FEAT-T7 FEAT-T9 FEAT-T13 FEAT-T14 FEAT-T111
 
     enhBuildChain();
     if (settings.shafts.on && u.shafts[1] > 0.0f) // FIX-ATMO2: diagnostic log for lightShafts()

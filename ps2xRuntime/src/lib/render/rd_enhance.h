@@ -106,6 +106,14 @@ struct RdEnhanceSettings {
         float sky = 1.0f;
     } world;
 
+    // FEAT-T111: per-area true darkness mode
+    struct Dark {
+        bool on = false;
+        float strength = 0.06f;
+        float color[3] = {0.35f, 0.45f, 0.8f};
+        float keepbright = 1.0f;
+    } dark;
+
     // FEAT-MIST
     struct Mist {
         bool on = false;
