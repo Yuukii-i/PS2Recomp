@@ -51,6 +51,11 @@ double ps2xReadySinceEntryMs() {
     return static_cast<double>(nowNs - entryNs) * 1e-6;
 }
 
+bool ps2xReadyIsLevel() { // PROBE-T102
+    std::lock_guard<std::mutex> lock(s_readyStageMutex);
+    return s_readyStageName.rfind("/stage/", 0) == 0;
+}
+
 void ps2xReadyLog(const char *stageOverride, const char *ev, const char *fmt, ...) {
     if (!ps2xReadyLogEnabled()) return;
     const double tMs = ps2xReadyLogMs();
@@ -75,6 +80,17 @@ void ps2xReadyLog(const char *stageOverride, const char *ev, const char *fmt, ..
     else
         ps2xSafeLog("[ready] t=%.1f stage=%s ev=%s\n", tMs, st.c_str(), ev);
 }
+
+void ps2xLevelHoldNotePendingDecode(); // FEAT-T104
+void ps2xLevelHoldOnNameChanged();     // FEAT-T104
+bool ps2xLevelHoldActive();            // FEAT-T104
+float ps2xLevelHoldOverlayAlpha();     // FEAT-T104
+void ps2xLevelHoldShutdown();          // FEAT-T104
+void ps2xLevelHoldTick(bool hasNewGuestFrame, bool enhanceOn); // FEAT-T104
+void ps2xLevelHoldQueryReady(uint64_t scnGen, const char *stage,
+                             bool &outScnGpu, bool &outShadows, bool &outWater, bool &outBounce, bool &outHasSun); // FEAT-T104
+void ps2xLevelHoldQueryWaterDiag(uint64_t &outHoldAppliedGen, bool &outHasSeabedView); // FEAT-T108
+uint64_t ps2xLevelHoldCaptureSeq(); // FEAT-T108
 
 namespace {
 
@@ -322,14 +338,16 @@ void workerLoop() {
             continue;
         }
 
+        ::ps2xLevelHoldNotePendingDecode(); // FEAT-T104
         if (!hasPending || decoded->layoutHash != pendingLayoutHash) {
             hasPending = true;
             pendingLayoutHash = decoded->layoutHash;
             pendingSince = now;
-            continue;
+            if (!::ps2xLevelHoldActive())
+                continue;
         }
 
-        if (!slowCadence && (now - pendingSince < std::chrono::milliseconds(300))) {
+        if (!slowCadence && !::ps2xLevelHoldActive() && (now - pendingSince < std::chrono::milliseconds(300))) {
             continue;
         }
 
@@ -587,6 +605,7 @@ void ps2xSceneryTick(const uint8_t *rdram) {
         s_waterDrawnScnGen.store(0u, std::memory_order_release);
     }
     if (nameChanged) {
+        ::ps2xLevelHoldOnNameChanged(); // FEAT-T104
         s_cv.notify_one();
         {
             std::lock_guard<std::mutex> rlock(s_readyStageMutex);
@@ -1252,4 +1271,263 @@ bool ps2xRdSceneryStageName(char *out, size_t cap) // PROBE-T93
     std::memcpy(out, s_publishedStage.data(), n);
     out[n] = '\0';
     return true;
+}
+
+namespace { // FEAT-T104: level-start hold state
+struct LevelHoldState {
+    std::atomic<bool> armed{false}; // FEAT-T108
+    std::atomic<bool> active{false};
+    std::atomic<bool> shutdown{false};
+    std::atomic<bool> hasPendingDecode{false};
+    std::atomic<bool> fading{false};
+    std::atomic<uint64_t> captureSeq{0}; // FEAT-T108
+    std::mutex timeMutex;
+    std::chrono::steady_clock::time_point armTp{}; // FEAT-T108
+    bool hasArmTp = false; // FEAT-T108
+    std::chrono::steady_clock::time_point beginTp{};
+    std::chrono::steady_clock::time_point endTp{};
+
+    uint64_t trackedStageSeq = 0;
+    std::string trackedStage;
+    bool triggeredForStage = false;
+    bool levelStartReached = false;
+    bool hasPrevGuestFrame = false;
+    std::chrono::steady_clock::time_point prevGuestFrameTp{};
+    uint32_t consecFast = 0;
+};
+LevelHoldState s_levelHold;
+
+void releaseHold(const char *reason, const std::string &missing) {
+    s_levelHold.armed.store(false, std::memory_order_release); // FEAT-T108
+    if (!s_levelHold.active.exchange(false, std::memory_order_acq_rel))
+        return;
+    const auto now = std::chrono::steady_clock::now();
+    double elapsedMs = 0.0;
+    {
+        std::lock_guard<std::mutex> lk(s_levelHold.timeMutex);
+        elapsedMs = std::chrono::duration<double, std::milli>(now - s_levelHold.beginTp).count();
+        s_levelHold.endTp = now;
+    }
+    s_levelHold.fading.store(true, std::memory_order_release);
+    ps2xSafeLog("[hold] end ms=%.1f reason=%s missing=%s\n",
+                elapsedMs, reason, missing.empty() ? "none" : missing.c_str());
+}
+} // namespace
+
+uint64_t ps2xLevelHoldCaptureSeq() { // FEAT-T108
+    return s_levelHold.captureSeq.load(std::memory_order_acquire);
+}
+
+void ps2xLevelHoldNotePendingDecode() {
+    s_levelHold.hasPendingDecode.store(true, std::memory_order_release);
+}
+
+void ps2xLevelHoldOnNameChanged() {
+    s_levelHold.hasPendingDecode.store(false, std::memory_order_release);
+}
+
+bool ps2xLevelHoldActive() {
+    return s_levelHold.active.load(std::memory_order_acquire) &&
+           !s_levelHold.shutdown.load(std::memory_order_acquire);
+}
+
+float ps2xLevelHoldOverlayAlpha() {
+    if (s_levelHold.shutdown.load(std::memory_order_acquire))
+        return 0.0f;
+    if (s_levelHold.armed.load(std::memory_order_acquire) ||
+        s_levelHold.active.load(std::memory_order_acquire))
+        return 1.0f;
+    if (!s_levelHold.fading.load(std::memory_order_acquire))
+        return 0.0f;
+    std::chrono::steady_clock::time_point endTp;
+    {
+        std::lock_guard<std::mutex> lk(s_levelHold.timeMutex);
+        endTp = s_levelHold.endTp;
+    }
+    const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - endTp).count();
+    constexpr double kFadeSec = 0.2;
+    if (sec < 0.0)
+        return 1.0f;
+    if (sec >= kFadeSec) {
+        s_levelHold.fading.store(false, std::memory_order_release);
+        return 0.0f;
+    }
+    return static_cast<float>(1.0 - sec / kFadeSec);
+}
+
+void ps2xLevelHoldShutdown() {
+    s_levelHold.shutdown.store(true, std::memory_order_release);
+    s_levelHold.armed.store(false, std::memory_order_release);
+    s_levelHold.fading.store(false, std::memory_order_release);
+    releaseHold("timeout", "shutdown");
+}
+
+void ps2xLevelHoldTick(bool hasNewGuestFrame, bool enhanceOn) {
+    static const bool s_holdEnabled = []() {
+        const char *e = std::getenv("PS2X_LEVEL_HOLD");
+        return !(e && e[0] == '0');
+    }();
+    if (!s_holdEnabled || s_levelHold.shutdown.load(std::memory_order_acquire)) {
+        s_levelHold.armed.store(false, std::memory_order_release);
+        s_levelHold.fading.store(false, std::memory_order_release);
+        releaseHold("timeout", "disabled");
+        return;
+    }
+
+    std::string stage;
+    std::shared_ptr<const RdScenery> curPub;
+    uint64_t curPubGen = 0;
+    {
+        std::lock_guard<std::mutex> lock(s_pubMutex);
+        stage = s_liveStage;
+        curPub = s_published;
+        curPubGen = s_generation;
+    }
+    const uint64_t stageSeq = s_stageSeq.load(std::memory_order_acquire);
+
+    if (stageSeq != s_levelHold.trackedStageSeq) {
+        s_levelHold.armed.store(false, std::memory_order_release);
+        s_levelHold.fading.store(false, std::memory_order_release);
+        releaseHold("timeout", "stage_change");
+        s_levelHold.trackedStageSeq = stageSeq;
+        s_levelHold.trackedStage = stage;
+        s_levelHold.triggeredForStage = false;
+        s_levelHold.levelStartReached = false;
+        s_levelHold.hasPrevGuestFrame = false;
+        s_levelHold.consecFast = 0;
+        std::lock_guard<std::mutex> lk(s_levelHold.timeMutex);
+        s_levelHold.hasArmTp = false;
+    }
+
+    const bool eligible = enhanceOn && (stage.rfind("/stage/", 0) == 0);
+    if (!eligible) {
+        s_levelHold.armed.store(false, std::memory_order_release);
+        s_levelHold.fading.store(false, std::memory_order_release);
+        releaseHold("timeout", "ineligible");
+        return;
+    }
+
+    double armElapsedMs = 0.0;
+    {
+        std::lock_guard<std::mutex> lk(s_levelHold.timeMutex);
+        if (s_levelHold.hasArmTp)
+            armElapsedMs = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - s_levelHold.armTp).count();
+    }
+
+    if (!s_levelHold.active.load(std::memory_order_acquire)) {
+        if (s_levelHold.triggeredForStage) {
+            s_levelHold.armed.store(false, std::memory_order_release);
+            return;
+        }
+
+        if (!s_levelHold.armed.load(std::memory_order_acquire)) {
+            {
+                std::lock_guard<std::mutex> lk(s_levelHold.timeMutex);
+                s_levelHold.armTp = std::chrono::steady_clock::now();
+                s_levelHold.hasArmTp = true;
+            }
+            s_levelHold.fading.store(false, std::memory_order_release);
+            s_levelHold.captureSeq.fetch_add(1u, std::memory_order_acq_rel);
+            s_levelHold.armed.store(true, std::memory_order_release);
+            armElapsedMs = 0.0;
+            ps2xSafeLog("[hold] arm stage=%s\n", stage.c_str());
+        }
+
+        if (armElapsedMs >= 20000.0) {
+            s_levelHold.armed.store(false, std::memory_order_release);
+            s_levelHold.fading.store(false, std::memory_order_release);
+            s_levelHold.triggeredForStage = true;
+            ps2xSafeLog("[hold] end ms=%.1f reason=arm_timeout missing=none\n", armElapsedMs);
+            return;
+        }
+
+        if (hasNewGuestFrame) {
+            const auto now = std::chrono::steady_clock::now();
+            if (s_levelHold.hasPrevGuestFrame) {
+                const double dtMs = std::chrono::duration<double, std::milli>(now - s_levelHold.prevGuestFrameTp).count();
+                if (dtMs < 100.0)
+                    ++s_levelHold.consecFast;
+                else
+                    s_levelHold.consecFast = 0;
+                if (s_levelHold.consecFast >= 2u)
+                    s_levelHold.levelStartReached = true;
+            }
+            s_levelHold.prevGuestFrameTp = now;
+            s_levelHold.hasPrevGuestFrame = true;
+        }
+
+        if (s_levelHold.levelStartReached) {
+            s_levelHold.triggeredForStage = true;
+            s_levelHold.armed.store(false, std::memory_order_release);
+            {
+                std::lock_guard<std::mutex> lk(s_levelHold.timeMutex);
+                s_levelHold.beginTp = std::chrono::steady_clock::now();
+            }
+            s_levelHold.fading.store(false, std::memory_order_release);
+            s_levelHold.active.store(true, std::memory_order_release);
+            s_cv.notify_one();
+            ps2xSafeLog("[hold] begin stage=%s\n", stage.c_str());
+        }
+        return;
+    }
+
+    if (armElapsedMs >= 20000.0) {
+        releaseHold("timeout", "arm20s");
+        return;
+    }
+
+    double elapsedMs = 0.0;
+    {
+        std::lock_guard<std::mutex> lk(s_levelHold.timeMutex);
+        elapsedMs = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - s_levelHold.beginTp).count();
+    }
+
+    if (!curPub || curPubGen == 0u) {
+        s_cv.notify_one();
+        if (elapsedMs >= 1500.0)
+            releaseHold("noscenery", "scenery");
+        return;
+    }
+
+    const bool hasPieces = !curPub->pieces.empty();
+    const bool hasWater = !curPub->water.empty();
+    if (!hasPieces && !hasWater) {
+        releaseHold("noscenery", "none");
+        return;
+    }
+
+    const RdEnhanceSettings settings = ps2xEnhanceSettings();
+    bool scnGpu = false, shadows = false, water = false, bounce = false, hasSun = false;
+    ps2xLevelHoldQueryReady(curPubGen, stage.c_str(), scnGpu, shadows, water, bounce, hasSun);
+
+    const bool needScnGpu = hasPieces;
+    const bool needShadows = hasPieces && ((settings.shadows.on && settings.shadows.strength > 0.0f) || settings.fogv.on) && hasSun;
+    const bool needWater = hasWater && settings.water.on;
+    const bool needBounce = hasPieces && settings.bounce.on;
+
+    std::string missing;
+    auto addMissing = [&](const char *name) {
+        if (!missing.empty())
+            missing += ',';
+        missing += name;
+    };
+    if (needScnGpu && !scnGpu) addMissing("scenery_gpu");
+    if (needShadows && !shadows) addMissing("shadows");
+    if (needWater && !water) addMissing("water");
+    if (needBounce && !bounce) addMissing("bounce");
+
+    if (missing.empty())
+        releaseHold("ready", "none");
+    else if (elapsedMs >= 5000.0) {
+        uint64_t holdAppliedGen = 0;
+        bool hasSeabedView = false;
+        ps2xLevelHoldQueryWaterDiag(holdAppliedGen, hasSeabedView);
+        ps2xSafeLog("[hold] timeout_diag scnGen=%llu holdAppliedGen=%llu seabedView=%d\n",
+                    static_cast<unsigned long long>(curPubGen),
+                    static_cast<unsigned long long>(holdAppliedGen),
+                    hasSeabedView ? 1 : 0);
+        releaseHold("timeout", missing);
+    }
 }

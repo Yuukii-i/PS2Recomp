@@ -347,6 +347,8 @@ struct EnhFx // FEAT-ENH4: created on first use, destroyed with the other post t
     std::chrono::steady_clock::time_point reliefFadeTime{};
     bool reliefHasFadeTime = false;
     std::string reliefStage;
+    bool lastHasSun = false; // FEAT-T104
+    std::string lastSunStage; // FEAT-T104
 };
 
 struct EnhState
@@ -5958,6 +5960,8 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
     }
 
     perfHudWriteTimestamp(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, kPerfTsShadow0); // FEAT-PERFHUD
+    s_enh.fx.lastHasSun = (u.sunDir[3] > 0.5f); // FEAT-T104
+    s_enh.fx.lastSunStage = stage; // FEAT-T104
     if ((u.shadow[0] > 0.0f || settings.fogv.on || debugView == 6) && u.sunDir[3] > 0.5f) // FEAT-SCN4 FIX-SCN14 FIX-SCN16 FEAT-VOLFOG
     {
         const float camFwd[3] = {frame.camera[0 * 4 + 3], frame.camera[1 * 4 + 3], frame.camera[2 * 4 + 3]}; // FEAT-SCN10
@@ -7388,6 +7392,44 @@ void enhFsrFrame(const RdEnhanceFrame &frame, bool motionValid)
 
 void enhanceApply(const RdEnhanceFrame &frame)
 {
+    if (ps2xReadyLogEnabled() && ps2xReadyIsLevel()) // PROBE-T102
+    {
+        const double sinceMs = ps2xReadySinceEntryMs();
+        if (sinceMs >= 0.0 && sinceMs <= 8000.0 && !s_vk.readySceneryInView && frame.cameraValid)
+        {
+            uint64_t scnGen = 0;
+            const std::shared_ptr<const RdScenery> scn = ps2xSceneryCurrent(scnGen);
+            double m[4][4]{}, inv[4][4]{};
+            if (scn && !scn->pieces.empty() && enhBuildMatrices(frame, m, inv))
+            {
+                bool inView = false;
+                for (const RdSceneryPiece &pc : scn->pieces)
+                {
+                    const size_t nv = pc.positions.size() / 3u;
+                    const size_t step = std::max<size_t>(1u, nv / 32u);
+                    for (size_t vi = 0; vi < nv; vi += step)
+                    {
+                        const float x = pc.positions[vi * 3u + 0u];
+                        const float y = pc.positions[vi * 3u + 1u];
+                        const float z = pc.positions[vi * 3u + 2u];
+                        const double cw = m[3][0] * x + m[3][1] * y + m[3][2] * z + m[3][3];
+                        if (cw <= 1e-4)
+                            continue;
+                        const double cx = (m[0][0] * x + m[0][1] * y + m[0][2] * z + m[0][3]) / cw;
+                        const double cy = (m[1][0] * x + m[1][1] * y + m[1][2] * z + m[1][3]) / cw;
+                        if (std::fabs(cx) <= 1.15 && std::fabs(cy) <= 1.15)
+                        {
+                            inView = true;
+                            break;
+                        }
+                    }
+                    if (inView)
+                        break;
+                }
+                s_vk.readySceneryInView = inView;
+            }
+        }
+    }
     { // FEAT-LIGHT1: cache this frame's worldFromNdc for game-sun direction unprojection
         double m[4][4], inv[4][4];
         if (enhBuildMatrices(frame, m, inv) && std::fabs(inv[3][2]) > 0.0)

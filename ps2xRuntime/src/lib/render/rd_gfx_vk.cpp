@@ -60,9 +60,12 @@ extern void ps2xSafeLog(const char *fmt, ...); // FEAT-ENH1: raw stderr is redir
 extern bool ps2xReadyLogEnabled(); // PROBE-T100
 extern uint64_t ps2xReadyStageSeq(); // PROBE-T100
 extern double ps2xReadySinceEntryMs(); // PROBE-T100
+extern bool ps2xReadyIsLevel(); // PROBE-T102
 extern void ps2xReadyLog(const char *stageOverride, const char *ev, const char *fmt, ...); // PROBE-T100
 extern uint64_t ps2xSceneryStageSeq();
 extern void ps2xSceneryNoteWaterDrawn(uint64_t stageSeq, uint64_t scnGen);
+extern uint64_t ps2xLevelHoldCaptureSeq(); // FEAT-T108
+extern const uint8_t *ps2xSdlLastFrameRgba(uint32_t &w, uint32_t &h, uint32_t &strideBytes); // FEAT-T108
 extern "C" bool ps2xRdDrawProfIn3d(); // PROBE-FG5
 extern "C" void ps2xRdDrawProfAddVk(int64_t stateBindTicks, int64_t uniformTicks, int64_t drawCallTicks,
                                     uint64_t nStateChanges, uint64_t nUniformUpdates, uint64_t nDraws); // PROBE-FG5
@@ -112,6 +115,8 @@ namespace probe_v3b
     double msAllocMem = 0.0, msCrTex = 0.0;
     uint32_t cntAsyncUpload = 0; // FIX-V3D
 } // PROBE-V3B
+
+float ps2xLevelHoldOverlayAlpha(); // FEAT-T104
 
 namespace rdgfx_vk
 {
@@ -613,6 +618,18 @@ struct RdVkState
 
     HandleTable<GpuTexture> textures;
     uint32_t defaultWhiteTex = 0;
+    uint32_t holdCopyTexId = 0; // FEAT-T108
+    int holdCopyW = 0;
+    int holdCopyH = 0;
+    bool holdCopyValid = false;
+    bool hasLastLiveVkFrame = false;
+    bool lastPresentWasVk = false;
+    uint64_t holdCaptureSeenSeq = 0;
+    bool holdCaptureFromVkPending = false;
+    bool holdCaptureFromCpuPending = false;
+    std::vector<uint8_t> holdPendingCpuRgba;
+    int holdPendingCpuW = 0;
+    int holdPendingCpuH = 0;
 
     std::vector<std::vector<GarbageBuffer>> garbageBuffers;
     std::vector<std::vector<GarbageTexture>> garbageTextures;
@@ -654,6 +671,11 @@ struct RdVkState
     bool enhTrack = false;
     uint32_t enh3dCount = 0;
     uint64_t ready3dTris = 0; // PROBE-T100
+    bool readySceneryInView = false; // PROBE-T102
+    bool readyHasOverlay = false; // PROBE-T102
+    float readyOverlayAlpha = 0.0f; // PROBE-T102
+    uint8_t readyOverlayRgb[3] = {0, 0, 0}; // PROBE-T102
+    bool readyOverlayTex = false; // PROBE-T102
     float enhFlip[4] = {};
     float enhVpA[4] = {};
     float enhVpB[4] = {};
@@ -2737,6 +2759,12 @@ bool prepareDraw()
 
 } // namespace
 
+uint32_t createTexture2DInternal(const void *data, int w, int h, uint32_t mipLevels, const SamplerKey &sampler, bool clearBlackOpaque); // FEAT-T105
+void drawTextureOverlay(uint32_t texId, int texW, int texH,
+                        float srcX, float srcY, float srcW, float srcH,
+                        float dstX, float dstY, float dstW, float dstH,
+                        uint8_t alpha); // FEAT-T105
+
 bool active()
 {
     return s_vk.initialized;
@@ -2972,6 +3000,11 @@ void beginFrame()
     s_vk.stStatZWrite = 0; // FEAT-T65
     s_vk.probe3dDrawIdx = 0; // PROBE-T63
     s_vk.ready3dTris = 0; // PROBE-T100
+    s_vk.readySceneryInView = false; // PROBE-T102
+    s_vk.readyHasOverlay = false; // PROBE-T102
+    s_vk.readyOverlayAlpha = 0.0f; // PROBE-T102
+    s_vk.readyOverlayRgb[0] = s_vk.readyOverlayRgb[1] = s_vk.readyOverlayRgb[2] = 0u; // PROBE-T102
+    s_vk.readyOverlayTex = false; // PROBE-T102
     s_vk.probeEnhanceMarkerIdx = -1;
     s_vk.probeDrawOrder.clear();
     s_vk.probeDumpingThisFrame = s_probeDumpReq.exchange(false, std::memory_order_relaxed);
@@ -3057,6 +3090,90 @@ void beginFrame()
     applyPendingBufferWrites(frameIdx);
     s_vk.overlayVertexCursor = 0; // RDG2B
 
+    if (s_vk.holdCaptureFromVkPending) // FEAT-T108
+    {
+        s_vk.holdCaptureFromVkPending = false;
+        const bool useMsaa = (s_vk.msaaSamples > VK_SAMPLE_COUNT_1_BIT && s_vk.resolveImage != VK_NULL_HANDLE);
+        VkImage srcImage = useMsaa ? s_vk.resolveImage : s_vk.colorImage;
+        VkImageLayout &srcLayout = useMsaa ? s_vk.resolveLayout : s_vk.colorLayout;
+        if (srcImage != VK_NULL_HANDLE && srcLayout != VK_IMAGE_LAYOUT_UNDEFINED && s_vk.targetW != 0u && s_vk.targetH != 0u)
+        {
+            const int wantW = static_cast<int>(s_vk.targetW);
+            const int wantH = static_cast<int>(s_vk.targetH);
+            if (s_vk.holdCopyTexId == 0u || s_vk.holdCopyW != wantW || s_vk.holdCopyH != wantH)
+            {
+                if (s_vk.holdCopyTexId != 0u)
+                {
+                    rdgfx_vk::freeTexture(s_vk.holdCopyTexId);
+                    s_vk.holdCopyTexId = 0u;
+                }
+                SamplerKey samp{rdgfx::TextureFilter::Linear, rdgfx::TextureFilter::Linear,
+                                rdgfx::TextureWrap::Clamp, rdgfx::TextureWrap::Clamp};
+                s_vk.holdCopyTexId = createTexture2DInternal(nullptr, wantW, wantH, 1u, samp, false);
+                s_vk.holdCopyW = wantW;
+                s_vk.holdCopyH = wantH;
+            }
+            if (const GpuTexture *tex = s_vk.textures.find(s_vk.holdCopyTexId))
+            {
+                if (srcLayout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
+                {
+                    imageBarrier(cmd, srcImage, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                                 VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                                 VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
+                                 srcLayout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+                }
+                imageBarrier(cmd, tex->image, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                             VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+                             VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+                VkImageBlit blit{};
+                blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                blit.srcOffsets[0] = {0, 0, 0};
+                blit.srcOffsets[1] = {wantW, wantH, 1};
+                blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                blit.dstOffsets[0] = {0, 0, 0};
+                blit.dstOffsets[1] = {wantW, wantH, 1};
+                vkCmdBlitImage(cmd,
+                               srcImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                               tex->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                               1, &blit, VK_FILTER_NEAREST);
+                imageBarrier(cmd, tex->image, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                             VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                             VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                imageBarrier(cmd, srcImage, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                             VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
+                             VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                             VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                             VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+                srcLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                s_vk.holdCopyValid = true;
+            }
+        }
+    }
+    else if (s_vk.holdCaptureFromCpuPending) // FEAT-T108
+    {
+        s_vk.holdCaptureFromCpuPending = false;
+        if (s_vk.holdPendingCpuW > 0 && s_vk.holdPendingCpuH > 0 &&
+            s_vk.holdPendingCpuRgba.size() == static_cast<size_t>(s_vk.holdPendingCpuW) * static_cast<size_t>(s_vk.holdPendingCpuH) * 4u)
+        {
+            if (s_vk.holdCopyTexId != 0u)
+            {
+                rdgfx_vk::freeTexture(s_vk.holdCopyTexId);
+                s_vk.holdCopyTexId = 0u;
+            }
+            SamplerKey samp{rdgfx::TextureFilter::Linear, rdgfx::TextureFilter::Linear,
+                            rdgfx::TextureWrap::Clamp, rdgfx::TextureWrap::Clamp};
+            s_vk.holdCopyTexId = createTexture2DInternal(s_vk.holdPendingCpuRgba.data(),
+                                                         s_vk.holdPendingCpuW, s_vk.holdPendingCpuH, 1u, samp, false);
+            s_vk.holdCopyW = s_vk.holdPendingCpuW;
+            s_vk.holdCopyH = s_vk.holdPendingCpuH;
+            s_vk.holdCopyValid = (s_vk.holdCopyTexId != 0u);
+        }
+        s_vk.holdPendingCpuRgba.clear();
+        s_vk.holdPendingCpuRgba.shrink_to_fit();
+    }
+
     s_vk.frameActive = true;
     if (s_vk.logEnabled) // PROBE-RDG4P
         s_vk.recStartQpc = probeQpcNow();
@@ -3067,8 +3184,22 @@ void endFrame()
     if (!s_vk.initialized || !s_vk.frameActive)
         return;
     s_probeLast3dCount.store(s_vk.probe3dDrawIdx, std::memory_order_relaxed); // PROBE-T63
-    if (ps2xReadyLogEnabled()) // PROBE-T100
+    if (ps2xReadyLogEnabled()) // PROBE-T100 PROBE-T102
     {
+        const auto nowTp = std::chrono::steady_clock::now();
+        static bool s_hasPrevFrameTp = false;
+        static std::chrono::steady_clock::time_point s_prevFrameTp{};
+        if (s_hasPrevFrameTp)
+        {
+            const double dtMs = std::chrono::duration<double, std::milli>(nowTp - s_prevFrameTp).count();
+            if (dtMs > 200.0)
+            {
+                ps2xReadyLog(nullptr, "gamestall", "dt=%.1f", dtMs);
+            }
+        }
+        s_prevFrameTp = nowTp;
+        s_hasPrevFrameTp = true;
+
         static bool s_readyHas3d = false;
         static uint32_t s_readyPrevBatches = 0;
         static uint64_t s_readyPrevTris = 0;
@@ -3091,6 +3222,73 @@ void endFrame()
         {
             s_readyPrevBatches = s_vk.probe3dDrawIdx;
             s_readyPrevTris = s_vk.ready3dTris;
+        }
+
+        if (ps2xReadyIsLevel())
+        {
+            const uint64_t rseq = ps2xReadyStageSeq();
+            const double sinceMs = ps2xReadySinceEntryMs();
+            if (rseq != 0 && sinceMs >= 0.0 && sinceMs <= 8000.0)
+            {
+                static uint64_t s_frameSeq = 0;
+                static uint32_t s_frameLines = 0;
+                static bool s_hasPrev = false;
+                static uint32_t s_prevBatches = 0;
+                static uint64_t s_prevTris = 0;
+                static bool s_prevScnView = false;
+                static int s_prevAlphaPct = -1;
+                static uint8_t s_prevRgb[3] = {0, 0, 0};
+                static bool s_prevTex = false;
+
+                if (rseq != s_frameSeq)
+                {
+                    s_frameSeq = rseq;
+                    s_frameLines = 0;
+                    s_hasPrev = false;
+                }
+
+                if (s_frameLines < 400u)
+                {
+                    const uint32_t batches = s_vk.probe3dDrawIdx;
+                    const uint64_t tris = s_vk.ready3dTris;
+                    const bool scnView = s_vk.readySceneryInView;
+                    const float alpha = s_vk.readyHasOverlay ? s_vk.readyOverlayAlpha : 0.0f;
+                    const int alphaPct = static_cast<int>(std::lround(alpha * 100.0f));
+                    const uint8_t r = s_vk.readyHasOverlay ? s_vk.readyOverlayRgb[0] : 0u;
+                    const uint8_t g = s_vk.readyHasOverlay ? s_vk.readyOverlayRgb[1] : 0u;
+                    const uint8_t b = s_vk.readyHasOverlay ? s_vk.readyOverlayRgb[2] : 0u;
+                    const bool ftex = s_vk.readyHasOverlay && s_vk.readyOverlayTex;
+
+                    const bool changed = !s_hasPrev ||
+                                         batches != s_prevBatches ||
+                                         tris != s_prevTris ||
+                                         scnView != s_prevScnView ||
+                                         alphaPct != s_prevAlphaPct ||
+                                         r != s_prevRgb[0] || g != s_prevRgb[1] || b != s_prevRgb[2] ||
+                                         ftex != s_prevTex;
+                    if (changed)
+                    {
+                        s_hasPrev = true;
+                        s_prevBatches = batches;
+                        s_prevTris = tris;
+                        s_prevScnView = scnView;
+                        s_prevAlphaPct = alphaPct;
+                        s_prevRgb[0] = r; s_prevRgb[1] = g; s_prevRgb[2] = b;
+                        s_prevTex = ftex;
+                        ++s_frameLines;
+                        ps2xReadyLog(nullptr, "frame",
+                                     "batches=%u tris=%llu scnView=%d fadeA=%.2f fadeRgb=%u,%u,%u fadeTex=%d",
+                                     batches,
+                                     static_cast<unsigned long long>(tris),
+                                     scnView ? 1 : 0,
+                                     alpha,
+                                     static_cast<unsigned>(r),
+                                     static_cast<unsigned>(g),
+                                     static_cast<unsigned>(b),
+                                     ftex ? 1 : 0);
+                    }
+                }
+            }
         }
     }
     if (s_vk.probeDumpingThisFrame)
@@ -3193,6 +3391,16 @@ void endFrame()
         s_vk.curFrameRecMs = (s_vk.recStartQpc != 0) ? probeQpcToMs(endStartQpc - s_vk.recStartQpc) : 0.0;
     }
 
+    const float holdOverlayAlpha = ::ps2xLevelHoldOverlayAlpha(); // FEAT-T104 FEAT-T108
+    if (holdOverlayAlpha > 0.001f && s_vk.holdCopyValid && s_vk.holdCopyTexId != 0u &&
+        s_vk.holdCopyW > 0 && s_vk.holdCopyH > 0 && s_vk.targetW != 0u && s_vk.targetH != 0u)
+    {
+        const uint8_t aByte = static_cast<uint8_t>(std::clamp(std::lround(holdOverlayAlpha * 255.0f), 1L, 255L));
+        drawTextureOverlay(s_vk.holdCopyTexId, s_vk.holdCopyW, s_vk.holdCopyH,
+                           0.0f, 0.0f, static_cast<float>(s_vk.holdCopyW), static_cast<float>(s_vk.holdCopyH),
+                           0.0f, 0.0f, static_cast<float>(s_vk.targetW), static_cast<float>(s_vk.targetH), aByte);
+    }
+
     if (s_vk.inRenderPass)
     {
         vkCmdEndRendering(s_vk.cmd);
@@ -3257,6 +3465,9 @@ void endFrame()
     perfHudEndFrame(s_vk.enh3dCount > 0u); // FEAT-PERFHUD
     ps2xSdlVkEndRdFrame();
     s_vk.frameActive = false;
+    s_vk.lastPresentWasVk = true; // FEAT-T108
+    if (holdOverlayAlpha <= 0.001f)
+        s_vk.hasLastLiveVkFrame = true;
 
     ++s_vk.statFrames;
     if (s_vk.logEnabled)
@@ -3881,6 +4092,101 @@ bool probeHandle3dDraw(uint32_t vertCount) // PROBE-T63: count, optionally dump,
     return true;
 }
 
+void probeTrack2dOverlay(bool indexed, uint32_t first, uint32_t count, VkIndexType idxType) // PROBE-T102
+{
+    if (s_vk.pc.uMode2d == 0 || (s_vk.pipeKey.colorMask & 0x07u) == 0u || count < 3u || count > 64u)
+        return;
+    if (!ps2xReadyIsLevel())
+        return;
+    const double sinceMs = ps2xReadySinceEntryMs();
+    if (sinceMs < 0.0 || sinceMs > 8000.0)
+        return;
+
+    VkDeviceSize vbOff = 0;
+    const uint32_t activeVbo = resolveBoundVbo(&vbOff);
+    const GpuBuffer *vbo = s_vk.vbos.find(activeVbo);
+    if (!vbo || s_vk.curFrame >= vbo->copies.size() || !vbo->copies[s_vk.curFrame].mapped)
+        return;
+    const uint8_t *vbBase = static_cast<const uint8_t *>(vbo->copies[s_vk.curFrame].mapped);
+
+    const uint8_t *ibBase = nullptr;
+    size_t ibSize = 0;
+    if (indexed)
+    {
+        const uint32_t activeEbo = resolveBoundEbo();
+        const GpuBuffer *ebo = s_vk.ebos.find(activeEbo);
+        if (!ebo || s_vk.curFrame >= ebo->copies.size() || !ebo->copies[s_vk.curFrame].mapped)
+            return;
+        ibBase = static_cast<const uint8_t *>(ebo->copies[s_vk.curFrame].mapped);
+        ibSize = static_cast<size_t>(ebo->sizeBytes);
+    }
+
+    float minX = 1e30f, minY = 1e30f, maxX = -1e30f, maxY = -1e30f;
+    uint8_t maxA = 0u, bestR = 0u, bestG = 0u, bestB = 0u;
+    for (uint32_t i = 0; i < count; ++i)
+    {
+        uint32_t vIdx = first + i;
+        if (indexed)
+        {
+            if (idxType == VK_INDEX_TYPE_UINT32)
+            {
+                const size_t ioff = static_cast<size_t>(first + i) * 4u;
+                if (ioff + 4u > ibSize) return;
+                std::memcpy(&vIdx, ibBase + ioff, 4u);
+            }
+            else
+            {
+                const size_t ioff = static_cast<size_t>(first + i) * 2u;
+                if (ioff + 2u > ibSize) return;
+                uint16_t idx16 = 0;
+                std::memcpy(&idx16, ibBase + ioff, 2u);
+                vIdx = idx16;
+            }
+        }
+        const size_t vByteOff = static_cast<size_t>(vbOff) + static_cast<size_t>(vIdx) * 32u;
+        if (vByteOff + 32u > static_cast<size_t>(vbo->sizeBytes))
+            return;
+        float pos[2]{};
+        uint8_t col[4]{};
+        std::memcpy(pos, vbBase + vByteOff, 8u);
+        std::memcpy(col, vbBase + vByteOff + 16u, 4u);
+        minX = std::min(minX, pos[0]); maxX = std::max(maxX, pos[0]);
+        minY = std::min(minY, pos[1]); maxY = std::max(maxY, pos[1]);
+        if (i == 0u || col[3] >= maxA)
+        {
+            maxA = col[3];
+            bestR = col[0];
+            bestG = col[1];
+            bestB = col[2];
+        }
+    }
+
+    const float fbW = (s_vk.pc.uFbSize[0] > 1.0f) ? s_vk.pc.uFbSize[0] : static_cast<float>(s_vk.vpW > 0 ? s_vk.vpW : s_vk.targetW);
+    const float fbH = (s_vk.pc.uFbSize[1] > 1.0f) ? s_vk.pc.uFbSize[1] : static_cast<float>(s_vk.vpH > 0 ? s_vk.vpH : s_vk.targetH);
+    if (fbW <= 1.0f || fbH <= 1.0f)
+        return;
+    if ((maxX - minX) < fbW * 0.85f || (maxY - minY) < fbH * 0.85f)
+        return;
+
+    float effAlpha = 1.0f;
+    if (s_vk.pipeKey.blendEnable)
+    {
+        if (s_vk.pc.uFixAlpha >= 0.0f)
+            effAlpha = std::clamp(s_vk.pc.uFixAlpha, 0.0f, 1.0f);
+        else
+            effAlpha = std::clamp(static_cast<float>(maxA) / 255.0f, 0.0f, 1.0f);
+    }
+    if (!s_vk.readyHasOverlay || effAlpha >= s_vk.readyOverlayAlpha)
+    {
+        s_vk.readyHasOverlay = true;
+        s_vk.readyOverlayAlpha = effAlpha;
+        s_vk.readyOverlayRgb[0] = bestR;
+        s_vk.readyOverlayRgb[1] = bestG;
+        s_vk.readyOverlayRgb[2] = bestB;
+        s_vk.readyOverlayTex = (s_vk.pc.uTex != 0);
+    }
+}
+
 static void recordSeeThroughDraw(bool indexed, uint32_t first, uint32_t count, uint32_t firstInst, VkIndexType idxType) // FEAT-T60 FEAT-T62 FEAT-T65
 {
     if (!s_vk.enhRecordSeeThrough || s_vk.pc.uMode2d != 0 ||
@@ -3970,6 +4276,8 @@ void drawArrays(rdgfx::PrimitiveTopology, int first, int count)
         return;
     if (!probeHandle3dDraw(static_cast<uint32_t>(count))) // PROBE-T63
         return;
+    if (s_vk.pc.uMode2d != 0 && ps2xReadyLogEnabled()) // PROBE-T102
+        probeTrack2dOverlay(false, static_cast<uint32_t>(first), static_cast<uint32_t>(count), VK_INDEX_TYPE_UINT16);
     const bool fg5On = fg5ProfActive(); // PROBE-FG5 // FEAT-FG6
     const int64_t fg5DrawT0 = fg5On ? probeQpcNow() : 0; // PROBE-FG5
     const uint32_t firstInst = (fg6StateCacheEnabled() && !s_vk.curDrawCutoutOverride) ? (s_vk.curAtInvert != 0 ? 1u : 0u) : 0u; // FIX-FG8 FEAT-T65
@@ -4000,6 +4308,8 @@ void drawIndexed(rdgfx::PrimitiveTopology, uint32_t first, uint32_t count, bool 
     uint64_t fg5IbChg = 0; // PROBE-FG5
     // PERF-RDG4R: only resolve and bind index buffer when dirty or index type changed.
     const VkIndexType idxType = idx32 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16;
+    if (s_vk.pc.uMode2d != 0 && ps2xReadyLogEnabled()) // PROBE-T102
+        probeTrack2dOverlay(true, first, count, idxType);
     if (s_vk.dirtyIndexBuffer || s_vk.lastBoundIb == VK_NULL_HANDLE || idxType != s_vk.lastBoundIbType)
     {
         const uint32_t activeEbo = resolveBoundEbo(); // FIX-RDG3C
@@ -4909,6 +5219,7 @@ void drawClassicAdditive(const uint8_t *rgba, int w, int h, int strideBytes) // 
     if (cur_bMs > probe_v3b::bMax) probe_v3b::bMax = cur_bMs; // PROBE-V3B
 
     const auto t_c2 = std::chrono::steady_clock::now(); // PROBE-V3B
+
     if (s_vk.inRenderPass)
     {
         vkCmdEndRendering(s_vk.cmd);
@@ -5193,6 +5504,86 @@ void ps2xEnhanceApply(const RdEnhanceFrame &frame)
         rdgfx_vk::enhanceApply(frame);
 }
 
+void ps2xLevelHoldQueryReady(uint64_t scnGen, const char *stage,
+                             bool &outScnGpu, bool &outShadows, bool &outWater, bool &outBounce, bool &outHasSun) // FEAT-T104
+{
+    outScnGpu = false;
+    outShadows = false;
+    outWater = false;
+    outBounce = false;
+    outHasSun = false;
+    if (!rdgfx_vk::active() || scnGen == 0u)
+        return;
+    using namespace rdgfx_vk;
+    outScnGpu = (s_scn.uploadedGen == scnGen) && (s_scn.vertexBuffer.buffer != VK_NULL_HANDLE);
+    outHasSun = stage && (s_enh.fx.lastSunStage == stage) && s_enh.fx.lastHasSun;
+    const bool sunReady = s_scn.sunMapValid && (s_scn.sunCachedGen == scnGen);
+    const bool farReady = s_scn.farMapValid && (s_scn.farCachedGen == scnGen);
+    outShadows = outScnGpu && sunReady && farReady;
+    outWater = (s_water.holdAppliedGen == scnGen) && (s_water.seabedView != VK_NULL_HANDLE);
+    const std::shared_ptr<const RdBounceGrid> bg = ps2xBounceCurrent();
+    outBounce = bg && !bg->probes.empty() &&
+                (s_enh.fx.bounceBuf.buffer != VK_NULL_HANDLE) &&
+                (s_enh.fx.bounceUploadedGen == bg->generation);
+}
+
+void ps2xLevelHoldQueryWaterDiag(uint64_t &outHoldAppliedGen, bool &outHasSeabedView) // FEAT-T108
+{
+    outHoldAppliedGen = 0;
+    outHasSeabedView = false;
+    if (!rdgfx_vk::active())
+        return;
+    using namespace rdgfx_vk;
+    outHoldAppliedGen = s_water.holdAppliedGen;
+    outHasSeabedView = (s_water.seabedView != VK_NULL_HANDLE);
+}
+
+void ps2xLevelHoldVkCheckCapture() // FEAT-T108
+{
+    if (!rdgfx_vk::active())
+        return;
+    using namespace rdgfx_vk;
+    const uint64_t seq = ::ps2xLevelHoldCaptureSeq();
+    if (seq == 0u || seq == s_vk.holdCaptureSeenSeq)
+        return;
+    s_vk.holdCaptureSeenSeq = seq;
+    s_vk.holdCopyValid = false;
+    s_vk.holdCaptureFromVkPending = false;
+    s_vk.holdCaptureFromCpuPending = false;
+    if (s_vk.lastPresentWasVk && s_vk.hasLastLiveVkFrame)
+    {
+        s_vk.holdCaptureFromVkPending = true;
+        return;
+    }
+    uint32_t cw = 0u, ch = 0u, cstride = 0u;
+    const uint8_t *rgba = ::ps2xSdlLastFrameRgba(cw, ch, cstride);
+    if (rgba && cw > 0u && ch > 0u)
+    {
+        const size_t rowBytes = static_cast<size_t>(cw) * 4u;
+        const size_t srcStride = (cstride >= rowBytes) ? static_cast<size_t>(cstride) : rowBytes;
+        s_vk.holdPendingCpuRgba.resize(rowBytes * static_cast<size_t>(ch));
+        for (uint32_t y = 0u; y < ch; ++y)
+            std::memcpy(s_vk.holdPendingCpuRgba.data() + static_cast<size_t>(y) * rowBytes,
+                        rgba + static_cast<size_t>(y) * srcStride, rowBytes);
+        s_vk.holdPendingCpuW = static_cast<int>(cw);
+        s_vk.holdPendingCpuH = static_cast<int>(ch);
+        s_vk.holdCaptureFromCpuPending = true;
+    }
+}
+
+void ps2xLevelHoldVkNoteClassicPresent() // FEAT-T108
+{
+    rdgfx_vk::s_vk.lastPresentWasVk = false;
+}
+
+bool ps2xLevelHoldVkHasCopyOrPending() // FEAT-T108
+{
+    if (!rdgfx_vk::active())
+        return false;
+    using namespace rdgfx_vk;
+    return s_vk.holdCopyValid || s_vk.holdCaptureFromVkPending || s_vk.holdCaptureFromCpuPending;
+}
+
 // FEAT-FSR1
 bool ps2xEnhanceFgImages(RdEnhanceFgImages &out)
 {
@@ -5298,4 +5689,8 @@ void ps2xRdVkLogMemStats() { rdgfx_vk::logVkMemStatsInternal(); } // PROBE-T93
 
 #else
 void ps2xRdVkLogMemStats() {} // PROBE-T93
+void ps2xLevelHoldQueryWaterDiag(uint64_t &outHoldAppliedGen, bool &outHasSeabedView) { outHoldAppliedGen = 0; outHasSeabedView = false; } // FEAT-T108
+void ps2xLevelHoldVkCheckCapture() {} // FEAT-T108
+void ps2xLevelHoldVkNoteClassicPresent() {} // FEAT-T108
+bool ps2xLevelHoldVkHasCopyOrPending() { return false; } // FEAT-T108
 #endif // PS2X_HAS_SDL3

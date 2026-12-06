@@ -273,6 +273,7 @@ struct RdWaterVkState
     bool hasPrevActors = false;
     std::chrono::steady_clock::time_point lastActorLogTp{};
     bool hasLastActorLogTp = false;
+    uint64_t holdAppliedGen = 0; // FEAT-T104
 
     // FEAT-T43: 512x512 Eikonal arrival-time + travel-dir + shelter map (RGBA16F)
     static constexpr uint32_t kArrivalSize = 512u;
@@ -377,6 +378,7 @@ RdWaterVkState s_water;
 struct WaterPendingMapBuild // FEAT-WATER3f: file-scope statics so RdWaterVkState remains assignable
 {
     uint64_t gen = 0;
+    uint64_t scnGen = 0; // FEAT-T108
     float minX = 0.0f, minZ = 0.0f, spanX = 1.0f, spanZ = 1.0f;
     std::vector<float> sb;
     std::vector<float> dist;
@@ -476,6 +478,7 @@ void waterRetireGeometry()
     s_water.pendingCoastTravelUpload = false;
     s_water.vertexCount = 0;
     s_water.foamVertexCount = 0;
+    s_water.holdAppliedGen = 0; // FEAT-T108
 }
 
 void waterFillAndSmoothGrid(std::vector<float> &grid, float emptyFallback) // FEAT-WATER2 FEAT-WATER3e FEAT-WATER4c
@@ -914,6 +917,69 @@ void waterBuildCoastTravelCpu(const std::vector<float> &sb, const std::vector<fl
     }
 }
 
+struct WaterCacheKey128 // FEAT-T102
+{
+    uint64_t lo = 0xcbf29ce484222325ull;
+    uint64_t hi = 0x9e3779b97f4a7c15ull;
+    void feedBytes(const void *data, size_t len)
+    {
+        const uint8_t *p = static_cast<const uint8_t *>(data);
+        size_t i = 0;
+        while (i + 8u <= len)
+        {
+            uint64_t v = 0;
+            std::memcpy(&v, p + i, 8u);
+            lo ^= v;
+            lo *= 0x100000001b3ull;
+            hi ^= v + 0x9e3779b97f4a7c15ull + (hi << 6) + (hi >> 2);
+            hi *= 0xbf58476d1ce4e5b9ull;
+            i += 8u;
+        }
+        while (i < len)
+        {
+            lo ^= p[i];
+            lo *= 0x100000001b3ull;
+            hi ^= static_cast<uint64_t>(p[i]) + 0x9e3779b97f4a7c15ull + (hi << 6) + (hi >> 2);
+            hi *= 0xbf58476d1ce4e5b9ull;
+            ++i;
+        }
+    }
+    template <typename T>
+    void feedVal(const T &v) { feedBytes(&v, sizeof(T)); }
+    void feedStr(const std::string &s)
+    {
+        const uint64_t n = s.size();
+        feedVal(n);
+        if (n > 0u) feedBytes(s.data(), n);
+    }
+};
+
+struct WaterCacheHeader // FEAT-T102
+{
+    uint32_t magic = 0x31544157u; // 'WAT1'
+    uint32_t version = 2u;
+    uint64_t keyLo = 0;
+    uint64_t keyHi = 0;
+    uint32_t gridSize = 0;
+    uint32_t reserved = 0;
+    float mapMinX = 0.0f;
+    float mapMinZ = 0.0f;
+    float mapSpanX = 0.0f;
+    float mapSpanZ = 0.0f;
+    uint64_t payloadHash = 0;
+};
+
+uint64_t waterCacheHashGrids(const std::vector<float> &a, const std::vector<float> &b,
+                             const std::vector<float> &c, const std::vector<float> &d)
+{
+    WaterCacheKey128 h;
+    h.feedBytes(a.data(), a.size() * sizeof(float));
+    h.feedBytes(b.data(), b.size() * sizeof(float));
+    h.feedBytes(c.data(), c.size() * sizeof(float));
+    h.feedBytes(d.data(), d.size() * sizeof(float));
+    return h.lo ^ (h.hi * 0x9e3779b97f4a7c15ull);
+}
+
 void waterEnsureGeometry()
 {
     uint64_t scnGen = 0;
@@ -931,7 +997,11 @@ void waterEnsureGeometry()
     }
     s_water.curScnGen = scnGen;
     if (scn->layoutHash == s_water.uploadedLayoutHash && s_water.uploadedLayoutHash != 0)
+    {
+        if (s_water.holdAppliedGen != 0u && s_water.seabedView != VK_NULL_HANDLE)
+            s_water.holdAppliedGen = scnGen; // FEAT-T108: keep synced if only matrixHash bumped scnGen
         return;
+    }
 
     waterRetireGeometry();
     s_water.uploadedLayoutHash = scn->layoutHash;
@@ -1101,7 +1171,9 @@ void waterEnsureGeometry()
         }
 
         const float baseY = s_water.baseWaterY;
+        const std::string stageName = ps2xEnhanceStageName(); // FEAT-T102
         const uint64_t readySeq = ps2xReadyStageSeq(); // PROBE-T100
+        const uint64_t buildScnGen = scnGen; // FEAT-T108
         if (ps2xReadyLogEnabled() && readySeq != 0)
         {
             static uint64_t s_readyWaterStartSeq = 0;
@@ -1112,8 +1184,158 @@ void waterEnsureGeometry()
                              static_cast<unsigned long long>(gen));
             }
         }
-        s_waterBuildThread = std::thread([scn, baseY, maxWaterY, minX, minZ, maxX, maxZ, foamMinX, foamMinZ, foamMaxX, foamMaxZ, hasFoamBounds, gen, readySeq]() {
+        s_waterBuildThread = std::thread([scn, stageName, baseY, maxWaterY, minX, minZ, maxX, maxZ, foamMinX, foamMinZ, foamMaxX, foamMaxZ, hasFoamBounds, gen, readySeq, buildScnGen]() {
             const auto t0 = std::chrono::steady_clock::now();
+            constexpr uint32_t kN = RdWaterVkState::kSeabedSize;
+            const bool useCache = []() {
+                const char *e = std::getenv("PS2X_ENH_CACHE");
+                return !(e && std::strcmp(e, "0") == 0);
+            }();
+
+            WaterCacheKey128 cacheKey{};
+            std::filesystem::path cachePath;
+            if (useCache)
+            {
+                constexpr uint32_t kWaterCacheVersion = 2u;
+                cacheKey.feedVal(kWaterCacheVersion);
+                cacheKey.feedVal(kN);
+                cacheKey.feedStr(stageName);
+                cacheKey.feedVal(baseY);
+                cacheKey.feedVal(maxWaterY);
+                cacheKey.feedVal(minX);
+                cacheKey.feedVal(minZ);
+                cacheKey.feedVal(maxX);
+                cacheKey.feedVal(maxZ);
+                cacheKey.feedVal(foamMinX);
+                cacheKey.feedVal(foamMinZ);
+                cacheKey.feedVal(foamMaxX);
+                cacheKey.feedVal(foamMaxZ);
+                const uint8_t hfb = hasFoamBounds ? 1u : 0u;
+                cacheKey.feedVal(hfb);
+                cacheKey.feedVal(scn->layoutHash);
+                cacheKey.feedVal(scn->matrixHash);
+                const uint64_t nw = scn->water.size();
+                cacheKey.feedVal(nw);
+                for (const RdWaterPiece &wp : scn->water)
+                {
+                    const uint8_t isF = wp.isFoam ? 1u : 0u;
+                    cacheKey.feedVal(isF);
+                    const uint64_t np = wp.piece.positions.size();
+                    cacheKey.feedVal(np);
+                    if (np > 0u) cacheKey.feedBytes(wp.piece.positions.data(), np * sizeof(float));
+                    const uint64_t ni = wp.piece.indices.size();
+                    cacheKey.feedVal(ni);
+                    if (ni > 0u) cacheKey.feedBytes(wp.piece.indices.data(), ni * sizeof(uint32_t));
+                }
+                const uint64_t npcs = scn->pieces.size();
+                cacheKey.feedVal(npcs);
+                for (const RdSceneryPiece &pc : scn->pieces)
+                {
+                    const uint8_t nsc = pc.noShadowCast ? 1u : 0u;
+                    cacheKey.feedVal(nsc);
+                    if (pc.noShadowCast) continue;
+                    const uint64_t np = pc.positions.size();
+                    cacheKey.feedVal(np);
+                    if (np > 0u) cacheKey.feedBytes(pc.positions.data(), np * sizeof(float));
+                    const uint64_t ni = pc.indices.size();
+                    cacheKey.feedVal(ni);
+                    if (ni > 0u) cacheKey.feedBytes(pc.indices.data(), ni * sizeof(uint32_t));
+                }
+
+                if (s_waterBuildGen.load() != gen)
+                    return;
+
+                char fname[64];
+                std::snprintf(fname, sizeof(fname), "water_%016llx%016llx.bin",
+                              static_cast<unsigned long long>(cacheKey.lo),
+                              static_cast<unsigned long long>(cacheKey.hi));
+                cachePath = std::filesystem::path("cache") / "enh" / fname;
+
+                const size_t gridCount = static_cast<size_t>(kN) * kN;
+                const uint64_t gridBytes = static_cast<uint64_t>(gridCount) * sizeof(float);
+                bool hitOk = false;
+                float hitMinX = 0.0f, hitMinZ = 0.0f, hitSpanX = 0.0f, hitSpanZ = 0.0f;
+                std::vector<float> hitWh, hitSb, hitDist, hitTravel;
+                {
+                    std::ifstream ifs(cachePath, std::ios::binary | std::ios::ate);
+                    if (ifs.is_open())
+                    {
+                        const std::streamoff fileSize = ifs.tellg();
+                        const uint64_t expectedSize = sizeof(WaterCacheHeader) + 4ull * gridBytes;
+                        if (fileSize == static_cast<std::streamoff>(expectedSize))
+                        {
+                            ifs.seekg(0, std::ios::beg);
+                            WaterCacheHeader hdr{};
+                            if (ifs.read(reinterpret_cast<char *>(&hdr), sizeof(hdr)) &&
+                                hdr.magic == 0x31544157u && hdr.version == 2u &&
+                                hdr.keyLo == cacheKey.lo && hdr.keyHi == cacheKey.hi &&
+                                hdr.gridSize == kN &&
+                                std::isfinite(hdr.mapMinX) && std::isfinite(hdr.mapMinZ) &&
+                                std::isfinite(hdr.mapSpanX) && hdr.mapSpanX > 0.0f &&
+                                std::isfinite(hdr.mapSpanZ) && hdr.mapSpanZ > 0.0f)
+                            {
+                                hitWh.resize(gridCount);
+                                hitSb.resize(gridCount);
+                                hitDist.resize(gridCount);
+                                hitTravel.resize(gridCount);
+                                const std::streamsize gBytes = static_cast<std::streamsize>(gridBytes);
+                                if (ifs.read(reinterpret_cast<char *>(hitWh.data()), gBytes) &&
+                                    ifs.read(reinterpret_cast<char *>(hitSb.data()), gBytes) &&
+                                    ifs.read(reinterpret_cast<char *>(hitDist.data()), gBytes) &&
+                                    ifs.read(reinterpret_cast<char *>(hitTravel.data()), gBytes) &&
+                                    waterCacheHashGrids(hitWh, hitSb, hitDist, hitTravel) == hdr.payloadHash)
+                                {
+                                    hitMinX = hdr.mapMinX;
+                                    hitMinZ = hdr.mapMinZ;
+                                    hitSpanX = hdr.mapSpanX;
+                                    hitSpanZ = hdr.mapSpanZ;
+                                    hitOk = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                const double cacheMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                if (s_waterBuildGen.load() != gen)
+                    return;
+                if (hitOk)
+                {
+                    ps2xSafeLog("[cache] water hit key=%016llx%016llx size=%ux%u ms=%.1f\n",
+                                static_cast<unsigned long long>(cacheKey.lo),
+                                static_cast<unsigned long long>(cacheKey.hi),
+                                kN, kN, cacheMs);
+                    std::lock_guard<std::mutex> lk(s_waterBuildMtx);
+                    if (s_waterBuildGen.load() == gen)
+                    {
+                        s_waterCompletedBuild.gen = gen;
+                        s_waterCompletedBuild.scnGen = buildScnGen; // FEAT-T108
+                        s_waterCompletedBuild.minX = hitMinX;
+                        s_waterCompletedBuild.minZ = hitMinZ;
+                        s_waterCompletedBuild.spanX = hitSpanX;
+                        s_waterCompletedBuild.spanZ = hitSpanZ;
+                        s_waterCompletedBuild.sb = std::move(hitSb);
+                        s_waterCompletedBuild.dist = std::move(hitDist);
+                        s_waterCompletedBuild.wh = std::move(hitWh);
+                        s_waterCompletedBuild.travel = std::move(hitTravel);
+                        s_waterCompletedBuild.ready = true;
+                        if (ps2xReadyLogEnabled() && readySeq != 0) // PROBE-T100
+                        {
+                            static uint64_t s_readyWaterDoneSeq = 0;
+                            if (readySeq != s_readyWaterDoneSeq)
+                            {
+                                s_readyWaterDoneSeq = readySeq;
+                                ps2xReadyLog(nullptr, "ready", "item=water_build_done gen=%llu ms=%.1f",
+                                             static_cast<unsigned long long>(gen), cacheMs);
+                            }
+                        }
+                    }
+                    return;
+                }
+                ps2xSafeLog("[cache] water miss key=%016llx%016llx ms=%.1f\n",
+                            static_cast<unsigned long long>(cacheKey.lo),
+                            static_cast<unsigned long long>(cacheKey.hi),
+                            cacheMs);
+            }
             const float initMinX = minX - 20.0f, initMinZ = minZ - 20.0f;
             const float initMaxX = maxX + 20.0f, initMaxZ = maxZ + 20.0f;
             std::vector<float> whInit;
@@ -1237,10 +1459,68 @@ void waterEnsureGeometry()
                         mapSpanX / static_cast<float>(RdWaterVkState::kSeabedSize),
                         mapSpanZ / static_cast<float>(RdWaterVkState::kSeabedSize), ms);
 
+            if (useCache && s_waterBuildGen.load() == gen) // FEAT-T102
+            {
+                const auto tw0 = std::chrono::steady_clock::now();
+                std::error_code ec;
+                std::filesystem::create_directories(cachePath.parent_path(), ec);
+                if (!ec)
+                {
+                    std::filesystem::path tmpPath = cachePath;
+                    tmpPath += ".tmp." + std::to_string(gen);
+                    WaterCacheHeader hdr{};
+                    hdr.keyLo = cacheKey.lo;
+                    hdr.keyHi = cacheKey.hi;
+                    hdr.gridSize = kN;
+                    hdr.mapMinX = mapMinX;
+                    hdr.mapMinZ = mapMinZ;
+                    hdr.mapSpanX = mapSpanX;
+                    hdr.mapSpanZ = mapSpanZ;
+                    hdr.payloadHash = waterCacheHashGrids(wh, sb, dist, travel);
+                    const std::streamsize gBytes = static_cast<std::streamsize>(static_cast<size_t>(kN) * kN * sizeof(float));
+                    bool writeOk = false;
+                    {
+                        std::ofstream ofs(tmpPath, std::ios::binary | std::ios::trunc);
+                        if (ofs.is_open())
+                        {
+                            ofs.write(reinterpret_cast<const char *>(&hdr), sizeof(hdr));
+                            ofs.write(reinterpret_cast<const char *>(wh.data()), gBytes);
+                            ofs.write(reinterpret_cast<const char *>(sb.data()), gBytes);
+                            ofs.write(reinterpret_cast<const char *>(dist.data()), gBytes);
+                            ofs.write(reinterpret_cast<const char *>(travel.data()), gBytes);
+                            ofs.flush();
+                            writeOk = ofs.good();
+                        }
+                    }
+                    if (writeOk)
+                    {
+                        std::filesystem::rename(tmpPath, cachePath, ec);
+                        if (!ec)
+                        {
+                            const double wMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw0).count();
+                            ps2xSafeLog("[cache] water write key=%016llx%016llx bytes=%llu ms=%.1f\n",
+                                        static_cast<unsigned long long>(cacheKey.lo),
+                                        static_cast<unsigned long long>(cacheKey.hi),
+                                        static_cast<unsigned long long>(sizeof(hdr) + 4ull * static_cast<uint64_t>(gBytes)),
+                                        wMs);
+                        }
+                        else
+                        {
+                            std::filesystem::remove(tmpPath, ec);
+                        }
+                    }
+                    else
+                    {
+                        std::filesystem::remove(tmpPath, ec);
+                    }
+                }
+            }
+
             std::lock_guard<std::mutex> lk(s_waterBuildMtx);
             if (s_waterBuildGen.load() == gen)
             {
                 s_waterCompletedBuild.gen = gen;
+                s_waterCompletedBuild.scnGen = buildScnGen; // FEAT-T108
                 s_waterCompletedBuild.minX = mapMinX;
                 s_waterCompletedBuild.minZ = mapMinZ;
                 s_waterCompletedBuild.spanX = mapSpanX;
@@ -4483,6 +4763,7 @@ void waterDraw(const RdEnhanceFrame &frame, bool useMsaa) // FEAT-WATER2
             s_water.cpuWh = std::move(readyBuild.wh); // FEAT-T6
             s_water.cpuShoreDist = std::move(readyBuild.dist); // FEAT-T14
             ++s_water.mapBuildSeq; // FEAT-T30
+            s_water.holdAppliedGen = readyBuild.scnGen; // FEAT-T104 FEAT-T108
             if (ps2xReadyLogEnabled()) // PROBE-T100
             {
                 static uint64_t s_readyWaterMapSeq = 0;

@@ -37,6 +37,7 @@ extern bool ps2xIpuIdecJob(uint8_t *rdram, uint32_t jobAddr);
 extern std::atomic<int> g_mcPendingChoice; // FEAT-DE
 void ps2xDevToggleMcChoice(); // FIX-DK
 extern void ps2xMcInit(); // FEAT-DE
+extern float ps2xLevelHoldOverlayAlpha(); // FEAT-T108
 extern "C" bool ps2_gt_enabled(); // PROBE-GT
 extern "C" void ps2_gt_count(int what, uint64_t n); // PROBE-GT
 extern "C" void ps2_gt_take_counts(uint64_t *out); // PROBE-GT
@@ -2454,7 +2455,9 @@ PS2Runtime::~PS2Runtime()
     s_activeRuntime.store(nullptr, std::memory_order_release); // PROBE-E8a
     try
     {
-        requestStop();
+        extern void ps2xLevelHoldShutdown(); // FEAT-T104
+    ps2xLevelHoldShutdown(); // FEAT-T104
+    requestStop();
         m_iopSubsystem.reset();
         m_iopHost.reset();
 #if defined(PLATFORM_VITA)
@@ -5004,7 +5007,9 @@ void PS2Runtime::reportMissingFunction(uint8_t *rdram,
 
     if (policy == MissingFunctionPolicy::Stop)
     {
-        requestStop();
+        extern void ps2xLevelHoldShutdown(); // FEAT-T104
+    ps2xLevelHoldShutdown(); // FEAT-T104
+    requestStop();
     }
 }
 
@@ -9416,7 +9421,12 @@ void PS2Runtime::run()
         constexpr int64_t kIdleRepresentMs = 250; // PERF-IR2: re-present an unchanged frame only every 250 ms (was 33 ms: ~25 redundant sync+de-swizzle presents/s at the title, kd)
         const bool hasNewFrame = vblankLatchOn ? (currentPresentSeq != s_lastPresentedSeq) : (currentGsKicks != s_lastPresentedGsKicks); // FIX-PACE1
         const int64_t tSeen = paceQpcNow(); // PROBE-V3I
-        const bool shouldPresent = pauseToggled || hasNewFrame || (timeSinceLastPresent >= kIdleRepresentMs); // FEAT-PA1 // FIX-PACE1
+        extern bool ps2xLevelHoldActive(); // FEAT-T104
+        extern float ps2xLevelHoldOverlayAlpha(); // FEAT-T108
+        extern void ps2xLevelHoldTick(bool hasNewGuestFrame, bool enhanceOn); // FEAT-T104
+        const bool levelHoldNow = ps2xLevelHoldActive(); // FEAT-T104
+        const float holdAlphaNow = ps2xLevelHoldOverlayAlpha(); // FEAT-T108
+        const bool shouldPresent = pauseToggled || hasNewFrame || levelHoldNow || (holdAlphaNow > 0.001f && holdAlphaNow < 0.999f) || (timeSinceLastPresent >= kIdleRepresentMs); // FEAT-PA1 // FIX-PACE1 // FEAT-T104 // FEAT-T108
         static int64_t s_lateIdleTicks = 0; // PROBE-T91
         static int64_t s_lateLatchTicks = 0; // PROBE-T91
         static int64_t s_lateUiTicks = 0; // PROBE-T91
@@ -9428,6 +9438,11 @@ void PS2Runtime::run()
                 ps2xEnhanceProfileTick(m_memory.getRDRAM()); // FEAT-ENH3
                 ps2xSceneryTick(m_memory.getRDRAM()); // FEAT-SCN1
             }
+            ps2xLevelHoldTick(hasNewFrame, ps2xEnhanceOn()); // FEAT-T104
+#if defined(PS2X_HAS_SDL3)
+            extern void ps2xLevelHoldVkCheckCapture(); // FEAT-T108
+            ps2xLevelHoldVkCheckCapture();
+#endif
             // PERF-MB: delivered-frame cadence ([ft] line every 5 s). A locked 60 means p99 well under 16.7 ms and no interval over 20 ms.
             if (currentPresentSeq != s_lastPresentedSeq)
             {
@@ -10355,26 +10370,56 @@ void PS2Runtime::run()
                     }
                     else
                     {
-                        if (m_debugUiInitialized && m_debugUiDrawCallback) // DBG1
+                        extern bool ps2xLevelHoldVkHasCopyOrPending(); // FEAT-T108
+                        extern void ps2xLevelHoldVkNoteClassicPresent(); // FEAT-T108
+                        if (rdgfx_vk::active() && ::ps2xLevelHoldOverlayAlpha() > 0.001f && ps2xLevelHoldVkHasCopyOrPending()) // FEAT-T108
                         {
-                            Pace2Scope lateUiScope(s_lateUiTicks, pace2On); // PROBE-T91
-                            m_debugUiDrawCallback(*this, m_debugUiUserData); // DBG1
+                            rdgfx_vk::beginFrame();
+                            rdgfx::clearScreenBuffers(0.0f, 0.0f, 0.0f, 1.0f);
+                            if (m_debugUiInitialized && m_debugUiDrawCallback)
+                            {
+                                Pace2Scope lateUiScope(s_lateUiTicks, pace2On);
+                                m_debugUiDrawCallback(*this, m_debugUiUserData);
+                            }
+                            const int64_t tWorkEnd = paceQpcNow();
+                            paceBeforeSwapSdl(hasNewFrame, presT0Qpc);
+                            const int64_t tWaitEnd = paceQpcNow();
+                            rdgfx_vk::endFrame();
+                            if (pace2On)
+                            {
+                                const int64_t zeroB6[6] = {};
+                                lateProbeOnSdlSwap(paceQpcNow(), 0, zeroB6, s_lateIdleTicks, s_lateLatchTicks, s_lateUiTicks);
+                            }
+                            ps2xSdlForcePoll();
+                            const int64_t tPresEnd = paceQpcNow();
+                            paceAfterSwapSdl();
+                            const auto st = calcFt3Stages(tSeen, tWorkEnd, tWaitEnd, tPresEnd);
+                            ft3Record(ft3Tag, currentPresentSeq, currentGsKicks, st.seenGap, st.work, st.wait, st.pres);
                         }
-                        const int64_t tWorkEnd = paceQpcNow(); // PROBE-V3I
-                        paceBeforeSwapSdl(hasNewFrame, presT0Qpc); // FIX-V3F
-                        const int64_t tWaitEnd = paceQpcNow(); // PROBE-V3I
-                        ps2xSdlSetPresentRegion(presentWidth, presentHeight); // FIX-R5
-                        ps2xSdlPresent();
-                        if (pace2On) // PROBE-T91
+                        else
                         {
-                            const int64_t zeroB6[6] = {};
-                            lateProbeOnSdlSwap(paceQpcNow(), 0, zeroB6, s_lateIdleTicks, s_lateLatchTicks, s_lateUiTicks);
+                            if (m_debugUiInitialized && m_debugUiDrawCallback) // DBG1
+                            {
+                                Pace2Scope lateUiScope(s_lateUiTicks, pace2On); // PROBE-T91
+                                m_debugUiDrawCallback(*this, m_debugUiUserData); // DBG1
+                            }
+                            const int64_t tWorkEnd = paceQpcNow(); // PROBE-V3I
+                            paceBeforeSwapSdl(hasNewFrame, presT0Qpc); // FIX-V3F
+                            const int64_t tWaitEnd = paceQpcNow(); // PROBE-V3I
+                            ps2xSdlSetPresentRegion(presentWidth, presentHeight); // FIX-R5
+                            ps2xSdlPresent();
+                            ps2xLevelHoldVkNoteClassicPresent(); // FEAT-T108
+                            if (pace2On) // PROBE-T91
+                            {
+                                const int64_t zeroB6[6] = {};
+                                lateProbeOnSdlSwap(paceQpcNow(), 0, zeroB6, s_lateIdleTicks, s_lateLatchTicks, s_lateUiTicks);
+                            }
+                            ps2xSdlForcePoll(); // FIX-RDG4Q
+                            const int64_t tPresEnd = paceQpcNow(); // PROBE-V3I
+                            paceAfterSwapSdl(); // FIX-V3F
+                            const auto st = calcFt3Stages(tSeen, tWorkEnd, tWaitEnd, tPresEnd); // PROBE-V3I
+                            ft3Record(ft3Tag, currentPresentSeq, currentGsKicks, st.seenGap, st.work, st.wait, st.pres); // PROBE-V3I
                         }
-                        ps2xSdlForcePoll(); // FIX-RDG4Q
-                        const int64_t tPresEnd = paceQpcNow(); // PROBE-V3I
-                        paceAfterSwapSdl(); // FIX-V3F
-                        const auto st = calcFt3Stages(tSeen, tWorkEnd, tWaitEnd, tPresEnd); // PROBE-V3I
-                        ft3Record(ft3Tag, currentPresentSeq, currentGsKicks, st.seenGap, st.work, st.wait, st.pres); // PROBE-V3I
                     }
                     const auto fxcNow = std::chrono::steady_clock::now(); // PROBE-FXC2
                     if (std::chrono::duration_cast<std::chrono::milliseconds>(fxcNow - s_fxcLastLog).count() >= 1000) // PROBE-FXC2
@@ -10617,7 +10662,9 @@ void PS2Runtime::run()
         if (ps2xSdlActive() ? ps2xSdlShouldClose() : WindowShouldClose()) // SDL-FE
         {
             RUNTIME_LOG("[run] window close requested, breaking out of loop");
-            requestStop();
+            extern void ps2xLevelHoldShutdown(); // FEAT-T104
+    ps2xLevelHoldShutdown(); // FEAT-T104
+    requestStop();
             break;
         }
     }
@@ -10633,6 +10680,8 @@ void PS2Runtime::run()
             ft3Thread.join();
     }
 
+    extern void ps2xLevelHoldShutdown(); // FEAT-T104
+    ps2xLevelHoldShutdown(); // FEAT-T104
     requestStop();
     if (gameThread.joinable())
     {

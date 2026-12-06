@@ -771,6 +771,8 @@ namespace ps2x::iop::detail
                         // PERF-AU3B: Deliver due IOP vblank callbacks at 59.94 Hz.
                         std::vector<IopVblank::DueCallback> dueVb;
                         vblank.serviceDue(totalCycles, dueVb);
+                        if (!dueVb.empty())
+                            detail::g_sg2Diag.vblankDelivered.store(vblank.deliveredCount(), std::memory_order_relaxed);
                         for (const auto &cb : dueVb)
                         {
                             pendingGuestCallbacks.emplace(

@@ -18,6 +18,11 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -442,11 +447,223 @@ std::vector<Vec3> makeSphereRays()
     return dirs;
 }
 
+bool bounceCacheEnabled() // FEAT-T102
+{
+    static const bool s_on = []() {
+        const char *e = std::getenv("PS2X_ENH_CACHE");
+        return !(e && std::strcmp(e, "0") == 0);
+    }();
+    return s_on;
+}
+
+struct BounceCacheKey128
+{
+    uint64_t lo = 0xcbf29ce484222325ull;
+    uint64_t hi = 0x9e3779b97f4a7c15ull;
+
+    void feedBytes(const void *data, size_t len)
+    {
+        const uint8_t *p = static_cast<const uint8_t *>(data);
+        size_t i = 0;
+        while (i + 8u <= len)
+        {
+            uint64_t v = 0;
+            std::memcpy(&v, p + i, 8u);
+            lo ^= v;
+            lo *= 0x100000001b3ull;
+            hi ^= v + 0x9e3779b97f4a7c15ull + (hi << 6) + (hi >> 2);
+            hi *= 0xbf58476d1ce4e5b9ull;
+            i += 8u;
+        }
+        while (i < len)
+        {
+            lo ^= p[i];
+            lo *= 0x100000001b3ull;
+            hi ^= static_cast<uint64_t>(p[i]) + 0x9e3779b97f4a7c15ull + (hi << 6) + (hi >> 2);
+            hi *= 0xbf58476d1ce4e5b9ull;
+            ++i;
+        }
+    }
+    template <typename T>
+    void feedVal(const T &v)
+    {
+        feedBytes(&v, sizeof(T));
+    }
+    void feedStr(const std::string &s)
+    {
+        const uint64_t n = s.size();
+        feedVal(n);
+        if (n > 0u)
+            feedBytes(s.data(), n);
+    }
+};
+
+uint64_t bounceHashPayload(const void *data, size_t len)
+{
+    BounceCacheKey128 h;
+    h.feedBytes(data, len);
+    return h.lo ^ (h.hi * 0x9e3779b97f4a7c15ull);
+}
+
+struct BounceCacheHeader
+{
+    uint32_t magic = 0x31434E42u; // 'BNC1'
+    uint32_t version = 2u;
+    uint64_t keyLo = 0;
+    uint64_t keyHi = 0;
+    float origin[3] = {0.0f, 0.0f, 0.0f};
+    float cell = 0.0f;
+    uint32_t nx = 0;
+    uint32_t ny = 0;
+    uint32_t nz = 0;
+    uint32_t reserved = 0;
+    uint64_t probeFloats = 0;
+    uint64_t payloadHash = 0;
+};
+
+BounceCacheKey128 computeBounceCacheKey(const BakeJob &job, const RdLampSnapshot &cloneSnap)
+{
+    constexpr uint32_t kBounceCacheVersion = 2u;
+    BounceCacheKey128 key;
+    key.feedVal(kBounceCacheVersion);
+    key.feedVal(kMaxProbes);
+    key.feedVal(kBaseCell);
+    key.feedVal(kRaysPerProbe);
+    key.feedVal(kLeafMaxTris);
+    key.feedVal(kShadowEps);
+    key.feedStr(job.stage);
+    key.feedVal(job.sunDir);
+    key.feedVal(job.sunColor);
+    const uint64_t nPieces = job.scn->pieces.size();
+    key.feedVal(nPieces);
+    for (const RdSceneryPiece &pc : job.scn->pieces)
+    {
+        key.feedVal(pc.noShadowCast);
+        if (pc.noShadowCast)
+            continue;
+        const uint64_t np = pc.positions.size();
+        key.feedVal(np);
+        if (np > 0u)
+            key.feedBytes(pc.positions.data(), np * sizeof(float));
+        const uint64_t ni = pc.indices.size();
+        key.feedVal(ni);
+        if (ni > 0u)
+            key.feedBytes(pc.indices.data(), ni * sizeof(uint32_t));
+        const uint64_t nuv = pc.uvs.size();
+        key.feedVal(nuv);
+        if (nuv > 0u)
+            key.feedBytes(pc.uvs.data(), nuv * sizeof(float));
+        const uint64_t ntt = pc.triTex.size();
+        key.feedVal(ntt);
+        if (ntt > 0u)
+            key.feedBytes(pc.triTex.data(), ntt * sizeof(int16_t));
+    }
+    const uint64_t nTex = job.scn->textures.size();
+    key.feedVal(nTex);
+    for (const std::shared_ptr<const RdSceneryTexture> &texPtr : job.scn->textures)
+    {
+        const uint8_t hasTex = texPtr ? 1u : 0u;
+        key.feedVal(hasTex);
+        if (texPtr)
+        {
+            key.feedVal(texPtr->width);
+            key.feedVal(texPtr->height);
+            const uint64_t nRgb = texPtr->rgb.size();
+            key.feedVal(nRgb);
+            if (nRgb > 0u)
+                key.feedBytes(texPtr->rgb.data(), nRgb);
+        }
+    }
+    const uint64_t nClones = cloneSnap.clones.size();
+    key.feedVal(nClones);
+    for (const RdClone &cl : cloneSnap.clones)
+    {
+        key.feedStr(cl.source);
+        key.feedBytes(cl.pos, sizeof(cl.pos));
+        key.feedVal(cl.yaw);
+        key.feedVal(cl.scale);
+    }
+    return key;
+}
+
+std::shared_ptr<RdBounceGrid> tryLoadBounceCache(const std::filesystem::path &path, const BounceCacheKey128 &key)
+{
+    std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+    if (!ifs.is_open())
+        return nullptr;
+    const std::streamoff fileSize = ifs.tellg();
+    if (fileSize < static_cast<std::streamoff>(sizeof(BounceCacheHeader)))
+        return nullptr;
+    ifs.seekg(0, std::ios::beg);
+    BounceCacheHeader hdr{};
+    if (!ifs.read(reinterpret_cast<char *>(&hdr), sizeof(hdr)))
+        return nullptr;
+    if (hdr.magic != 0x31434E42u || hdr.version != 2u ||
+        hdr.keyLo != key.lo || hdr.keyHi != key.hi)
+        return nullptr;
+    if (hdr.nx == 0u || hdr.ny == 0u || hdr.nz == 0u)
+        return nullptr;
+    const uint64_t totalProbes = static_cast<uint64_t>(hdr.nx) * hdr.ny * hdr.nz;
+    if (totalProbes > kMaxProbes || hdr.probeFloats != totalProbes * 24ull)
+        return nullptr;
+    const uint64_t expectedBytes = sizeof(BounceCacheHeader) + hdr.probeFloats * sizeof(float);
+    if (static_cast<uint64_t>(fileSize) != expectedBytes)
+        return nullptr;
+    if (!std::isfinite(hdr.cell) || hdr.cell <= 0.0f ||
+        !std::isfinite(hdr.origin[0]) || !std::isfinite(hdr.origin[1]) || !std::isfinite(hdr.origin[2]))
+        return nullptr;
+
+    auto grid = std::make_shared<RdBounceGrid>();
+    grid->origin[0] = hdr.origin[0];
+    grid->origin[1] = hdr.origin[1];
+    grid->origin[2] = hdr.origin[2];
+    grid->cell = hdr.cell;
+    grid->nx = hdr.nx;
+    grid->ny = hdr.ny;
+    grid->nz = hdr.nz;
+    grid->probes.resize(static_cast<size_t>(hdr.probeFloats));
+    if (!ifs.read(reinterpret_cast<char *>(grid->probes.data()),
+                  static_cast<std::streamsize>(grid->probes.size() * sizeof(float))))
+        return nullptr;
+    if (bounceHashPayload(grid->probes.data(), grid->probes.size() * sizeof(float)) != hdr.payloadHash)
+        return nullptr;
+    return grid;
+}
+
 std::shared_ptr<const RdBounceGrid> runBakeJob(const BakeJob &job)
 {
     const auto t0 = std::chrono::steady_clock::now();
     if (!job.scn)
         return nullptr;
+
+    const RdLampSnapshot cloneSnap = ps2xLampsSnapshot(); // FEAT-T5 FEAT-T102
+    const bool useCache = bounceCacheEnabled();
+    BounceCacheKey128 cacheKey{};
+    std::filesystem::path cachePath;
+    if (useCache)
+    {
+        cacheKey = computeBounceCacheKey(job, cloneSnap);
+        char fname[64];
+        std::snprintf(fname, sizeof(fname), "bounce_%016llx%016llx.bin",
+                      static_cast<unsigned long long>(cacheKey.lo),
+                      static_cast<unsigned long long>(cacheKey.hi));
+        cachePath = std::filesystem::path("cache") / "enh" / fname;
+        std::shared_ptr<RdBounceGrid> cached = tryLoadBounceCache(cachePath, cacheKey);
+        const double cacheMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (cached)
+        {
+            const size_t nProbes = static_cast<size_t>(cached->nx) * cached->ny * cached->nz;
+            ps2xSafeLog("[cache] bounce hit key=%016llx%016llx probes=%zu ms=%.1f\n",
+                        static_cast<unsigned long long>(cacheKey.lo),
+                        static_cast<unsigned long long>(cacheKey.hi),
+                        nProbes, cacheMs);
+            return cached;
+        }
+        ps2xSafeLog("[cache] bounce miss key=%016llx%016llx reason=%s ms=%.1f\n",
+                    static_cast<unsigned long long>(cacheKey.lo),
+                    static_cast<unsigned long long>(cacheKey.hi),
+                    job.reason ? job.reason : "-", cacheMs);
+    }
 
     Bvh bvh;
     std::vector<float> xs, ys, zs;
@@ -515,7 +732,6 @@ std::shared_ptr<const RdBounceGrid> runBakeJob(const BakeJob &job)
         }
     }
     { // FEAT-T5: include cloned scenery pieces in bounce probe grid BVH
-        const RdLampSnapshot cloneSnap = ps2xLampsSnapshot();
         for (const RdClone &cl : cloneSnap.clones)
         {
             size_t pi = 0;
@@ -765,6 +981,63 @@ std::shared_ptr<const RdBounceGrid> runBakeJob(const BakeJob &job)
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     ps2xSafeLog("[bounce] probes=%zu tris=%zu rays=%zu ms=%.0f reason=%s\n",
                 totalProbes, bvh.tris.size(), raysTraced.load(std::memory_order_relaxed), ms, job.reason); // FEAT-BOUNCE2
+
+    if (useCache) // FEAT-T102
+    {
+        const auto tw0 = std::chrono::steady_clock::now();
+        std::error_code ec;
+        std::filesystem::create_directories(cachePath.parent_path(), ec);
+        if (!ec)
+        {
+            std::filesystem::path tmpPath = cachePath;
+            tmpPath += ".tmp." + std::to_string(job.id);
+            BounceCacheHeader hdr{};
+            hdr.keyLo = cacheKey.lo;
+            hdr.keyHi = cacheKey.hi;
+            hdr.origin[0] = grid->origin[0];
+            hdr.origin[1] = grid->origin[1];
+            hdr.origin[2] = grid->origin[2];
+            hdr.cell = grid->cell;
+            hdr.nx = grid->nx;
+            hdr.ny = grid->ny;
+            hdr.nz = grid->nz;
+            hdr.probeFloats = static_cast<uint64_t>(grid->probes.size());
+            const size_t payloadBytes = grid->probes.size() * sizeof(float);
+            hdr.payloadHash = bounceHashPayload(grid->probes.data(), payloadBytes);
+            bool writeOk = false;
+            {
+                std::ofstream ofs(tmpPath, std::ios::binary | std::ios::trunc);
+                if (ofs.is_open())
+                {
+                    ofs.write(reinterpret_cast<const char *>(&hdr), sizeof(hdr));
+                    ofs.write(reinterpret_cast<const char *>(grid->probes.data()),
+                              static_cast<std::streamsize>(payloadBytes));
+                    ofs.flush();
+                    writeOk = ofs.good();
+                }
+            }
+            if (writeOk)
+            {
+                std::filesystem::rename(tmpPath, cachePath, ec);
+                if (!ec)
+                {
+                    const double wMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw0).count();
+                    ps2xSafeLog("[cache] bounce write key=%016llx%016llx bytes=%zu ms=%.1f\n",
+                                static_cast<unsigned long long>(cacheKey.lo),
+                                static_cast<unsigned long long>(cacheKey.hi),
+                                sizeof(hdr) + payloadBytes, wMs);
+                }
+                else
+                {
+                    std::filesystem::remove(tmpPath, ec);
+                }
+            }
+            else
+            {
+                std::filesystem::remove(tmpPath, ec);
+            }
+        }
+    }
     return grid;
 }
 
