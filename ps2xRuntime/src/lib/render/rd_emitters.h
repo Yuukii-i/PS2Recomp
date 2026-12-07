@@ -13,8 +13,15 @@ struct RdEmitterEntry
     float radius = 250.0f;
     float glow = 1.0f;
     bool enabled = true;
+    bool isStatic = true; // FEAT-T115b: static emitters become remembered per area
     float mergeDist = 40.0f;
     std::string tmpl = "steady";
+};
+
+struct RdRememberedEmitter // FEAT-T115b
+{
+    uint64_t hash = 0ull;
+    float pos[3] = {0.0f, 0.0f, 0.0f};
 };
 
 struct RdEmitClickInfo
@@ -38,3 +45,9 @@ bool ps2xEmittersUnsaved();
 
 RdEmitClickInfo ps2xEmitPickLastClick();
 void ps2xEmitLightsStats(int &outActive, int &outCandidates);
+
+std::vector<RdRememberedEmitter> ps2xEmittersRememberedGet(); // FEAT-T115b
+int ps2xEmittersRememberedCount();
+bool ps2xEmittersRemember(const std::string &stage, uint64_t hash, const float pos[3], float mergeDist);
+void ps2xEmittersForgetRemembered();
+void ps2xEmittersShutdown();

@@ -8,6 +8,7 @@ extern bool g_ps2Ft2On; extern "C" void ps2_ft2_ev(uint32_t type, uint64_t arg);
 #include "render/rd_enhance.h" // FEAT-ENH3
 #include "render/rd_scenery.h" // FEAT-SCN1
 #include "render/rd_bounce.h" // FEAT-BOUNCE
+#include "render/rd_emitters.h" // FEAT-T115b
 #include "dev/free_cam.h" // FEAT-FREECAM
 #include "platform/ps2x_discord.h" // FEAT-DRP
 #include "ps2_runtime.h"
@@ -10705,6 +10706,7 @@ void PS2Runtime::run()
 
     ps2xSceneryShutdown(); // FEAT-SCN1
     ps2xBounceShutdown(); // FEAT-BOUNCE
+    ps2xEmittersShutdown(); // FEAT-T115b
     ps2xDiscordStop(); // FEAT-DRP
     cadShutdown(); // PROBE-T85
     RUNTIME_LOG("[run] exiting loop");

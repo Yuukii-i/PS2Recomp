@@ -6,6 +6,7 @@
 #include <algorithm> // FEAT-COLOR
 #include <atomic> // FEAT-T113
 #include <cctype>
+#include <chrono> // FEAT-T115b
 #include <cmath> // FEAT-BEAM
 #include <cstdio>
 #include <cstdlib>
@@ -726,6 +727,7 @@ void ps2xLampsTick(const std::string &stageName)
                 else if (key == "radius") cur.radius = std::clamp(std::strtof(val.c_str(), nullptr), 10.0f, 5000.0f);
                 else if (key == "glow") cur.glow = std::clamp(std::strtof(val.c_str(), nullptr), 0.0f, 2.0f);
                 else if (key == "enabled") cur.enabled = (std::atoi(val.c_str()) != 0);
+                else if (key == "static") cur.isStatic = (std::atoi(val.c_str()) != 0); // FEAT-T115b
                 else if (key == "mergeDist" || key == "mergedist") cur.mergeDist = std::clamp(std::strtof(val.c_str(), nullptr), 0.0f, 1000.0f);
                 else if (key == "template") cur.tmpl = val.empty() ? "steady" : val;
             }
@@ -2352,8 +2354,8 @@ bool ps2xEmittersSave()
         std::snprintf(buf, sizeof(buf), "hash=%016llx\n", static_cast<unsigned long long>(e.hash));
         f << buf;
         f << "name=" << e.name << "\n";
-        std::snprintf(buf, sizeof(buf), "color=%.3f,%.3f,%.3f\nintensity=%.3f\nradius=%.1f\nglow=%.3f\nenabled=%d\nmergeDist=%.1f\n",
-                      e.color[0], e.color[1], e.color[2], e.intensity, e.radius, e.glow, e.enabled ? 1 : 0, e.mergeDist);
+        std::snprintf(buf, sizeof(buf), "color=%.3f,%.3f,%.3f\nintensity=%.3f\nradius=%.1f\nglow=%.3f\nenabled=%d\nstatic=%d\nmergeDist=%.1f\n",
+                      e.color[0], e.color[1], e.color[2], e.intensity, e.radius, e.glow, e.enabled ? 1 : 0, e.isStatic ? 1 : 0, e.mergeDist);
         f << buf;
         f << "template=" << (e.tmpl.empty() ? "steady" : e.tmpl) << "\n";
     }
@@ -2367,4 +2369,196 @@ bool ps2xEmittersUnsaved()
 {
     std::lock_guard<std::mutex> lock(g_lampsMutex);
     return g_emittersUnsaved;
+}
+
+// FEAT-T115b: Remembered static emitters per area
+namespace
+{
+constexpr size_t kRdMaxRememberedEmitters = 128u;
+std::mutex g_rememberedMutex;
+std::vector<RdRememberedEmitter> g_remembered;
+std::string g_rememberedStage;
+bool g_rememberedDirty = false;
+bool g_rememberedHasSaveTime = false;
+std::chrono::steady_clock::time_point g_rememberedLastSave{};
+
+std::string sanitiseStageName(const std::string &stage)
+{
+    if (stage.empty())
+        return {};
+    const size_t slash = stage.find_last_of("/\\");
+    std::string name = (slash == std::string::npos) ? stage : stage.substr(slash + 1u);
+    name = trimStr(name);
+    if (name.empty() || name == "." || name == "..")
+        return {};
+    for (char &ch : name)
+    {
+        const unsigned char uch = static_cast<unsigned char>(ch);
+        if (uch < 32u || ch == '<' || ch == '>' || ch == ':' || ch == '"' ||
+            ch == '/' || ch == '\\' || ch == '|' || ch == '?' || ch == '*')
+        {
+            ch = '_';
+        }
+    }
+    return name;
+}
+
+std::filesystem::path getRememberedPath(const std::string &stage)
+{
+    const std::string clean = sanitiseStageName(stage);
+    if (clean.empty())
+        return {};
+    return getLampsDir() / (clean + ".emitted.ini");
+}
+
+void loadRememberedLocked(const std::string &stage)
+{
+    g_remembered.clear();
+    g_rememberedDirty = false;
+    const std::filesystem::path path = getRememberedPath(stage);
+    if (path.empty())
+        return;
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec))
+        return;
+    std::ifstream f(path);
+    if (!f.is_open())
+        return;
+    std::string line;
+    RdRememberedEmitter cur{};
+    bool hasHash = false;
+    while (std::getline(f, line))
+    {
+        const std::string t = trimStr(line);
+        if (t.empty() || t[0] == '#' || t[0] == ';')
+            continue;
+        if (t[0] == '[')
+        {
+            cur = RdRememberedEmitter{};
+            hasHash = false;
+            continue;
+        }
+        const size_t eq = t.find('=');
+        if (eq == std::string::npos)
+            continue;
+        const std::string key = trimStr(t.substr(0, eq));
+        const std::string val = trimStr(t.substr(eq + 1u));
+        if (key == "hash")
+        {
+            cur.hash = std::strtoull(val.c_str(), nullptr, 16);
+            hasHash = (cur.hash != 0ull);
+        }
+        else if (key == "pos" && hasHash)
+        {
+            if (std::sscanf(val.c_str(), "%f,%f,%f", &cur.pos[0], &cur.pos[1], &cur.pos[2]) == 3)
+            {
+                if (g_remembered.size() < kRdMaxRememberedEmitters)
+                    g_remembered.push_back(cur);
+                cur = RdRememberedEmitter{};
+                hasHash = false;
+            }
+        }
+    }
+    ps2xSafeLog("[emitters] loaded %zu remembered entries from %s\n", g_remembered.size(), path.string().c_str());
+}
+
+bool saveRememberedLocked(const std::string &stage)
+{
+    const std::filesystem::path path = getRememberedPath(stage);
+    if (path.empty())
+        return false;
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    std::ofstream f(path, std::ios::trunc);
+    if (!f.is_open())
+        return false;
+    f << "# Remembered static emitters for " << sanitiseStageName(stage) << "\n";
+    for (const RdRememberedEmitter &re : g_remembered)
+    {
+        char buf[128];
+        std::snprintf(buf, sizeof(buf), "hash=%016llx\npos=%.3f,%.3f,%.3f\n",
+                      static_cast<unsigned long long>(re.hash),
+                      re.pos[0], re.pos[1], re.pos[2]);
+        f << buf;
+    }
+    f.flush();
+    g_rememberedDirty = false;
+    g_rememberedLastSave = std::chrono::steady_clock::now();
+    g_rememberedHasSaveTime = true;
+    ps2xSafeLog("[emitters] saved %zu remembered entries to %s\n", g_remembered.size(), path.string().c_str());
+    return true;
+}
+} // namespace
+
+std::vector<RdRememberedEmitter> ps2xEmittersRememberedGet()
+{
+    std::lock_guard<std::mutex> lock(g_rememberedMutex);
+    return g_remembered;
+}
+
+int ps2xEmittersRememberedCount()
+{
+    std::lock_guard<std::mutex> lock(g_rememberedMutex);
+    return static_cast<int>(g_remembered.size());
+}
+
+bool ps2xEmittersRemember(const std::string &stage, uint64_t hash, const float pos[3], float mergeDist)
+{
+    if (hash == 0ull || !pos)
+        return false;
+    std::lock_guard<std::mutex> lock(g_rememberedMutex);
+    if (stage != g_rememberedStage)
+    {
+        if (g_rememberedDirty && !g_rememberedStage.empty())
+            saveRememberedLocked(g_rememberedStage);
+        g_rememberedStage = stage;
+        loadRememberedLocked(g_rememberedStage);
+    }
+    const float md = std::max(0.0f, mergeDist);
+    const float mdSq = md * md;
+    for (const RdRememberedEmitter &re : g_remembered)
+    {
+        if (re.hash != hash)
+            continue;
+        const float dx = re.pos[0] - pos[0];
+        const float dy = re.pos[1] - pos[1];
+        const float dz = re.pos[2] - pos[2];
+        if (dx * dx + dy * dy + dz * dz <= mdSq)
+            return false;
+    }
+    if (g_remembered.size() >= kRdMaxRememberedEmitters)
+        return false;
+    RdRememberedEmitter added;
+    added.hash = hash;
+    added.pos[0] = pos[0];
+    added.pos[1] = pos[1];
+    added.pos[2] = pos[2];
+    g_remembered.push_back(added);
+    g_rememberedDirty = true;
+    const auto now = std::chrono::steady_clock::now();
+    if (!g_rememberedHasSaveTime || (now - g_rememberedLastSave >= std::chrono::seconds(10)))
+    {
+        saveRememberedLocked(g_rememberedStage);
+    }
+    return true;
+}
+
+void ps2xEmittersForgetRemembered()
+{
+    std::lock_guard<std::mutex> lock(g_rememberedMutex);
+    g_remembered.clear();
+    g_rememberedDirty = false;
+    const std::filesystem::path path = getRememberedPath(g_rememberedStage);
+    if (!path.empty())
+    {
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+    }
+}
+
+void ps2xEmittersShutdown()
+{
+    std::lock_guard<std::mutex> lock(g_rememberedMutex);
+    if (g_rememberedDirty && !g_rememberedStage.empty())
+        saveRememberedLocked(g_rememberedStage);
 }

@@ -2617,6 +2617,10 @@ namespace
             int actE = 0, candE = 0;
             ::ps2xEmitLightsStats(actE, candE);
             ImGui::Text("Emitter lights: %d active / %d candidates", actE, candE);
+            ImGui::Text("remembered: %d (this area)", ps2xEmittersRememberedCount());
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Forget remembered (this area)##emitForget"))
+                ps2xEmittersForgetRemembered();
 
             if (ImGui::Button("Save emitters##saveEmitters"))
             {
@@ -2668,6 +2672,7 @@ namespace
                     eChg = true;
                 }
                 eChg |= ImGui::Checkbox("Enabled##emitCurEn", &cur.enabled);
+                eChg |= ImGui::Checkbox("Static (remember position)##emitCurStatic", &cur.isStatic);
                 eChg |= ImGui::ColorEdit3("Color##emitCol", cur.color, ImGuiColorEditFlags_Float);
                 eChg |= ImGui::SliderFloat("Intensity##emitInt", &cur.intensity, 0.0f, 8.0f);
                 eChg |= ImGui::SliderFloat("Radius##emitRad", &cur.radius, 20.0f, 3000.0f, "%.1f", ImGuiSliderFlags_Logarithmic);
