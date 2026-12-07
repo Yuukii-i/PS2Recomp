@@ -1176,16 +1176,24 @@ namespace ps2_stubs
         }
         else if (format_addr != 0)
         {
-            uint32_t va0 = 0, va1 = 0;
-            (void)tryReadWordFromGuest(rdram, runtime, va_list_addr, va0);
-            (void)tryReadWordFromGuest(rdram, runtime, va_list_addr + 8, va1);
-            std::fprintf(stderr, "[vfprintf:diag] fmt=\"%s\" (0x%08x) a0=0x%08x a1=0x%08x a2=0x%08x a3=0x%08x sp=0x%08x va0=0x%08x va1=0x%08x\n",
-                         formatOwned.c_str(), format_addr, file_handle, format_addr, va_list_addr, a3, sp, va0, va1);
-            std::fflush(stderr);
+            static const bool s_tracePrintf = []() {
+                const char *env = std::getenv("PS2X_TRACE_PRINTF");
+                return env && (std::strcmp(env, "1") == 0 || std::strcmp(env, "true") == 0);
+            }();
 
             std::string rendered = formatPs2StringWithVaList(rdram, runtime, formatOwned.c_str(), va_list_addr);
-            std::fprintf(stderr, "[guest-log] %s", rendered.c_str());
-            std::fflush(stderr);
+            if (s_tracePrintf) [[unlikely]]
+            {
+                uint32_t va0 = 0, va1 = 0;
+                (void)tryReadWordFromGuest(rdram, runtime, va_list_addr, va0);
+                (void)tryReadWordFromGuest(rdram, runtime, va_list_addr + 8, va1);
+                std::fprintf(stderr, "[vfprintf:diag] fmt=\"%s\" (0x%08x) a0=0x%08x a1=0x%08x a2=0x%08x a3=0x%08x sp=0x%08x va0=0x%08x va1=0x%08x\n",
+                             formatOwned.c_str(), format_addr, file_handle, format_addr, va_list_addr, a3, sp, va0, va1);
+                std::fflush(stderr);
+
+                std::fprintf(stderr, "[guest-log] %s", rendered.c_str());
+                std::fflush(stderr);
+            }
             ret = static_cast<int>(rendered.size());
 
             // If file_handle is a guest memory struct (e.g. snprintf temp FILE buffer on stack)
@@ -1202,10 +1210,17 @@ namespace ps2_stubs
         }
         else
         {
-            std::cerr << "vfprintf error: Invalid file handle or format address."
-                      << " Handle: 0x" << std::hex << file_handle << " (file valid: " << (fp != nullptr) << ")"
-                      << ", Format: 0x" << format_addr << std::dec
-                      << std::endl;
+            static const bool s_tracePrintf = []() {
+                const char *env = std::getenv("PS2X_TRACE_PRINTF");
+                return env && (std::strcmp(env, "1") == 0 || std::strcmp(env, "true") == 0);
+            }();
+            if (s_tracePrintf) [[unlikely]]
+            {
+                std::cerr << "vfprintf error: Invalid file handle or format address."
+                          << " Handle: 0x" << std::hex << file_handle << " (file valid: " << (fp != nullptr) << ")"
+                          << ", Format: 0x" << format_addr << std::dec
+                          << std::endl;
+            }
         }
 
         setReturnS32(ctx, ret);

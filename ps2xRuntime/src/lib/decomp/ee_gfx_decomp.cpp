@@ -48915,6 +48915,26 @@ constexpr std::array<PS2Runtime::RecompiledFunction, sizeof...(Is)> makeDecompTh
 constexpr auto g_thunks = makeDecompThunks(std::make_index_sequence<sizeof(g_entries) / sizeof(g_entries[0])>{}); // DECOMP-BM, DECOMP-BO, DECOMP-BP
 
 template <size_t Index>
+void fastDecompThunk(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
+{
+    const DecompEntry &entry = g_entries[Index];
+    if (ctx->pc != 0u && ctx->pc != entry.addr) [[unlikely]]
+    {
+        entry.original(rdram, ctx, rt);
+        return;
+    }
+    entry.decomp(rdram, ctx, rt);
+}
+
+template <size_t... Is>
+constexpr std::array<PS2Runtime::RecompiledFunction, sizeof...(Is)> makeFastDecompThunks(std::index_sequence<Is...>)
+{
+    return {&fastDecompThunk<Is>...};
+}
+
+constexpr auto g_fastThunks = makeFastDecompThunks(std::make_index_sequence<sizeof(g_entries) / sizeof(g_entries[0])>{});
+
+template <size_t Index>
 void censusThunk(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt) // DECOMP-BO
 {
     CensusEntry &entry = g_censusEntries[Index];
@@ -49086,6 +49106,7 @@ void ps2xEeGfxDecompInstall(PS2Runtime &rt) // DECOMP-BM, DECOMP-BO
         const bool checkJalr = jalrEnv && jalrEnv[0] == '1';       // DECOMP-CX
         size_t jalrChecked = 0;                                    // DECOMP-CX
 
+        const bool fastInstall = (g_checkInterval == 0 && !g_exhaustiveMode && !g_censusEnabled);
         size_t installed = 0;
         for (size_t i = 0; i < sizeof(g_entries) / sizeof(g_entries[0]); ++i)
         {
@@ -49229,7 +49250,14 @@ void ps2xEeGfxDecompInstall(PS2Runtime &rt) // DECOMP-BM, DECOMP-BO
             {
                 ++noYieldCount; // DECOMP-DL
             }
-            rt.replaceFunction(e.addr, g_thunks[i]);
+            if (fastInstall)
+            {
+                rt.replaceFunction(e.addr, e.resumable ? e.decomp : g_fastThunks[i]);
+            }
+            else
+            {
+                rt.replaceFunction(e.addr, g_thunks[i]);
+            }
             ++installed;
         }
         if (!noYieldAddrs.empty())
@@ -49243,6 +49271,10 @@ void ps2xEeGfxDecompInstall(PS2Runtime &rt) // DECOMP-BM, DECOMP-BO
         if (g_exhaustiveMode)
         {
             ps2xSafeLog("[eedc] exhaustive: %zu entries\n", exhaustiveCount); // DECOMP-BZ
+        }
+        if (fastInstall)
+        {
+            ps2xSafeLog("[eedc] fast install\n");
         }
         ps2xSafeLog("[eedc] installed %zu functions (check=%u)\n", installed, g_checkInterval);
     }

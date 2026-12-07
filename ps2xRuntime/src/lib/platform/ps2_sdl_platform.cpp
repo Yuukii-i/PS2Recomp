@@ -14,6 +14,10 @@
 #include <SDL3/SDL_vulkan.h>
 #include <vulkan/vulkan.h>
 
+#include "../render/rd_enhance.h" // FEAT-FSR2
+#include "../render/rd_lamps.h" // FEAT-LAMP
+#include "../dev/free_cam.h" // FEAT-FREECAM
+
 #if defined(PS2X_HAS_IMGUI) // DBG1
 #include "imgui.h"
 #include "backends/imgui_impl_sdl3.h"
@@ -30,6 +34,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -45,6 +50,13 @@ const uint8_t *ps2xSdlLastFrameRgba(uint32_t &w, uint32_t &h, uint32_t &strideBy
 void ps2xSdlSetTitle(const char *t);
 void ps2xSdlShutdown();
 bool ps2xSdlReadPad(uint16_t *btnsActiveLow, uint8_t *sticks);
+void ps2xSdlGetGamepads(std::vector<std::string> &outIds,
+                        std::vector<std::string> &outNames,
+                        std::vector<std::string> &outTypes,
+                        std::vector<uint8_t> &outActive,
+                        std::vector<uint8_t> &outHasInput);
+void ps2xSdlRefreshActivePad();
+extern std::string ps2xPadDevice();
 bool ps2xSdlAudioStart(void (*fill)(void *buffer, unsigned frames));
 void ps2xSdlAudioStop();
 bool ps2xSdlImGuiInit(); // FIX-DBG1C
@@ -52,6 +64,7 @@ void ps2xSdlImGuiNewFrame();
 void ps2xSdlImGuiEndFrame();
 void ps2xSdlImGuiShutdown();
 bool ps2xSdlImGuiWantsKeyboard();
+bool ps2xSdlImGuiWantsMouse(); // FEAT-FREECAM
 bool ps2xSdlKeyPressedEdge(int sdlScancode);
 #if defined(PS2X_HAS_IMGUI) // DBG1
 bool ps2xSdlImGuiRecord(VkCommandBuffer cb, VkImage swapImage, VkImageView swapView, uint32_t w, uint32_t h);
@@ -67,11 +80,25 @@ extern void ps2xDumpEeRam(); // PROBE-DR1
 extern void ps2xDevToggleMcChoice(); // FIX-DK
 extern void ps2xPadMarker();         // FIX-DK
 extern void ps2xSafeLog(const char *fmt, ...);
+// FEAT-FSR2: rd_fsr_vk.cpp
+bool ps2xFsrVkLoad();
+const char *ps2xFsrVkUnavailableReason();
+VkResult ps2xFsrVkCreateSwapchain(VkPhysicalDevice, VkDevice, const RdFsrQueues &, const VkSwapchainCreateInfoKHR *, VkSwapchainKHR *);
+void ps2xFsrVkDestroySwapchain(VkSwapchainKHR);
+void ps2xFsrVkShutdown();
+VkResult ps2xFsrVkGetImages(VkDevice, VkSwapchainKHR, uint32_t *, VkImage *);
+VkResult ps2xFsrVkAcquire(VkDevice, VkSwapchainKHR, uint64_t, VkSemaphore, VkFence, uint32_t *);
+VkResult ps2xFsrVkPresent(VkQueue, const VkPresentInfoKHR *);
+void ps2xFsrVkSetPacing(bool ok, float refreshHz);
 std::atomic<bool> g_ps2xF1Pressed{false}; // FIX-WS3
 extern int g_ps2xWsMode; // FIX-WS2
 extern bool g_an1;           // PROBE-AN1b
 extern void ps2xAn1Poll(bool f9, bool f10); // PROBE-AN1b
 extern void ps2xAn1DumpAll();               // PROBE-AN1b
+extern bool ps2xCadenceActive();            // PROBE-T85
+extern void ps2xCadenceMark();              // PROBE-T85
+extern double ps2xGetPacerHz();             // PROBE-T85
+extern void ps2xRdOrderToggle();            // FIX-T88
 
 namespace
 {
@@ -84,10 +111,11 @@ namespace
         bool active = false;
         bool shouldClose = false;
         bool framebufferResized = false;
+        std::atomic<int32_t> presentDstX{0}, presentDstY{0}, presentDstW{0}, presentDstH{0}; // FEAT-PICK
+        std::atomic<uint32_t> presentSwapW{0}, presentSwapH{0}; // FEAT-PICK
+        std::atomic<bool> rdPresenting{false}; // FIX-PICKMAP
 
         SDL_Window *window = nullptr;
-        SDL_Gamepad *gamepad = nullptr;
-        SDL_JoystickID gamepadId = 0;
         std::atomic<bool> keys[SDL_SCANCODE_COUNT]{}; // FIX-RDG4Q: read from game thread without tearing
         bool prevKeys[SDL_SCANCODE_COUNT]{}; // DBG1
 
@@ -138,6 +166,12 @@ namespace
         uint32_t presentCount = 0;
         uint32_t shotIndex = 0;
 
+        bool fsrDevice = false;    // FEAT-FSR2: device has the queues and features
+        bool fsrSwapchain = false; // FEAT-FSR2: swapchain belongs to the frame generation context
+        bool fsrLogged = false;    // FEAT-FSR2
+        RdFsrQueues fsrQueues;     // FEAT-FSR2
+        bool samplerAnisotropy = false; // FEAT-WATER4c
+
         uint32_t rdImageIndex = 0; // RDG2
         bool rdSuboptimal = false; // RDG2
         bool rdFrameOpen = false; // RDG2
@@ -156,8 +190,6 @@ namespace
             framebufferResized = false;
 
             window = nullptr;
-            gamepad = nullptr;
-            gamepadId = 0;
             for (auto &k : keys)
             {
                 k.store(false, std::memory_order_relaxed);
@@ -209,6 +241,11 @@ namespace
             presentCount = 0;
             shotIndex = 0;
 
+            fsrDevice = false; // FEAT-FSR2
+            fsrSwapchain = false;
+            fsrLogged = false;
+            fsrQueues = RdFsrQueues{};
+
             rdImageIndex = 0;
             rdSuboptimal = false;
             rdFrameOpen = false;
@@ -222,6 +259,50 @@ namespace
     };
 
     SdlPlatformState g_sdl;
+
+    // PROBE-T91: late-present segment timing (always on when PS2X_PACE_LOG=1)
+    bool sdlPaceLogEnabled()
+    {
+        static const bool s_on = []() {
+            const char *e = std::getenv("PS2X_PACE_LOG");
+            return e && e[0] == '1';
+        }();
+        return s_on;
+    }
+    int64_t sdlLateQpcNow()
+    {
+#ifdef _WIN32
+        LARGE_INTEGER t{};
+        QueryPerformanceCounter(&t);
+        return static_cast<int64_t>(t.QuadPart);
+#else
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(
+                   std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+#endif
+    }
+    struct SdlLateTicksState
+    {
+        int64_t sdlPoll = 0;
+        int64_t fenceWait = 0;
+        int64_t swpAcq = 0;
+        int64_t cmdSub = 0;
+        int64_t presCall = 0;
+    };
+    SdlLateTicksState s_sdlLateTicks;
+    struct SdlLateScope
+    {
+        int64_t *dst;
+        int64_t t0;
+        explicit SdlLateScope(int64_t &target, bool on) : dst(on ? &target : nullptr), t0(on ? sdlLateQpcNow() : 0) {}
+        ~SdlLateScope()
+        {
+            if (dst)
+                *dst += (sdlLateQpcNow() - t0);
+        }
+        SdlLateScope(const SdlLateScope &) = delete;
+        SdlLateScope &operator=(const SdlLateScope &) = delete;
+    };
 
     // PROBE-RDG4P
     bool rdvkLogEnabled()
@@ -306,6 +387,7 @@ namespace
         {
             return true;
         }
+        ps2xFsrVkWaitPresents(); // FEAT-FSR2
         vkDeviceWaitIdle(g_sdl.device);
         DestroyStagingBuffer();
 
@@ -375,6 +457,7 @@ namespace
         {
             return true;
         }
+        ps2xFsrVkWaitPresents(); // FEAT-FSR2
         vkDeviceWaitIdle(g_sdl.device);
         DestroySrcImage();
 
@@ -425,6 +508,12 @@ namespace
 
     void DestroySwapchain()
     {
+        if (g_sdl.fsrSwapchain) // FEAT-FSR2: stop generation and drain its presents first
+        {
+            ps2xFsrVkReleaseFrameContext();
+            ps2xFsrVkWaitPresents();
+        }
+
         for (VkSemaphore sem : g_sdl.renderFinishedSemaphores)
         {
             if (sem != VK_NULL_HANDLE)
@@ -442,9 +531,13 @@ namespace
 
         if (g_sdl.swapchain != VK_NULL_HANDLE)
         {
-            vkDestroySwapchainKHR(g_sdl.device, g_sdl.swapchain, nullptr);
+            if (g_sdl.fsrSwapchain) // FEAT-FSR2
+                ps2xFsrVkDestroySwapchain(g_sdl.swapchain);
+            else
+                vkDestroySwapchainKHR(g_sdl.device, g_sdl.swapchain, nullptr);
             g_sdl.swapchain = VK_NULL_HANDLE;
         }
+        g_sdl.fsrSwapchain = false; // FEAT-FSR2
     }
 
     // FIX-P2: present mode state and helpers
@@ -615,7 +708,35 @@ namespace
         sci.clipped = VK_TRUE;
         sci.oldSwapchain = VK_NULL_HANDLE;
 
-        if (vkCreateSwapchainKHR(g_sdl.device, &sci, nullptr, &g_sdl.swapchain) != VK_SUCCESS)
+        if (g_sdl.fsrDevice) // FEAT-FSR2
+        {
+            if (ps2xFsrVkCreateSwapchain(g_sdl.physicalDevice, g_sdl.device, g_sdl.fsrQueues, &sci, &g_sdl.swapchain) == VK_SUCCESS)
+            {
+                g_sdl.fsrSwapchain = true;
+                float hz = 0.0f;
+                if (const SDL_DisplayMode *dm = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(g_sdl.window)))
+                    hz = dm->refresh_rate;
+                const bool vsynced = chosenMode == VK_PRESENT_MODE_FIFO_KHR || chosenMode == VK_PRESENT_MODE_FIFO_RELAXED_KHR;
+                if (!g_sdl.fsrLogged)
+                {
+                    g_sdl.fsrLogged = true;
+                    const RdFsrQueues &q = g_sdl.fsrQueues;
+                    ps2xSafeLog("[fsr] enabled queues=game:%u compute:%u present:%u acquire:%u (families) display=%.0fHz\n",
+                                q.family[0], q.family[1], q.family[2], q.family[3], hz);
+                    ps2xFramegenSetStatus("FSR frame generation on");
+                    ps2xEnhanceSetFgInputs(true);
+                }
+                ps2xFsrVkSetPacing(!vsynced || hz <= 0.0f || hz >= 100.0f, hz);
+            }
+            else
+            {
+                ps2xFsrVkShutdown();
+                g_sdl.fsrDevice = false;
+                ps2xSafeLog("[fsr] off: frame generation swapchain could not be created\n");
+                ps2xFramegenSetStatus("off: swapchain creation failed");
+            }
+        }
+        if (!g_sdl.fsrSwapchain && vkCreateSwapchainKHR(g_sdl.device, &sci, nullptr, &g_sdl.swapchain) != VK_SUCCESS)
         {
             err = "vkCreateSwapchainKHR failed";
             return false;
@@ -625,9 +746,16 @@ namespace
         g_sdl.swapchainExtent = extent;
 
         uint32_t actualCount = 0;
-        vkGetSwapchainImagesKHR(g_sdl.device, g_sdl.swapchain, &actualCount, nullptr);
+        const auto getImages = [](uint32_t *count, VkImage *images) // FEAT-FSR2
+        {
+            if (g_sdl.fsrSwapchain)
+                ps2xFsrVkGetImages(g_sdl.device, g_sdl.swapchain, count, images);
+            else
+                vkGetSwapchainImagesKHR(g_sdl.device, g_sdl.swapchain, count, images);
+        };
+        getImages(&actualCount, nullptr);
         g_sdl.swapchainImages.resize(actualCount);
-        vkGetSwapchainImagesKHR(g_sdl.device, g_sdl.swapchain, &actualCount, g_sdl.swapchainImages.data());
+        getImages(&actualCount, g_sdl.swapchainImages.data());
 
         // FIX-R1 / FIX-P2: log chosen present mode once (or when mode changes)
         if (!s_loggedPresentMode || s_lastLoggedMode != s_actualPresentMode)
@@ -680,30 +808,267 @@ namespace
             g_sdl.swapchainExtent = {0, 0};
             return true;
         }
+        ps2xFsrVkWaitPresents(); // FEAT-FSR2
         vkDeviceWaitIdle(g_sdl.device);
         DestroySwapchain();
         return CreateSwapchain(err);
     }
 
-    void OpenFirstGamepad()
+    struct OpenGamepad
+    {
+        SDL_JoystickID instanceId = 0;
+        SDL_Gamepad *gamepad = nullptr;
+        std::string deviceId;
+        std::string name;
+        std::string typeName;
+        bool over50[SDL_GAMEPAD_AXIS_COUNT]{};
+        bool hasInput = false;
+    };
+
+    std::mutex g_padMutex;
+    std::vector<OpenGamepad> g_openGamepads;
+    SDL_JoystickID g_activeGamepadId = 0;
+    SDL_JoystickID g_lastUsedGamepadId = 0;
+    bool g_padLogInit = false;
+    SDL_JoystickID g_lastLoggedActiveId = 0;
+    std::string g_lastLoggedActiveName;
+
+    const char *GamepadTypeName(SDL_GamepadType type)
+    {
+        switch (type)
+        {
+        case SDL_GAMEPAD_TYPE_STANDARD:
+            return "Standard";
+        case SDL_GAMEPAD_TYPE_XBOX360:
+            return "Xbox 360";
+        case SDL_GAMEPAD_TYPE_XBOXONE:
+            return "Xbox One";
+        case SDL_GAMEPAD_TYPE_PS3:
+            return "PS3";
+        case SDL_GAMEPAD_TYPE_PS4:
+            return "PS4";
+        case SDL_GAMEPAD_TYPE_PS5:
+            return "PS5";
+        case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO:
+            return "Switch Pro";
+        case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT:
+            return "Switch Joy-Con (L)";
+        case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT:
+            return "Switch Joy-Con (R)";
+        case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR:
+            return "Switch Joy-Con Pair";
+        default:
+            return "Unknown";
+        }
+    }
+
+    std::string SanitizePadField(const char *s)
+    {
+        if (!s)
+            return {};
+        std::string out(s);
+        for (char &c : out)
+        {
+            if (c == '|' || c == '\r' || c == '\n')
+                c = '_';
+        }
+        return out;
+    }
+
+    std::string BuildGamepadDeviceId(SDL_JoystickID id, SDL_Gamepad *gp, const char *name)
+    {
+        const SDL_GUID guid = SDL_GetGamepadGUIDForID(id);
+        char guidBuf[64]{};
+        SDL_GUIDToString(guid, guidBuf, sizeof(guidBuf));
+        const char *serial = SDL_GetGamepadSerial(gp);
+        const char *path = SDL_GetGamepadPath(gp);
+        const char *unique = (serial && serial[0]) ? serial : ((path && path[0]) ? path : "");
+        return std::string(guidBuf) + "|" + SanitizePadField(name) + "|" + SanitizePadField(unique);
+    }
+
+    bool IsGamepadAxisOver50(SDL_GamepadAxis axis, Sint16 raw)
+    {
+        switch (axis)
+        {
+        case SDL_GAMEPAD_AXIS_LEFT_TRIGGER:
+        case SDL_GAMEPAD_AXIS_RIGHT_TRIGGER:
+            return raw > 16383;
+        case SDL_GAMEPAD_AXIS_LEFTX:
+        case SDL_GAMEPAD_AXIS_LEFTY:
+        case SDL_GAMEPAD_AXIS_RIGHTX:
+        case SDL_GAMEPAD_AXIS_RIGHTY:
+            return std::abs(static_cast<int>(raw)) > 16384;
+        default:
+            return false;
+        }
+    }
+
+    bool IsGamepadAxisBelow40(SDL_GamepadAxis axis, Sint16 raw)
+    {
+        switch (axis)
+        {
+        case SDL_GAMEPAD_AXIS_LEFT_TRIGGER:
+        case SDL_GAMEPAD_AXIS_RIGHT_TRIGGER:
+            return raw < 13107;
+        case SDL_GAMEPAD_AXIS_LEFTX:
+        case SDL_GAMEPAD_AXIS_LEFTY:
+        case SDL_GAMEPAD_AXIS_RIGHTX:
+        case SDL_GAMEPAD_AXIS_RIGHTY:
+            return std::abs(static_cast<int>(raw)) < 13107;
+        default:
+            return true;
+        }
+    }
+
+    void RefreshGamepadInputStateLocked(OpenGamepad &pad)
+    {
+        bool active = false;
+        for (int b = 0; b < SDL_GAMEPAD_BUTTON_COUNT; ++b)
+        {
+            if (SDL_GetGamepadButton(pad.gamepad, static_cast<SDL_GamepadButton>(b)))
+            {
+                active = true;
+                break;
+            }
+        }
+        if (!active)
+        {
+            const Sint16 lx = SDL_GetGamepadAxis(pad.gamepad, SDL_GAMEPAD_AXIS_LEFTX);
+            const Sint16 ly = SDL_GetGamepadAxis(pad.gamepad, SDL_GAMEPAD_AXIS_LEFTY);
+            const Sint16 rx = SDL_GetGamepadAxis(pad.gamepad, SDL_GAMEPAD_AXIS_RIGHTX);
+            const Sint16 ry = SDL_GetGamepadAxis(pad.gamepad, SDL_GAMEPAD_AXIS_RIGHTY);
+            const Sint16 lt = SDL_GetGamepadAxis(pad.gamepad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER);
+            const Sint16 rt = SDL_GetGamepadAxis(pad.gamepad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER);
+            if (std::abs(static_cast<int>(lx)) > 4915 ||
+                std::abs(static_cast<int>(ly)) > 4915 ||
+                std::abs(static_cast<int>(rx)) > 4915 ||
+                std::abs(static_cast<int>(ry)) > 4915 ||
+                lt > 4915 ||
+                rt > 4915)
+            {
+                active = true;
+            }
+        }
+        pad.hasInput = active;
+    }
+
+    void UpdateActivePadLocked()
+    {
+        const std::string choice = ps2xPadDevice();
+        SDL_JoystickID nextActiveId = 0;
+        std::string nextActiveName = "none";
+
+        if (choice != "none")
+        {
+            if (!choice.empty() && choice != "auto")
+            {
+                for (const OpenGamepad &pad : g_openGamepads)
+                {
+                    if (pad.deviceId == choice)
+                    {
+                        nextActiveId = pad.instanceId;
+                        nextActiveName = pad.name;
+                        break;
+                    }
+                }
+            }
+            if (nextActiveId == 0)
+            {
+                if (g_lastUsedGamepadId != 0)
+                {
+                    bool foundLast = false;
+                    for (const OpenGamepad &pad : g_openGamepads)
+                    {
+                        if (pad.instanceId == g_lastUsedGamepadId)
+                        {
+                            nextActiveId = pad.instanceId;
+                            nextActiveName = pad.name;
+                            foundLast = true;
+                            break;
+                        }
+                    }
+                    if (!foundLast)
+                        g_lastUsedGamepadId = 0;
+                }
+                if (nextActiveId == 0 && !g_openGamepads.empty())
+                {
+                    nextActiveId = g_openGamepads[0].instanceId;
+                    nextActiveName = g_openGamepads[0].name;
+                }
+            }
+        }
+
+        g_activeGamepadId = nextActiveId;
+        if (!g_padLogInit || nextActiveId != g_lastLoggedActiveId || nextActiveName != g_lastLoggedActiveName)
+        {
+            g_padLogInit = true;
+            g_lastLoggedActiveId = nextActiveId;
+            g_lastLoggedActiveName = nextActiveName;
+            ps2xSafeLog("[pad] active=%s choice=%s\n",
+                        nextActiveName.c_str(),
+                        choice.empty() ? "auto" : choice.c_str());
+        }
+    }
+
+    void OpenGamepadByIdLocked(SDL_JoystickID id)
+    {
+        for (const OpenGamepad &existing : g_openGamepads)
+        {
+            if (existing.instanceId == id)
+                return;
+        }
+        SDL_Gamepad *gp = SDL_OpenGamepad(id);
+        if (!gp)
+            return;
+
+        OpenGamepad pad;
+        pad.instanceId = id;
+        pad.gamepad = gp;
+        const char *rawName = SDL_GetGamepadName(gp);
+        pad.name = (rawName && rawName[0]) ? rawName : "Unknown Gamepad";
+        pad.typeName = GamepadTypeName(SDL_GetGamepadType(gp));
+        pad.deviceId = BuildGamepadDeviceId(id, gp, pad.name.c_str());
+        for (int a = 0; a < SDL_GAMEPAD_AXIS_COUNT; ++a)
+        {
+            const SDL_GamepadAxis axis = static_cast<SDL_GamepadAxis>(a);
+            pad.over50[a] = IsGamepadAxisOver50(axis, SDL_GetGamepadAxis(gp, axis));
+        }
+        RefreshGamepadInputStateLocked(pad);
+        std::printf("[sdl] pad %s (%s)\n", pad.name.c_str(), pad.typeName.c_str());
+        g_openGamepads.push_back(std::move(pad));
+    }
+
+    void OpenAllGamepads()
     {
         int count = 0;
         SDL_JoystickID *ids = SDL_GetGamepads(&count);
-        if (!ids)
         {
-            return;
-        }
-        if (count > 0 && !g_sdl.gamepad)
-        {
-            g_sdl.gamepad = SDL_OpenGamepad(ids[0]);
-            if (g_sdl.gamepad)
+            std::lock_guard<std::mutex> lock(g_padMutex);
+            if (ids)
             {
-                g_sdl.gamepadId = ids[0];
-                const char *name = SDL_GetGamepadName(g_sdl.gamepad);
-                std::printf("[sdl] pad %s\n", name ? name : "unknown");
+                for (int i = 0; i < count; ++i)
+                    OpenGamepadByIdLocked(ids[i]);
             }
+            UpdateActivePadLocked();
         }
-        SDL_free(ids);
+        if (ids)
+            SDL_free(ids);
+    }
+
+    void CloseAllGamepads()
+    {
+        std::lock_guard<std::mutex> lock(g_padMutex);
+        for (OpenGamepad &pad : g_openGamepads)
+        {
+            if (pad.gamepad)
+                SDL_CloseGamepad(pad.gamepad);
+        }
+        g_openGamepads.clear();
+        g_activeGamepadId = 0;
+        g_lastUsedGamepadId = 0;
+        g_padLogInit = false;
+        g_lastLoggedActiveId = 0;
+        g_lastLoggedActiveName.clear();
     }
 
     // PROBE-RDG3B
@@ -729,6 +1094,176 @@ namespace
             std::printf("[vkval] ... message limit (200) reached, counting remaining\n");
         }
         return VK_FALSE;
+    }
+
+    // FEAT-FSR2: three extra queues and the features the FidelityFX shaders and swapchain use.
+    // Returns false (nothing created) when this device cannot do it.
+    bool CreateFsrDevice(std::string &why)
+    {
+        uint32_t qfCount = 0;
+        vkGetPhysicalDeviceQueueFamilyProperties(g_sdl.physicalDevice, &qfCount, nullptr);
+        std::vector<VkQueueFamilyProperties> qfs(qfCount);
+        vkGetPhysicalDeviceQueueFamilyProperties(g_sdl.physicalDevice, &qfCount, qfs.data());
+        if (qfCount > 16 || g_sdl.queueFamily >= qfCount)
+        {
+            why = "unsupported queue family layout";
+            return false;
+        }
+
+        std::vector<uint32_t> used(qfCount, 0u);
+        uint32_t family[4] = {g_sdl.queueFamily, UINT32_MAX, UINT32_MAX, UINT32_MAX};
+        uint32_t index[4] = {0, 0, 0, 0};
+        used[g_sdl.queueFamily] = 1;
+        const auto take = [&](int slot, uint32_t f, VkQueueFlags need, VkQueueFlags avoid, bool present)
+        {
+            if (family[slot] != UINT32_MAX || used[f] >= qfs[f].queueCount)
+                return;
+            if ((qfs[f].queueFlags & need) != need || (qfs[f].queueFlags & avoid) != 0)
+                return;
+            if (present)
+            {
+                VkBool32 ok = VK_FALSE;
+                vkGetPhysicalDeviceSurfaceSupportKHR(g_sdl.physicalDevice, f, g_sdl.surface, &ok);
+                if (!ok)
+                    return;
+            }
+            family[slot] = f;
+            index[slot] = used[f]++;
+        };
+
+        // present: graphics+compute (composition then stays off the game queue); same family preferred
+        constexpr VkQueueFlags gc = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
+        take(2, g_sdl.queueFamily, gc, 0, true);
+        for (uint32_t f = 0; f < qfCount; ++f)
+            take(2, f, gc, 0, true);
+        for (uint32_t f = 0; f < qfCount; ++f)
+            take(1, f, VK_QUEUE_COMPUTE_BIT, VK_QUEUE_GRAPHICS_BIT, false);
+        for (uint32_t f = 0; f < qfCount; ++f)
+            take(1, f, VK_QUEUE_COMPUTE_BIT, 0, false);
+        // image acquire only passes semaphores on: prefer a family without graphics or compute
+        for (uint32_t f = 0; f < qfCount; ++f)
+            take(3, f, VK_QUEUE_TRANSFER_BIT, gc, false);
+        for (uint32_t f = 0; f < qfCount; ++f)
+            take(3, f, VK_QUEUE_COMPUTE_BIT, VK_QUEUE_GRAPHICS_BIT, false);
+        for (uint32_t f = 0; f < qfCount; ++f)
+            take(3, f, VK_QUEUE_GRAPHICS_BIT, 0, false);
+        if (family[1] == UINT32_MAX || family[2] == UINT32_MAX || family[3] == UINT32_MAX)
+        {
+            why = "not enough queues (needs a second graphics+compute+present queue, compute and acquire queues)";
+            return false;
+        }
+
+        VkPhysicalDeviceVulkan13Features have13{};
+        have13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+        VkPhysicalDeviceVulkan12Features have12{};
+        have12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+        have12.pNext = &have13;
+        VkPhysicalDeviceVulkan11Features have11{};
+        have11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
+        have11.pNext = &have12;
+        VkPhysicalDeviceFeatures2 have{};
+        have.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        have.pNext = &have11;
+        vkGetPhysicalDeviceFeatures2(g_sdl.physicalDevice, &have);
+        if (!have12.timelineSemaphore || !have12.descriptorBindingPartiallyBound)
+        {
+            why = "timeline semaphores or partially bound descriptors unsupported";
+            return false;
+        }
+
+        VkPhysicalDeviceVulkan13Features on13{};
+        on13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+        on13.dynamicRendering = VK_TRUE;
+        on13.synchronization2 = VK_TRUE;
+        on13.subgroupSizeControl = have13.subgroupSizeControl;
+        on13.computeFullSubgroups = have13.computeFullSubgroups;
+        on13.maintenance4 = have13.maintenance4;
+        on13.shaderDemoteToHelperInvocation = have13.shaderDemoteToHelperInvocation;
+        VkPhysicalDeviceVulkan12Features on12{};
+        on12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+        on12.pNext = &on13;
+        on12.timelineSemaphore = VK_TRUE;
+        on12.descriptorBindingPartiallyBound = VK_TRUE;
+        on12.shaderFloat16 = have12.shaderFloat16;
+        on12.shaderSubgroupExtendedTypes = have12.shaderSubgroupExtendedTypes;
+        on12.shaderStorageBufferArrayNonUniformIndexing = have12.shaderStorageBufferArrayNonUniformIndexing;
+        VkPhysicalDeviceVulkan11Features on11{};
+        on11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
+        on11.pNext = &on12;
+        on11.storageBuffer16BitAccess = have11.storageBuffer16BitAccess;
+        VkPhysicalDeviceFeatures2 on{};
+        on.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        on.pNext = &on11;
+        on.features.shaderImageGatherExtended = have.features.shaderImageGatherExtended;
+        on.features.shaderInt16 = have.features.shaderInt16;
+        on.features.shaderInt64 = have.features.shaderInt64;
+        on.features.shaderStorageImageExtendedFormats = have.features.shaderStorageImageExtendedFormats;
+        on.features.shaderStorageImageReadWithoutFormat = have.features.shaderStorageImageReadWithoutFormat;
+        on.features.shaderStorageImageWriteWithoutFormat = have.features.shaderStorageImageWriteWithoutFormat;
+        on.features.fragmentStoresAndAtomics = have.features.fragmentStoresAndAtomics;
+        on.features.independentBlend = have.features.independentBlend;
+        on.features.samplerAnisotropy = have.features.samplerAnisotropy; // FEAT-WATER4c
+
+        const float priorities[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+        std::vector<VkDeviceQueueCreateInfo> queueInfos;
+        for (uint32_t f = 0; f < qfCount; ++f)
+        {
+            if (used[f] == 0)
+                continue;
+            VkDeviceQueueCreateInfo qci{};
+            qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+            qci.queueFamilyIndex = f;
+            qci.queueCount = used[f];
+            qci.pQueuePriorities = priorities;
+            queueInfos.push_back(qci);
+        }
+
+        // The FidelityFX backend calls vkGetBufferMemoryRequirements2KHR by its extension name, which
+        // is null unless the extension is enabled even though the function is core. Its other suffixed
+        // calls are guarded (debug utils, HDR metadata) or only used by effects we do not create.
+        uint32_t extCount = 0;
+        vkEnumerateDeviceExtensionProperties(g_sdl.physicalDevice, nullptr, &extCount, nullptr);
+        std::vector<VkExtensionProperties> exts(extCount);
+        vkEnumerateDeviceExtensionProperties(g_sdl.physicalDevice, nullptr, &extCount, exts.data());
+        const auto offered = [&exts](const char *name)
+        {
+            for (const VkExtensionProperties &e : exts)
+                if (std::strcmp(e.extensionName, name) == 0)
+                    return true;
+            return false;
+        };
+        std::vector<const char *> deviceExts = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+        if (!offered(VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME))
+        {
+            why = "device lacks " VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME;
+            return false;
+        }
+        deviceExts.push_back(VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME);
+        if (offered(VK_KHR_DEDICATED_ALLOCATION_EXTENSION_NAME))
+            deviceExts.push_back(VK_KHR_DEDICATED_ALLOCATION_EXTENSION_NAME);
+
+        VkDeviceCreateInfo dci{};
+        dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        dci.pNext = &on;
+        dci.queueCreateInfoCount = static_cast<uint32_t>(queueInfos.size());
+        dci.pQueueCreateInfos = queueInfos.data();
+        dci.enabledExtensionCount = static_cast<uint32_t>(deviceExts.size());
+        dci.ppEnabledExtensionNames = deviceExts.data();
+        if (vkCreateDevice(g_sdl.physicalDevice, &dci, nullptr, &g_sdl.device) != VK_SUCCESS)
+        {
+            g_sdl.device = VK_NULL_HANDLE;
+            why = "vkCreateDevice with the extra queues failed";
+            return false;
+        }
+        g_sdl.samplerAnisotropy = (on.features.samplerAnisotropy == VK_TRUE); // FEAT-WATER4c
+        for (int i = 0; i < 4; ++i)
+        {
+            VkQueue q = VK_NULL_HANDLE;
+            vkGetDeviceQueue(g_sdl.device, family[i], index[i], &q);
+            g_sdl.fsrQueues.queue[i] = q;
+            g_sdl.fsrQueues.family[i] = family[i];
+        }
+        return true;
     }
 
     bool InitVulkan(std::string &err)
@@ -919,20 +1454,42 @@ namespace
         v13.dynamicRendering = VK_TRUE;
         v13.synchronization2 = VK_TRUE;
 
+        VkPhysicalDeviceFeatures pdFeats{}; // FEAT-WATER4c
+        vkGetPhysicalDeviceFeatures(g_sdl.physicalDevice, &pdFeats);
+        VkPhysicalDeviceFeatures enabledFeats{};
+        enabledFeats.samplerAnisotropy = pdFeats.samplerAnisotropy;
+
         const char *deviceExts[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
         dci.pNext = &v13;
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
+        dci.pEnabledFeatures = &enabledFeats;
         dci.enabledExtensionCount = 1;
         dci.ppEnabledExtensionNames = deviceExts;
 
-        if (vkCreateDevice(g_sdl.physicalDevice, &dci, nullptr, &g_sdl.device) != VK_SUCCESS)
+        if (ps2xFramegenWanted()) // FEAT-FSR2
+        {
+            std::string why;
+            if (!ps2xFsrVkLoad())
+                why = ps2xFsrVkUnavailableReason();
+            else
+                g_sdl.fsrDevice = CreateFsrDevice(why);
+            if (!g_sdl.fsrDevice)
+            {
+                ps2xSafeLog("[fsr] off: %s\n", why.c_str());
+                ps2xFramegenSetStatus(("off: " + why).c_str());
+            }
+        }
+
+        if (!g_sdl.fsrDevice && vkCreateDevice(g_sdl.physicalDevice, &dci, nullptr, &g_sdl.device) != VK_SUCCESS)
         {
             err = "vkCreateDevice failed";
             return false;
         }
+        if (!g_sdl.fsrDevice)
+            g_sdl.samplerAnisotropy = (enabledFeats.samplerAnisotropy == VK_TRUE); // FEAT-WATER4c
         vkGetDeviceQueue(g_sdl.device, g_sdl.queueFamily, 0, &g_sdl.queue);
 
         VkCommandPoolCreateInfo cpci{};
@@ -1004,6 +1561,32 @@ namespace
         vkCmdPipelineBarrier2(cmd, &dep);
     }
 
+    // FEAT-FSR2: the swapchain calls that differ with frame generation.
+    VkResult AcquireSwapImage(VkSemaphore semaphore, uint32_t *imageIndex)
+    {
+        if (g_sdl.fsrSwapchain)
+            return ps2xFsrVkAcquire(g_sdl.device, g_sdl.swapchain, UINT64_MAX, semaphore, VK_NULL_HANDLE, imageIndex);
+        return vkAcquireNextImageKHR(g_sdl.device, g_sdl.swapchain, UINT64_MAX, semaphore, VK_NULL_HANDLE, imageIndex);
+    }
+
+    VkResult PresentSwapImage(const VkPresentInfoKHR *info)
+    {
+        if (g_sdl.fsrSwapchain)
+            return ps2xFsrVkPresent(g_sdl.queue, info);
+        return vkQueuePresentKHR(g_sdl.queue, info);
+    }
+
+    // The frame generation swapchain takes its images in SHADER_READ_ONLY, not PRESENT_SRC.
+    void PresentBarrier(VkCommandBuffer cmd, VkImage image, VkPipelineStageFlags2 srcStage, VkAccessFlags2 srcAccess,
+                        VkImageLayout oldLayout)
+    {
+        const bool fsr = g_sdl.fsrSwapchain;
+        ImageBarrier(cmd, image, srcStage, srcAccess,
+                     fsr ? VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT,
+                     fsr ? VK_ACCESS_2_SHADER_READ_BIT : 0,
+                     oldLayout, fsr ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+    }
+
     void WriteBmp24(const std::string &path, const uint8_t *rgba, uint32_t w, uint32_t h)
     {
         if (!rgba || w == 0 || h == 0)
@@ -1053,6 +1636,29 @@ namespace
         }
     }
 
+    void logCadenceDisplayInfo() // PROBE-T85
+    {
+        if (!ps2xCadenceActive() || !g_sdl.window)
+            return;
+        const SDL_DisplayID dispId = SDL_GetDisplayForWindow(g_sdl.window);
+        const SDL_DisplayMode *dm = dispId ? SDL_GetCurrentDisplayMode(dispId) : nullptr;
+        const char *pmName = presentModeName(s_actualPresentMode);
+        const double pacerHz = ps2xGetPacerHz();
+        if (dm && dm->refresh_rate_numerator > 0 && dm->refresh_rate_denominator > 0)
+        {
+            const double hz = static_cast<double>(dm->refresh_rate_numerator) / static_cast<double>(dm->refresh_rate_denominator);
+            ps2xSafeLog("[cad] display %u refresh=%.6f (%d/%d) (SDL current mode) present=%s pacer=%.2fHz\n",
+                        static_cast<unsigned>(dispId), hz, dm->refresh_rate_numerator, dm->refresh_rate_denominator,
+                        pmName, pacerHz);
+        }
+        else
+        {
+            const double hz = dm ? static_cast<double>(dm->refresh_rate) : 0.0;
+            ps2xSafeLog("[cad] display %u refresh=%.6f (SDL current mode) present=%s pacer=%.2fHz\n",
+                        static_cast<unsigned>(dispId), hz, pmName, pacerHz);
+        }
+    }
+
     void SDLCALL SdlAudioCallback(void * /*userdata*/, SDL_AudioStream *stream, int additionalAmount, int /*totalAmount*/)
     {
         if (!stream || additionalAmount <= 0 || !g_sdl.audioFill)
@@ -1069,6 +1675,7 @@ namespace
             totalFrames -= chunk;
         }
     }
+
 } // namespace
 
 bool ps2xSdlWanted()
@@ -1144,7 +1751,7 @@ bool ps2xSdlInit(const char *title, int w, int h)
         return false;
     }
 
-    OpenFirstGamepad();
+    OpenAllGamepads();
 
     if (const char *shotEnv = std::getenv("PS2X_SDL_SHOT"))
     {
@@ -1163,6 +1770,7 @@ bool ps2xSdlInit(const char *title, int w, int h)
     }
 
     g_sdl.active = true;
+    logCadenceDisplayInfo(); // PROBE-T85
     return true;
 }
 
@@ -1178,8 +1786,19 @@ namespace // FIX-RDG4Q
 
     void checkF11FullscreenToggle(); // FIX-R1
 
+    // FIX-T119
+    bool devUiEnabled()
+    {
+        static const bool s_enabled = []() {
+            const char *e = std::getenv("PS2X_DEV_UI");
+            return e && std::strcmp(e, "1") == 0;
+        }();
+        return s_enabled;
+    }
+
     void pollSdlEventsNow()
     {
+        SdlLateScope latePollScope(s_sdlLateTicks.sdlPoll, sdlPaceLogEnabled()); // PROBE-T91
         SDL_Event ev{};
         bool an1F9 = false, an1F10 = false; // PROBE-AN1b
         struct An1PollGuard // PROBE-AN1b: runs after the event loop on every exit path
@@ -1191,6 +1810,11 @@ namespace // FIX-RDG4Q
                 ps2xAn1Poll(f9, f10);
             }
         } an1Guard{an1F9, an1F10}; // PROBE-AN1b
+        enum { kBrushModalNone = 0, kBrushModalSize = 1, kBrushModalDensity = 2 }; // FEAT-GRASS3
+        static int s_brushModal = kBrushModalNone;
+        static bool s_modalIsGrass = false;
+        static float s_modalStartX = 0.0f;
+        static float s_modalSavedVal = 0.0f;
         while (SDL_PollEvent(&ev))
         {
 #if defined(PS2X_HAS_IMGUI) // DBG1
@@ -1208,6 +1832,9 @@ namespace // FIX-RDG4Q
             case SDL_EVENT_WINDOW_RESIZED:
             case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
                 g_sdl.framebufferResized = true;
+                break;
+            case SDL_EVENT_WINDOW_DISPLAY_CHANGED: // PROBE-T85
+                logCadenceDisplayInfo();
                 break;
             case SDL_EVENT_KEY_DOWN:
             case SDL_EVENT_KEY_UP:
@@ -1227,40 +1854,447 @@ namespace // FIX-RDG4Q
                 {
                     g_ps2xF1Pressed = true;
                 }
+                if (devUiEnabled() && ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat && ev.key.scancode == SDL_SCANCODE_F2 && !ps2xSdlImGuiWantsKeyboard()) // FEAT-FREECAM FIX-T119
+                {
+                    ps2xFreeCamToggle();
+                    if (!ps2xFreeCamActive()) // FEAT-BEAMDRAFT
+                        ps2xBeamDraftCancel();
+                }
+                if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat && ev.key.scancode == SDL_SCANCODE_F3 && !ps2xSdlImGuiWantsKeyboard()) // FEAT-PERFHUD
+                {
+                    ps2xPerfHudToggle();
+                }
+                if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat && ev.key.scancode == SDL_SCANCODE_L &&
+                    !ps2xSdlImGuiWantsKeyboard() && ps2xFreeCamActive()) // FEAT-LAMP
+                {
+                    const Ps2FreeCamInfo fc = ps2xFreeCamGetInfo();
+                    if (fc.active)
+                        ps2xLampsAddAt(fc.pos);
+                }
+                if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat &&
+                    !ps2xSdlImGuiWantsKeyboard() && ps2xFreeCamActive() &&
+                    ev.key.scancode == SDL_SCANCODE_B) // FEAT-BEAMDRAFT
+                {
+                    const Ps2FreeCamInfo fc = ps2xFreeCamGetInfo();
+                    if (fc.active)
+                        ps2xBeamDraftStartFromCamera(fc.pos, fc.fwd);
+                }
+                if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat &&
+                    !ps2xSdlImGuiWantsKeyboard() && ps2xFreeCamActive() && ps2xBeamDraftActive()) // FEAT-BEAMDRAFT FEAT-BEAMSUN
+                {
+                    if (ev.key.scancode == SDL_SCANCODE_RETURN || ev.key.scancode == SDL_SCANCODE_KP_ENTER)
+                        ps2xBeamDraftConfirm();
+                    else if (ev.key.scancode == SDL_SCANCODE_ESCAPE)
+                        ps2xBeamDraftCancel();
+                    else if (ev.key.scancode == SDL_SCANCODE_U) // FEAT-BEAMSUN
+                        ps2xBeamDraftToggleFromSun();
+                }
+                if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat && ev.key.scancode == SDL_SCANCODE_G &&
+                    !ps2xSdlImGuiWantsKeyboard() && ps2xFreeCamActive()) // FEAT-MIST
+                {
+                    ps2xMistBrushToggle();
+                }
+                if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat && ev.key.scancode == SDL_SCANCODE_H &&
+                    !ps2xSdlImGuiWantsKeyboard() && ps2xFreeCamActive()) // FEAT-GRASS
+                {
+                    ps2xGrassBrushToggle();
+                }
+                if (ev.type == SDL_EVENT_KEY_DOWN && !ps2xSdlImGuiWantsKeyboard() &&
+                    ps2xFreeCamActive() && (ps2xMistBrushActive() || ps2xGrassBrushActive())) // FEAT-MIST FEAT-GRASS FEAT-GRASS3
+                {
+                    const bool shift = (ev.key.mod & SDL_KMOD_SHIFT) != 0;
+                    if (ev.key.scancode == SDL_SCANCODE_LEFTBRACKET)
+                    {
+                        if (ps2xGrassBrushActive() && shift) ps2xGrassAdjustSoftEdge(-0.05f);
+                        else if (ps2xGrassBrushActive()) ps2xGrassBrushScaleRadius(1.0f / 1.25f);
+                        else ps2xMistBrushScaleRadius(1.0f / 1.25f);
+                    }
+                    else if (ev.key.scancode == SDL_SCANCODE_RIGHTBRACKET)
+                    {
+                        if (ps2xGrassBrushActive() && shift) ps2xGrassAdjustSoftEdge(0.05f);
+                        else if (ps2xGrassBrushActive()) ps2xGrassBrushScaleRadius(1.25f);
+                        else ps2xMistBrushScaleRadius(1.25f);
+                    }
+                }
+                if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat &&
+                    !ps2xSdlImGuiWantsKeyboard() && ps2xFreeCamActive() &&
+                    (ps2xGrassBrushActive() || (ps2xMistBrushActive() && ps2xAreaMode()))) // FEAT-GRASS2 FEAT-GRASS3 FEAT-AREA2
+                {
+                    if (ps2xGrassBrushActive() && ev.key.scancode >= SDL_SCANCODE_1 && ev.key.scancode <= SDL_SCANCODE_7)
+                        ps2xGrassSetTool(1 + static_cast<int>(ev.key.scancode - SDL_SCANCODE_1));
+                    else if (ps2xGrassBrushActive() && ev.key.scancode == SDL_SCANCODE_T)
+                        ps2xGrassTogglePlaceOnce();
+                    else if (ev.key.scancode == SDL_SCANCODE_V)
+                        ps2xGrassToggleStayLevel();
+                    else if (ps2xGrassBrushActive() && ev.key.scancode == SDL_SCANCODE_C) // FEAT-COLOR
+                        ps2xGrassToggleMatchGround();
+                    else if (ps2xGrassBrushActive() && ev.key.scancode == SDL_SCANCODE_J) // FEAT-GRASSPRESET
+                        ps2xGrassCyclePreset();
+                }
+                if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat &&
+                    !ps2xSdlImGuiWantsKeyboard() && ps2xFreeCamActive()) // FEAT-AIDS: N no-stack, M highlight fog
+                {
+                    if (ev.key.scancode == SDL_SCANCODE_N)
+                    {
+                        if (ps2xGrassBrushActive()) ps2xGrassToggleNoStack();
+                        else if (ps2xMistBrushActive()) ps2xMistToggleNoStack();
+                    }
+                    else if (ev.key.scancode == SDL_SCANCODE_M)
+                    {
+                        ps2xMistToggleHighlight();
+                    }
+                    else if (ev.key.scancode == SDL_SCANCODE_O) // FEAT-OURSUN
+                    {
+                        ps2xToggleShowOurSun();
+                    }
+                    else if (ev.key.scancode == SDL_SCANCODE_R && (ps2xMistBrushActive() || ps2xGrassBrushActive())) // FEAT-SHAPE
+                    {
+                        ps2xBrushCycleShape();
+                    }
+                }
+                if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat && !ps2xSdlImGuiWantsKeyboard()) // FEAT-GRASS3: F/Shift+F modal
+                {
+                    const bool brushAny = ps2xFreeCamActive() && (ps2xMistBrushActive() || ps2xGrassBrushActive());
+                    if (!brushAny)
+                        s_brushModal = kBrushModalNone;
+                    if (brushAny && ev.key.scancode == SDL_SCANCODE_F)
+                    {
+                        if (s_brushModal != kBrushModalNone)
+                        {
+                            s_brushModal = kBrushModalNone;
+                        }
+                        else
+                        {
+                            const bool shift = (ev.key.mod & SDL_KMOD_SHIFT) != 0;
+                            float mx = 0.0f, my = 0.0f;
+                            SDL_GetMouseState(&mx, &my);
+                            s_modalStartX = mx;
+                            s_modalIsGrass = ps2xGrassBrushActive();
+                            const RdLampSnapshot snap = ps2xLampsSnapshot();
+                            s_brushModal = shift ? kBrushModalDensity : kBrushModalSize;
+                            if (s_modalIsGrass)
+                                s_modalSavedVal = shift ? snap.grassBrush.density : snap.grassBrush.radius;
+                            else
+                                s_modalSavedVal = shift ? snap.brush.density : snap.brush.radius;
+                        }
+                    }
+                    else if (ev.key.scancode == SDL_SCANCODE_ESCAPE && s_brushModal != kBrushModalNone)
+                    {
+                        RdLampSnapshot snap = ps2xLampsSnapshot();
+                        if (s_modalIsGrass)
+                        {
+                            if (s_brushModal == kBrushModalSize) snap.grassBrush.radius = s_modalSavedVal;
+                            else snap.grassBrush.density = s_modalSavedVal;
+                            ps2xGrassBrushSet(snap.grassBrush);
+                        }
+                        else
+                        {
+                            if (s_brushModal == kBrushModalSize) snap.brush.radius = s_modalSavedVal;
+                            else snap.brush.density = s_modalSavedVal;
+                            ps2xMistBrushSet(snap.brush);
+                        }
+                        s_brushModal = kBrushModalNone;
+                    }
+                    else if (brushAny && ev.key.scancode == SDL_SCANCODE_P) // FEAT-AREA
+                    {
+                        ps2xAreaToggleMode();
+                    }
+                    else if (brushAny && ps2xAreaMode()) // FEAT-AREA
+                    {
+                        if (ev.key.scancode == SDL_SCANCODE_BACKSPACE)
+                            ps2xAreaPopPoint();
+                        else if (ev.key.scancode == SDL_SCANCODE_RETURN || ev.key.scancode == SDL_SCANCODE_KP_ENTER)
+                            ps2xAreaRequestFill();
+                        else if (ev.key.scancode == SDL_SCANCODE_ESCAPE && s_brushModal == kBrushModalNone)
+                            ps2xAreaClearPoints();
+                    }
+                }
+                if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat &&
+                    !ps2xSdlImGuiWantsKeyboard() && ps2xFreeCamActive() &&
+                    (ev.key.mod & SDL_KMOD_CTRL) != 0) // FEAT-UNDO
+                {
+                    if (ev.key.scancode == SDL_SCANCODE_Z)
+                        ps2xLampsUndo();
+                    else if (ev.key.scancode == SDL_SCANCODE_Y)
+                        ps2xLampsRedo();
+                }
                 if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat) // PROBE-AN1b
                 {
                     an1F9 = an1F9 || ev.key.scancode == SDL_SCANCODE_F9;
                     an1F10 = an1F10 || ev.key.scancode == SDL_SCANCODE_F10;
                 } // PROBE-AN1b
-                break;
-            case SDL_EVENT_GAMEPAD_ADDED:
-                if (!g_sdl.gamepad)
+                if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat && ev.key.scancode == SDL_SCANCODE_F6 && !ps2xSdlImGuiWantsKeyboard()) // FIX-T88 (F11 taken by fullscreen)
                 {
-                    g_sdl.gamepad = SDL_OpenGamepad(ev.gdevice.which);
-                    if (g_sdl.gamepad)
+                    ps2xRdOrderToggle();
+                }
+                if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat && ev.key.scancode == SDL_SCANCODE_F12) // PROBE-T85 (F9 used by PROBE-AN1b/FEAT-PA1)
+                {
+                    ps2xCadenceMark();
+                }
+                break;
+            case SDL_EVENT_MOUSE_BUTTON_DOWN: // FEAT-FREECAM
+            case SDL_EVENT_MOUSE_BUTTON_UP:
+                if (ev.button.button == SDL_BUTTON_RIGHT)
+                {
+                    const bool down = (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN);
+                    if (!down || !ps2xSdlImGuiWantsMouse())
+                        ps2xFreeCamSetRmb(down);
+                }
+                else if (ev.button.button == SDL_BUTTON_LEFT) // FEAT-PICK
+                {
+                    const bool down = (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN);
+                    if (down && s_brushModal != kBrushModalNone) // FEAT-GRASS3: confirm modal without painting
                     {
-                        g_sdl.gamepadId = ev.gdevice.which;
-                        const char *name = SDL_GetGamepadName(g_sdl.gamepad);
-                        std::printf("[sdl] pad %s\n", name ? name : "unknown");
+                        s_brushModal = kBrushModalNone;
+                    }
+                    else if (!down)
+                        ps2xLampsPushMouseButton(false);
+                    else if (ps2xFreeCamActive() && !ps2xFreeCamWantsRelativeMouse() && !ps2xSdlImGuiWantsMouse())
+                        ps2xLampsPushMouseButton(true);
+                }
+                break;
+            case SDL_EVENT_MOUSE_MOTION: // FEAT-FREECAM FEAT-GRASS3
+                if (s_brushModal != kBrushModalNone)
+                {
+                    const bool brushAny = ps2xFreeCamActive() && (ps2xMistBrushActive() || ps2xGrassBrushActive());
+                    if (!brushAny)
+                    {
+                        s_brushModal = kBrushModalNone;
+                    }
+                    else
+                    {
+                        float mx = 0.0f, my = 0.0f;
+                        SDL_GetMouseState(&mx, &my);
+                        const float dx = mx - s_modalStartX;
+                        RdLampSnapshot snap = ps2xLampsSnapshot();
+                        if (s_modalIsGrass)
+                        {
+                            if (s_brushModal == kBrushModalSize)
+                                snap.grassBrush.radius = std::clamp(s_modalSavedVal * std::exp(dx * 0.006f), 3.0f, 1500.0f);
+                            else
+                                snap.grassBrush.density = std::clamp(s_modalSavedVal * std::exp(dx * 0.006f), 10.0f, 4000.0f); // FEAT-GRASSSOFT
+                            ps2xGrassBrushSet(snap.grassBrush);
+                        }
+                        else
+                        {
+                            if (s_brushModal == kBrushModalSize)
+                                snap.brush.radius = std::clamp(s_modalSavedVal * std::exp(dx * 0.006f), 30.0f, 1500.0f);
+                            else
+                                snap.brush.density = std::clamp(s_modalSavedVal + dx * 0.003f, 0.0f, 1.0f);
+                            ps2xMistBrushSet(snap.brush);
+                        }
+                    }
+                }
+                if (ps2xFreeCamActive() && !ps2xSdlImGuiWantsMouse())
+                    ps2xFreeCamAddMouseDelta(ev.motion.xrel, ev.motion.yrel);
+                break;
+            case SDL_EVENT_MOUSE_WHEEL: // FEAT-FREECAM FEAT-GRASS3 FEAT-BEAMDRAFT
+                if (ps2xFreeCamActive() && !ps2xSdlImGuiWantsMouse())
+                {
+                    const SDL_Keymod mods = SDL_GetModState();
+                    const bool draftActive = ps2xBeamDraftActive(); // FEAT-BEAMDRAFT
+                    const bool brushAny = !draftActive && (ps2xMistBrushActive() || ps2xGrassBrushActive());
+                    if (draftActive && (mods & SDL_KMOD_ALT) != 0) // FEAT-BEAMDRAFT
+                    {
+                        ps2xBeamDraftAdjustHeight(ev.wheel.y * 10.0f);
+                    }
+                    else if (draftActive && (mods & SDL_KMOD_CTRL) != 0) // FEAT-BEAMDRAFT
+                    {
+                        ps2xBeamDraftAdjustWidth((ev.wheel.y > 0.0f) ? 1.15f : (1.0f / 1.15f));
+                    }
+                    else if (draftActive && (mods & SDL_KMOD_SHIFT) != 0) // FEAT-BEAMDRAFT
+                    {
+                        ps2xBeamDraftAdjustSpread(ev.wheel.y * 0.1f);
+                    }
+                    else if (brushAny && (mods & SDL_KMOD_CTRL) != 0)
+                    {
+                        const float mul = (ev.wheel.y > 0.0f) ? 1.15f : (1.0f / 1.15f);
+                        if (ps2xGrassBrushActive()) ps2xGrassBrushScaleRadius(mul);
+                        else ps2xMistBrushScaleRadius(mul);
+                    }
+                    else if (brushAny && (mods & SDL_KMOD_ALT) != 0)
+                    {
+                        RdLampSnapshot snap = ps2xLampsSnapshot();
+                        if (ps2xGrassBrushActive())
+                        {
+                            snap.grassBrush.height = std::clamp(snap.grassBrush.height + ev.wheel.y * 5.0f, 5.0f, 200.0f);
+                            ps2xGrassBrushSet(snap.grassBrush);
+                        }
+                        else
+                        {
+                            snap.brush.height = std::clamp(snap.brush.height + ev.wheel.y * 10.0f, 10.0f, 800.0f);
+                            ps2xMistBrushSet(snap.brush);
+                        }
+                    }
+                    else if (brushAny && (mods & SDL_KMOD_SHIFT) != 0) // FEAT-SHAPE
+                    {
+                        ps2xBrushRotate(ev.wheel.y * 15.0f);
+                    }
+                    else
+                    {
+                        ps2xFreeCamAddWheel(ev.wheel.y);
                     }
                 }
                 break;
-            case SDL_EVENT_GAMEPAD_REMOVED:
-                if (g_sdl.gamepad && ev.gdevice.which == g_sdl.gamepadId)
+            case SDL_EVENT_GAMEPAD_ADDED:
                 {
-                    SDL_CloseGamepad(g_sdl.gamepad);
-                    g_sdl.gamepad = nullptr;
-                    g_sdl.gamepadId = 0;
-                    OpenFirstGamepad();
+                    std::lock_guard<std::mutex> lock(g_padMutex);
+                    OpenGamepadByIdLocked(ev.gdevice.which);
+                    UpdateActivePadLocked();
+                }
+                break;
+            case SDL_EVENT_GAMEPAD_REMOVED:
+                {
+                    std::lock_guard<std::mutex> lock(g_padMutex);
+                    for (size_t i = 0; i < g_openGamepads.size(); ++i)
+                    {
+                        if (g_openGamepads[i].instanceId == ev.gdevice.which)
+                        {
+                            if (g_openGamepads[i].gamepad)
+                                SDL_CloseGamepad(g_openGamepads[i].gamepad);
+                            g_openGamepads.erase(g_openGamepads.begin() + static_cast<std::ptrdiff_t>(i));
+                            break;
+                        }
+                    }
+                    if (g_lastUsedGamepadId == ev.gdevice.which)
+                        g_lastUsedGamepadId = 0;
+                    UpdateActivePadLocked();
+                }
+                break;
+            case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+                {
+                    std::lock_guard<std::mutex> lock(g_padMutex);
+                    for (const OpenGamepad &pad : g_openGamepads)
+                    {
+                        if (pad.instanceId == ev.gbutton.which)
+                        {
+                            g_lastUsedGamepadId = ev.gbutton.which;
+                            UpdateActivePadLocked();
+                            break;
+                        }
+                    }
+                }
+                break;
+            case SDL_EVENT_GAMEPAD_AXIS_MOTION:
+                {
+                    std::lock_guard<std::mutex> lock(g_padMutex);
+                    const int axisIdx = static_cast<int>(ev.gaxis.axis);
+                    if (axisIdx >= 0 && axisIdx < SDL_GAMEPAD_AXIS_COUNT)
+                    {
+                        const SDL_GamepadAxis axis = static_cast<SDL_GamepadAxis>(axisIdx);
+                        for (OpenGamepad &pad : g_openGamepads)
+                        {
+                            if (pad.instanceId == ev.gaxis.which)
+                            {
+                                if (!pad.over50[axisIdx] && IsGamepadAxisOver50(axis, ev.gaxis.value))
+                                {
+                                    pad.over50[axisIdx] = true;
+                                    g_lastUsedGamepadId = ev.gaxis.which;
+                                    UpdateActivePadLocked();
+                                }
+                                else if (pad.over50[axisIdx] && IsGamepadAxisBelow40(axis, ev.gaxis.value))
+                                {
+                                    pad.over50[axisIdx] = false;
+                                }
+                                break;
+                            }
+                        }
+                    }
                 }
                 break;
             default:
                 break;
             }
         }
+        {
+            std::lock_guard<std::mutex> lock(g_padMutex);
+            for (OpenGamepad &pad : g_openGamepads)
+            {
+                RefreshGamepadInputStateLocked(pad);
+            }
+        }
         g_sdlLastPoll = std::chrono::steady_clock::now();
         g_sdlHasPolled = true;
         checkF11FullscreenToggle(); // FIX-R1
+        if (ps2xFreeCamEnabled()) // FEAT-FREECAM
+        {
+            if (ps2xFreeCamActive() && !ps2xSdlImGuiWantsKeyboard())
+            {
+                const bool w = g_sdl.keys[SDL_SCANCODE_W].load(std::memory_order_relaxed);
+                const bool s = g_sdl.keys[SDL_SCANCODE_S].load(std::memory_order_relaxed);
+                const bool a = g_sdl.keys[SDL_SCANCODE_A].load(std::memory_order_relaxed);
+                const bool d = g_sdl.keys[SDL_SCANCODE_D].load(std::memory_order_relaxed);
+                const bool q = g_sdl.keys[SDL_SCANCODE_Q].load(std::memory_order_relaxed);
+                const bool e = g_sdl.keys[SDL_SCANCODE_E].load(std::memory_order_relaxed);
+                const bool sh = g_sdl.keys[SDL_SCANCODE_LSHIFT].load(std::memory_order_relaxed) ||
+                                g_sdl.keys[SDL_SCANCODE_RSHIFT].load(std::memory_order_relaxed);
+                ps2xFreeCamSetKeys(w, s, a, d, q, e, sh);
+            }
+            else
+            {
+                ps2xFreeCamSetKeys(false, false, false, false, false, false, false);
+            }
+            static bool s_fcRelMouse = false;
+            const bool wantRel = ps2xFreeCamWantsRelativeMouse() && !ps2xSdlImGuiWantsMouse();
+            if (wantRel != s_fcRelMouse && g_sdl.window)
+            {
+                SDL_SetWindowRelativeMouseMode(g_sdl.window, wantRel);
+                s_fcRelMouse = wantRel;
+                if (!wantRel)
+                    SDL_ShowCursor(); // FEAT-PICK
+            }
+            if (ps2xFreeCamActive() && !wantRel && !ps2xSdlImGuiWantsMouse() && g_sdl.window) // FEAT-PICK
+            {
+                const bool ctrl = (g_sdl.keys[SDL_SCANCODE_LCTRL].load(std::memory_order_relaxed) ||
+                                   g_sdl.keys[SDL_SCANCODE_RCTRL].load(std::memory_order_relaxed)) &&
+                                  !ps2xSdlImGuiWantsKeyboard(); // FEAT-MIST
+                ps2xMistSetCtrl(ctrl); // FEAT-MIST
+                const bool alt = (g_sdl.keys[SDL_SCANCODE_LALT].load(std::memory_order_relaxed) ||
+                                  g_sdl.keys[SDL_SCANCODE_RALT].load(std::memory_order_relaxed)) &&
+                                 !ps2xSdlImGuiWantsKeyboard(); // FEAT-COLOR
+                ps2xMistSetAlt(alt); // FEAT-COLOR
+                SDL_ShowCursor();
+                const int32_t dstW = g_sdl.presentDstW.load(std::memory_order_relaxed);
+                const int32_t dstH = g_sdl.presentDstH.load(std::memory_order_relaxed);
+                const uint32_t swapW = g_sdl.presentSwapW.load(std::memory_order_relaxed);
+                const uint32_t swapH = g_sdl.presentSwapH.load(std::memory_order_relaxed);
+                int winW = 0, winH = 0;
+                SDL_GetWindowSize(g_sdl.window, &winW, &winH);
+                if (g_sdl.rdPresenting.load(std::memory_order_relaxed)) // FIX-PICKMAP
+                {
+                    if (winW > 0 && winH > 0)
+                    {
+                        float mx = 0.0f, my = 0.0f;
+                        SDL_GetMouseState(&mx, &my);
+                        const float u = mx / static_cast<float>(winW);
+                        const float v = my / static_cast<float>(winH);
+                        ps2xLampsSetPointer(u >= 0.0f && u <= 1.0f && v >= 0.0f && v <= 1.0f, u, v);
+                    }
+                    else
+                    {
+                        ps2xLampsSetPointer(false, 0.0f, 0.0f);
+                    }
+                }
+                else if (dstW > 0 && dstH > 0 && winW > 0 && winH > 0 && swapW > 0 && swapH > 0)
+                {
+                    float mx = 0.0f, my = 0.0f;
+                    SDL_GetMouseState(&mx, &my);
+                    const float px = mx * (static_cast<float>(swapW) / static_cast<float>(winW));
+                    const float py = my * (static_cast<float>(swapH) / static_cast<float>(winH));
+                    const float u = (px - static_cast<float>(g_sdl.presentDstX.load(std::memory_order_relaxed))) / static_cast<float>(dstW);
+                    const float v = (py - static_cast<float>(g_sdl.presentDstY.load(std::memory_order_relaxed))) / static_cast<float>(dstH);
+                    ps2xLampsSetPointer(u >= 0.0f && u <= 1.0f && v >= 0.0f && v <= 1.0f, u, v);
+                }
+                else
+                {
+                    ps2xLampsSetPointer(false, 0.0f, 0.0f);
+                }
+            }
+            else
+            {
+                ps2xLampsSetPointer(false, 0.0f, 0.0f);
+            }
+        }
     }
 
     // FIX-R1: toggle borderless fullscreen on F11 key edge
@@ -1374,6 +2408,7 @@ void ps2xSdlPresent()
     {
         return;
     }
+    g_sdl.rdPresenting.store(false, std::memory_order_relaxed); // FIX-PICKMAP
 
     if (g_sdl.framebufferResized || g_sdl.swapchainExtent.width == 0 || g_sdl.swapchainExtent.height == 0)
     {
@@ -1390,16 +2425,12 @@ void ps2xSdlPresent()
     }
 
     const uint32_t frameIdx = g_sdl.frameInFlight;
+    ps2xFsrVkMark("frame fence wait"); // FEAT-FSR2
     vkWaitForFences(g_sdl.device, 1, &g_sdl.inFlightFences[frameIdx], VK_TRUE, UINT64_MAX);
+    ps2xFsrVkMark(nullptr); // FEAT-FSR2
 
     uint32_t imageIndex = 0;
-    VkResult acqRes = vkAcquireNextImageKHR(
-        g_sdl.device,
-        g_sdl.swapchain,
-        UINT64_MAX,
-        g_sdl.imageAvailableSemaphores[frameIdx],
-        VK_NULL_HANDLE,
-        &imageIndex);
+    VkResult acqRes = AcquireSwapImage(g_sdl.imageAvailableSemaphores[frameIdx], &imageIndex); // FEAT-FSR2
     if (acqRes == VK_ERROR_OUT_OF_DATE_KHR)
     {
         g_sdl.framebufferResized = true;
@@ -1459,15 +2490,13 @@ void ps2xSdlPresent()
                      VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         ps2xSdlImGuiRecord(cmd, swapImg, g_sdl.swapchainImageViews[imageIndex],
                           g_sdl.swapchainExtent.width, g_sdl.swapchainExtent.height);
-        ImageBarrier(cmd, swapImg,
-                     VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                     VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 0,
-                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+        PresentBarrier(cmd, swapImg, // FEAT-FSR2
+                       VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
 #else
-        ImageBarrier(cmd, swapImg,
-                     VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-                     VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 0,
-                     VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+        PresentBarrier(cmd, swapImg, // FEAT-FSR2
+                       VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                       VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
 #endif
     }
     else
@@ -1537,6 +2566,12 @@ void ps2xSdlPresent()
         const int32_t dstH = static_cast<int32_t>(dstHeight); // FIX-P2
         const int32_t dstX = (static_cast<int32_t>(screenWidth) - dstW) / 2; // FIX-P2
         const int32_t dstY = (static_cast<int32_t>(screenHeight) - dstH) / 2; // FIX-P2
+        g_sdl.presentDstX.store(dstX, std::memory_order_relaxed); // FEAT-PICK
+        g_sdl.presentDstY.store(dstY, std::memory_order_relaxed); // FEAT-PICK
+        g_sdl.presentDstW.store(dstW, std::memory_order_relaxed); // FEAT-PICK
+        g_sdl.presentDstH.store(dstH, std::memory_order_relaxed); // FEAT-PICK
+        g_sdl.presentSwapW.store(g_sdl.swapchainExtent.width, std::memory_order_relaxed); // FEAT-PICK
+        g_sdl.presentSwapH.store(g_sdl.swapchainExtent.height, std::memory_order_relaxed); // FEAT-PICK
 
         VkImageBlit blit{};
         blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
@@ -1555,10 +2590,9 @@ void ps2xSdlPresent()
                           g_sdl.swapchainExtent.width, g_sdl.swapchainExtent.height);
 #endif // DBG1
 
-        ImageBarrier(cmd, swapImg,
-                     VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                     VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 0,
-                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+        PresentBarrier(cmd, swapImg, // FEAT-FSR2
+                       VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     }
 
     vkEndCommandBuffer(cmd);
@@ -1599,7 +2633,7 @@ void ps2xSdlPresent()
     presentInfo.pSwapchains = &g_sdl.swapchain;
     presentInfo.pImageIndices = &imageIndex;
 
-    VkResult presRes = vkQueuePresentKHR(g_sdl.queue, &presentInfo);
+    VkResult presRes = PresentSwapImage(&presentInfo); // FEAT-FSR2
     if (presRes == VK_ERROR_OUT_OF_DATE_KHR || presRes == VK_SUBOPTIMAL_KHR || acqRes == VK_SUBOPTIMAL_KHR)
     {
         g_sdl.framebufferResized = true;
@@ -1646,6 +2680,8 @@ void ps2xSdlShutdown()
 
     if (g_sdl.device != VK_NULL_HANDLE)
     {
+        ps2xFsrVkReleaseFrameContext(); // FEAT-FSR2
+        ps2xFsrVkWaitPresents();        // FEAT-FSR2
         vkDeviceWaitIdle(g_sdl.device);
 #if defined(PS2X_HAS_IMGUI) // DBG1
         ps2xSdlImGuiShutdown();
@@ -1653,6 +2689,7 @@ void ps2xSdlShutdown()
         DestroySrcImage();
         DestroyStagingBuffer();
         DestroySwapchain();
+        ps2xFsrVkShutdown(); // FEAT-FSR2: before the device goes
 
         for (VkFence fence : g_sdl.inFlightFences)
         {
@@ -1705,12 +2742,7 @@ void ps2xSdlShutdown()
         g_sdl.instance = VK_NULL_HANDLE;
     }
 
-    if (g_sdl.gamepad)
-    {
-        SDL_CloseGamepad(g_sdl.gamepad);
-        g_sdl.gamepad = nullptr;
-        g_sdl.gamepadId = 0;
-    }
+    CloseAllGamepads();
 
     if (g_sdl.window)
     {
@@ -1750,60 +2782,75 @@ bool ps2xSdlReadPad(uint16_t *btnsActiveLow, uint8_t *sticks)
     auto clearBit = [&btns](uint16_t mask)
     { btns &= ~mask; };
 
-    if (g_sdl.gamepad)
     {
-        if (SDL_GetGamepadButton(g_sdl.gamepad, SDL_GAMEPAD_BUTTON_DPAD_UP))
-            clearBit(PAD_UP);
-        if (SDL_GetGamepadButton(g_sdl.gamepad, SDL_GAMEPAD_BUTTON_DPAD_DOWN))
-            clearBit(PAD_DOWN);
-        if (SDL_GetGamepadButton(g_sdl.gamepad, SDL_GAMEPAD_BUTTON_DPAD_LEFT))
-            clearBit(PAD_LEFT);
-        if (SDL_GetGamepadButton(g_sdl.gamepad, SDL_GAMEPAD_BUTTON_DPAD_RIGHT))
-            clearBit(PAD_RIGHT);
-        if (SDL_GetGamepadButton(g_sdl.gamepad, SDL_GAMEPAD_BUTTON_SOUTH))
-            clearBit(PAD_CROSS);
-        if (SDL_GetGamepadButton(g_sdl.gamepad, SDL_GAMEPAD_BUTTON_EAST))
-            clearBit(PAD_CIRCLE);
-        if (SDL_GetGamepadButton(g_sdl.gamepad, SDL_GAMEPAD_BUTTON_WEST))
-            clearBit(PAD_SQUARE);
-        if (SDL_GetGamepadButton(g_sdl.gamepad, SDL_GAMEPAD_BUTTON_NORTH))
-            clearBit(PAD_TRIANGLE);
-        if (SDL_GetGamepadButton(g_sdl.gamepad, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER))
-            clearBit(PAD_L1);
-        if (SDL_GetGamepadButton(g_sdl.gamepad, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER))
-            clearBit(PAD_R1);
-        if (SDL_GetGamepadAxis(g_sdl.gamepad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 16383)
-            clearBit(PAD_L2);
-        if (SDL_GetGamepadAxis(g_sdl.gamepad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 16383)
-            clearBit(PAD_R2);
-        if (SDL_GetGamepadButton(g_sdl.gamepad, SDL_GAMEPAD_BUTTON_START))
-            clearBit(PAD_START);
-        if (SDL_GetGamepadButton(g_sdl.gamepad, SDL_GAMEPAD_BUTTON_BACK))
-            clearBit(PAD_SELECT);
-        if (SDL_GetGamepadButton(g_sdl.gamepad, SDL_GAMEPAD_BUTTON_LEFT_STICK))
-            clearBit(PAD_L3);
-        if (SDL_GetGamepadButton(g_sdl.gamepad, SDL_GAMEPAD_BUTTON_RIGHT_STICK))
-            clearBit(PAD_R3);
-
-        auto normAxis = [](Sint16 raw) -> float
+        std::lock_guard<std::mutex> lock(g_padMutex);
+        SDL_Gamepad *activeGp = nullptr;
+        if (g_activeGamepadId != 0)
         {
-            float f = static_cast<float>(raw) / 32767.0f;
-            return std::clamp(f, -1.0f, 1.0f);
-        };
-        auto stick = [](float v) -> uint8_t
+            for (const OpenGamepad &pad : g_openGamepads)
+            {
+                if (pad.instanceId == g_activeGamepadId)
+                {
+                    activeGp = pad.gamepad;
+                    break;
+                }
+            }
+        }
+        if (activeGp)
         {
-            constexpr float kDead = 0.15f;
-            if (v > -kDead && v < kDead)
-                return 128;
-            const float s = (v > 0.0f ? v - kDead : v + kDead) / (1.0f - kDead);
-            const float o = 128.0f + s * 127.0f;
-            return static_cast<uint8_t>(o < 0.0f ? 0.0f : (o > 255.0f ? 255.0f : o));
-        };
+            if (SDL_GetGamepadButton(activeGp, SDL_GAMEPAD_BUTTON_DPAD_UP))
+                clearBit(PAD_UP);
+            if (SDL_GetGamepadButton(activeGp, SDL_GAMEPAD_BUTTON_DPAD_DOWN))
+                clearBit(PAD_DOWN);
+            if (SDL_GetGamepadButton(activeGp, SDL_GAMEPAD_BUTTON_DPAD_LEFT))
+                clearBit(PAD_LEFT);
+            if (SDL_GetGamepadButton(activeGp, SDL_GAMEPAD_BUTTON_DPAD_RIGHT))
+                clearBit(PAD_RIGHT);
+            if (SDL_GetGamepadButton(activeGp, SDL_GAMEPAD_BUTTON_SOUTH))
+                clearBit(PAD_CROSS);
+            if (SDL_GetGamepadButton(activeGp, SDL_GAMEPAD_BUTTON_EAST))
+                clearBit(PAD_CIRCLE);
+            if (SDL_GetGamepadButton(activeGp, SDL_GAMEPAD_BUTTON_WEST))
+                clearBit(PAD_SQUARE);
+            if (SDL_GetGamepadButton(activeGp, SDL_GAMEPAD_BUTTON_NORTH))
+                clearBit(PAD_TRIANGLE);
+            if (SDL_GetGamepadButton(activeGp, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER))
+                clearBit(PAD_L1);
+            if (SDL_GetGamepadButton(activeGp, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER))
+                clearBit(PAD_R1);
+            if (SDL_GetGamepadAxis(activeGp, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 16383)
+                clearBit(PAD_L2);
+            if (SDL_GetGamepadAxis(activeGp, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 16383)
+                clearBit(PAD_R2);
+            if (SDL_GetGamepadButton(activeGp, SDL_GAMEPAD_BUTTON_START))
+                clearBit(PAD_START);
+            if (SDL_GetGamepadButton(activeGp, SDL_GAMEPAD_BUTTON_BACK))
+                clearBit(PAD_SELECT);
+            if (SDL_GetGamepadButton(activeGp, SDL_GAMEPAD_BUTTON_LEFT_STICK))
+                clearBit(PAD_L3);
+            if (SDL_GetGamepadButton(activeGp, SDL_GAMEPAD_BUTTON_RIGHT_STICK))
+                clearBit(PAD_R3);
 
-        localSticks[0] = stick(normAxis(SDL_GetGamepadAxis(g_sdl.gamepad, SDL_GAMEPAD_AXIS_RIGHTX)));
-        localSticks[1] = stick(normAxis(SDL_GetGamepadAxis(g_sdl.gamepad, SDL_GAMEPAD_AXIS_RIGHTY)));
-        localSticks[2] = stick(normAxis(SDL_GetGamepadAxis(g_sdl.gamepad, SDL_GAMEPAD_AXIS_LEFTX)));
-        localSticks[3] = stick(normAxis(SDL_GetGamepadAxis(g_sdl.gamepad, SDL_GAMEPAD_AXIS_LEFTY)));
+            auto normAxis = [](Sint16 raw) -> float
+            {
+                float f = static_cast<float>(raw) / 32767.0f;
+                return std::clamp(f, -1.0f, 1.0f);
+            };
+            auto stick = [](float v) -> uint8_t
+            {
+                constexpr float kDead = 0.15f;
+                if (v > -kDead && v < kDead)
+                    return 128;
+                const float s = (v > 0.0f ? v - kDead : v + kDead) / (1.0f - kDead);
+                const float o = 128.0f + s * 127.0f;
+                return static_cast<uint8_t>(o < 0.0f ? 0.0f : (o > 255.0f ? 255.0f : o));
+            };
+
+            localSticks[0] = stick(normAxis(SDL_GetGamepadAxis(activeGp, SDL_GAMEPAD_AXIS_RIGHTX)));
+            localSticks[1] = stick(normAxis(SDL_GetGamepadAxis(activeGp, SDL_GAMEPAD_AXIS_RIGHTY)));
+            localSticks[2] = stick(normAxis(SDL_GetGamepadAxis(activeGp, SDL_GAMEPAD_AXIS_LEFTX)));
+            localSticks[3] = stick(normAxis(SDL_GetGamepadAxis(activeGp, SDL_GAMEPAD_AXIS_LEFTY)));
+        }
     }
 
 #if defined(PS2X_HAS_IMGUI) // DBG1
@@ -1862,6 +2909,41 @@ bool ps2xSdlReadPad(uint16_t *btnsActiveLow, uint8_t *sticks)
     return true;
 }
 
+void ps2xSdlGetGamepads(std::vector<std::string> &outIds,
+                        std::vector<std::string> &outNames,
+                        std::vector<std::string> &outTypes,
+                        std::vector<uint8_t> &outActive,
+                        std::vector<uint8_t> &outHasInput)
+{
+    outIds.clear();
+    outNames.clear();
+    outTypes.clear();
+    outActive.clear();
+    outHasInput.clear();
+
+    std::lock_guard<std::mutex> lock(g_padMutex);
+    outIds.reserve(g_openGamepads.size());
+    outNames.reserve(g_openGamepads.size());
+    outTypes.reserve(g_openGamepads.size());
+    outActive.reserve(g_openGamepads.size());
+    outHasInput.reserve(g_openGamepads.size());
+
+    for (const OpenGamepad &pad : g_openGamepads)
+    {
+        outIds.push_back(pad.deviceId);
+        outNames.push_back(pad.name);
+        outTypes.push_back(pad.typeName);
+        outActive.push_back(pad.instanceId == g_activeGamepadId ? 1u : 0u);
+        outHasInput.push_back(pad.hasInput ? 1u : 0u);
+    }
+}
+
+void ps2xSdlRefreshActivePad()
+{
+    std::lock_guard<std::mutex> lock(g_padMutex);
+    UpdateActivePadLocked();
+}
+
 bool ps2xSdlAudioStart(void (*fill)(void *buffer, unsigned frames))
 {
     if (!ps2xSdlActive() || !fill)
@@ -1907,11 +2989,21 @@ void ps2xSdlAudioStop()
 VkInstance ps2xSdlVkInstance() { return g_sdl.instance; }
 VkPhysicalDevice ps2xSdlVkPhysicalDevice() { return g_sdl.physicalDevice; }
 VkDevice ps2xSdlVkDevice() { return g_sdl.device; }
+bool ps2xSdlVkSamplerAnisotropy() { return g_sdl.samplerAnisotropy; } // FEAT-WATER4c
 VkQueue ps2xSdlVkQueue() { return g_sdl.queue; }
 uint32_t ps2xSdlVkQueueFamily() { return g_sdl.queueFamily; }
 VkFormat ps2xSdlVkSwapFormat() { return g_sdl.swapchainFormat; }
 uint32_t ps2xSdlVkFramesInFlight() { return kMaxFramesInFlight; }
 double ps2xSdlVkLastBeginWaitMs() { return g_sdl.rdLastBeginWaitMs; } // PROBE-RDG4P
+extern "C" void ps2xSdlLateProbeTake(int64_t *out5) // PROBE-T91
+{
+    out5[0] = s_sdlLateTicks.sdlPoll;
+    out5[1] = s_sdlLateTicks.fenceWait;
+    out5[2] = s_sdlLateTicks.swpAcq;
+    out5[3] = s_sdlLateTicks.cmdSub;
+    out5[4] = s_sdlLateTicks.presCall;
+    s_sdlLateTicks = SdlLateTicksState{};
+}
 
 bool ps2xSdlVkBeginRdFrame(VkCommandBuffer *cb, VkImage *swapImage, uint32_t *w, uint32_t *h, uint32_t *frameIdx)
 {
@@ -1936,16 +3028,20 @@ bool ps2xSdlVkBeginRdFrame(VkCommandBuffer *cb, VkImage *swapImage, uint32_t *w,
     }
 
     const uint32_t curFrame = g_sdl.frameInFlight;
-    vkWaitForFences(g_sdl.device, 1, &g_sdl.inFlightFences[curFrame], VK_TRUE, UINT64_MAX);
+    g_sdl.rdPresenting.store(true, std::memory_order_relaxed); // FIX-PICKMAP
+    ps2xFsrVkMark("frame fence wait"); // FEAT-FSR2
+    {
+        SdlLateScope lateFenceScope(s_sdlLateTicks.fenceWait, sdlPaceLogEnabled()); // PROBE-T91
+        vkWaitForFences(g_sdl.device, 1, &g_sdl.inFlightFences[curFrame], VK_TRUE, UINT64_MAX);
+    }
+    ps2xFsrVkMark(nullptr); // FEAT-FSR2
 
     uint32_t imageIndex = 0;
-    VkResult acqRes = vkAcquireNextImageKHR(
-        g_sdl.device,
-        g_sdl.swapchain,
-        UINT64_MAX,
-        g_sdl.imageAvailableSemaphores[curFrame],
-        VK_NULL_HANDLE,
-        &imageIndex);
+    VkResult acqRes = VK_SUCCESS;
+    {
+        SdlLateScope lateAcqScope(s_sdlLateTicks.swpAcq, sdlPaceLogEnabled()); // PROBE-T91
+        acqRes = AcquireSwapImage(g_sdl.imageAvailableSemaphores[curFrame], &imageIndex); // FEAT-FSR2
+    }
     if (acqRes == VK_ERROR_OUT_OF_DATE_KHR)
     {
         g_sdl.framebufferResized = true;
@@ -1997,32 +3093,37 @@ void ps2xSdlVkEndRdFrame()
     const uint32_t imageIndex = g_sdl.rdImageIndex;
     VkCommandBuffer cmd = g_sdl.commandBuffers[curFrame];
 
-    vkEndCommandBuffer(cmd);
+    bool subOk = false;
+    {
+        SdlLateScope lateSubScope(s_sdlLateTicks.cmdSub, sdlPaceLogEnabled()); // PROBE-T91
+        vkEndCommandBuffer(cmd);
 
-    VkSemaphoreSubmitInfo waitSem{};
-    waitSem.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
-    waitSem.semaphore = g_sdl.imageAvailableSemaphores[curFrame];
-    waitSem.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        VkSemaphoreSubmitInfo waitSem{};
+        waitSem.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+        waitSem.semaphore = g_sdl.imageAvailableSemaphores[curFrame];
+        waitSem.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
 
-    VkCommandBufferSubmitInfo cmdInfo{};
-    cmdInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
-    cmdInfo.commandBuffer = cmd;
+        VkCommandBufferSubmitInfo cmdInfo{};
+        cmdInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
+        cmdInfo.commandBuffer = cmd;
 
-    VkSemaphoreSubmitInfo sigSem{};
-    sigSem.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
-    sigSem.semaphore = g_sdl.renderFinishedSemaphores[imageIndex];
-    sigSem.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        VkSemaphoreSubmitInfo sigSem{};
+        sigSem.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+        sigSem.semaphore = g_sdl.renderFinishedSemaphores[imageIndex];
+        sigSem.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
 
-    VkSubmitInfo2 submitInfo{};
-    submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
-    submitInfo.waitSemaphoreInfoCount = 1;
-    submitInfo.pWaitSemaphoreInfos = &waitSem;
-    submitInfo.commandBufferInfoCount = 1;
-    submitInfo.pCommandBufferInfos = &cmdInfo;
-    submitInfo.signalSemaphoreInfoCount = 1;
-    submitInfo.pSignalSemaphoreInfos = &sigSem;
+        VkSubmitInfo2 submitInfo{};
+        submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
+        submitInfo.waitSemaphoreInfoCount = 1;
+        submitInfo.pWaitSemaphoreInfos = &waitSem;
+        submitInfo.commandBufferInfoCount = 1;
+        submitInfo.pCommandBufferInfos = &cmdInfo;
+        submitInfo.signalSemaphoreInfoCount = 1;
+        submitInfo.pSignalSemaphoreInfos = &sigSem;
 
-    if (vkQueueSubmit2(g_sdl.queue, 1, &submitInfo, g_sdl.inFlightFences[curFrame]) != VK_SUCCESS)
+        subOk = (vkQueueSubmit2(g_sdl.queue, 1, &submitInfo, g_sdl.inFlightFences[curFrame]) == VK_SUCCESS);
+    }
+    if (!subOk)
     {
         return;
     }
@@ -2035,7 +3136,11 @@ void ps2xSdlVkEndRdFrame()
     presentInfo.pSwapchains = &g_sdl.swapchain;
     presentInfo.pImageIndices = &imageIndex;
 
-    VkResult presRes = vkQueuePresentKHR(g_sdl.queue, &presentInfo);
+    VkResult presRes = VK_SUCCESS;
+    {
+        SdlLateScope latePresScope(s_sdlLateTicks.presCall, sdlPaceLogEnabled()); // PROBE-T91
+        presRes = PresentSwapImage(&presentInfo); // FEAT-FSR2
+    }
     if (presRes == VK_ERROR_OUT_OF_DATE_KHR || presRes == VK_SUBOPTIMAL_KHR || g_sdl.rdSuboptimal)
     {
         g_sdl.framebufferResized = true;
@@ -2226,12 +3331,19 @@ bool ps2xSdlImGuiWantsKeyboard()
         return false;
     return ImGui::GetIO().WantCaptureKeyboard;
 }
+bool ps2xSdlImGuiWantsMouse() // FEAT-FREECAM
+{
+    if (!g_sdl.imguiInitialized || !ImGui::GetCurrentContext())
+        return false;
+    return ImGui::GetIO().WantCaptureMouse;
+}
 #else // FIX-DBG1C
 bool ps2xSdlImGuiInit() { return false; }
 void ps2xSdlImGuiNewFrame() {}
 void ps2xSdlImGuiEndFrame() {}
 void ps2xSdlImGuiShutdown() {}
 bool ps2xSdlImGuiWantsKeyboard() { return false; }
+bool ps2xSdlImGuiWantsMouse() { return false; } // FEAT-FREECAM
 #endif // DBG1
 
 bool ps2xSdlKeyPressedEdge(int sdlScancode) // FIX-DBG1C

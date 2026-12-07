@@ -1545,6 +1545,11 @@ static uint32_t s_rdCutHoldStreak = 0u; // FEAT-RD54
 static uint32_t s_rdCutPub = 0u; // FEAT-RD54
 static uint32_t s_rdCutHold = 0u; // FEAT-RD54
 static uint32_t s_rdCutFlush = 0u; // FEAT-RD54
+static const bool s_rdSplitOn = []() { const char *e = std::getenv("PS2X_RD_SPLIT"); return !(e && e[0] == '0' && e[1] == '\0'); }(); // FIX-T91
+static uint32_t s_rdCutFlipsB0 = 0u; // PROBE-T91
+static uint32_t s_rdCutFlipsB1 = 0u; // PROBE-T91
+static uint32_t s_rdCutFlipsB2p = 0u; // PROBE-T91
+static uint32_t s_rdCutSplitPubs = 0u; // PROBE-T91
 static uint32_t s_rdCutRej = 0u; // PROBE-CUT1
 static uint32_t s_rdRejSinceLastPub = 0u; // PROBE-CUT1
 static uint32_t s_rdHoldRej = 0u; // PROBE-CUT1
@@ -1611,7 +1616,7 @@ static uint32_t s_rdCgLastFbp = 0u, s_rdCgLastPsm = 0u; // PROBE-CUT2B
 static uint32_t s_rdCgLastScX0 = 0u, s_rdCgLastScX1 = 0u, s_rdCgLastScY0 = 0u, s_rdCgLastScY1 = 0u; // PROBE-CUT2B
 static uint32_t s_rdCgLastScW = 0u, s_rdCgLastScH = 0u; // PROBE-CUT2B
 static float s_rdCgLastBbW = 0.0f, s_rdCgLastBbH = 0.0f; // PROBE-CUT2B
-static const bool s_rdFxOn = []() { const char *e = std::getenv("PS2X_RD_FXCLASSIC"); return !e || !*e || e[0] != '0'; }(); // FIX-FX1 // FIX-FX4
+static const bool s_rdFxOn = []() { const char *e = std::getenv("PS2X_RD_FXCLASSIC"); return e && e[0] == '1'; }(); // FIX-PA5
 static const bool s_rdFxPause = []() { const char *e = std::getenv("PS2X_RD_FXPAUSE"); return !e || !*e || e[0] != '0'; }(); // FIX-FX2
 static std::atomic<bool> s_rdFxPending{false}; // FIX-FX1
 static uint32_t s_rdFxMarkers = 0u; // FIX-FX1
@@ -3073,6 +3078,21 @@ void GS::latchHostPresentationFrame()
         }
         if (ps2xRdActive() && !useRepeat) // FEAT-RD8 // FEAT-RD18 // FEAT-RD33c // FEAT-RD49: repeat frames publish nothing (previous composition + 2D list redrawn)
         {
+            struct RdPubFrameData // FIX-T91
+            {
+                std::vector<RdVert> verts;
+                std::vector<Rd2DBatch> batches;
+                std::vector<uint8_t> fba;
+                std::vector<RdCutSeqRec> cutSeqRecs;
+                std::vector<RdKickRec> kickRecs;
+                uint32_t rtSk = 0u;
+                uint32_t plSk = 0u;
+                uint32_t gMin = 0u;
+                uint32_t gMax = 0u;
+                const char *t1CutReason = "no-framecut";
+            };
+            static std::vector<RdPubFrameData> s_pubFrames; // FIX-T91
+            static std::vector<std::pair<uint32_t, uint32_t>> s_qualBounds; // FIX-T91
             static std::vector<RdVert> s_pubVerts;
             static std::vector<Rd2DBatch> s_pubBatches;
             static std::vector<uint8_t> s_pubFba; // PROBE-RD78D
@@ -3080,6 +3100,22 @@ void GS::latchHostPresentationFrame()
             static std::vector<RdKickRec> s_pubKickRecs; // FEAT-RD33
             static std::vector<uint32_t> s_pubSerials;   // FEAT-RD33
             static std::vector<uint32_t> s_pubRanges;    // FEAT-RD33
+            size_t pubFrameCount = 0u; // FIX-T91
+            auto pushSinglePubFrame = [&](const char *reason, uint32_t rt, uint32_t pl, uint32_t mn, uint32_t mx) { // FIX-T91
+                if (pubFrameCount >= s_pubFrames.size())
+                    s_pubFrames.resize(pubFrameCount + 1u);
+                RdPubFrameData &pf = s_pubFrames[pubFrameCount++];
+                pf.verts.swap(s_pubVerts);
+                pf.batches.swap(s_pubBatches);
+                pf.fba.swap(s_pubFba);
+                pf.cutSeqRecs.swap(s_pubCutSeqRecs);
+                pf.kickRecs.swap(s_pubKickRecs);
+                pf.rtSk = rt;
+                pf.plSk = pl;
+                pf.gMin = mn;
+                pf.gMax = mx;
+                pf.t1CutReason = reason;
+            };
             uint32_t rtSk = 0u, plSk = 0u;
             uint32_t gMin = 0u, gMax = 0u; // FEAT-RD13
             bool skipPublishHold = false; // FEAT-RD54
@@ -3093,8 +3129,22 @@ void GS::latchHostPresentationFrame()
                 if (rdFrameCutOn()) // FEAT-RD54: frame-boundary aware publishing
                 {
                     if (s_rdCutCopy) ++s_rdFlipsSinceCopy; // FIX-CUT2
-                    const bool noCut = s_rdBoundaries.empty() ||
-                                       (s_rdBoundaries.back().first == 0u && s_rdBoundaries.size() == 1u);
+                    s_qualBounds.clear(); // FIX-T91 / PROBE-T91: collect qualifying boundaries in this flip
+                    const size_t totalBatches = s_rd2dBatches.size();
+                    uint32_t prevQualKb = 0u;
+                    for (const auto &bnd : s_rdBoundaries)
+                    {
+                        if (bnd.first > prevQualKb && bnd.first <= totalBatches)
+                        {
+                            s_qualBounds.push_back(bnd);
+                            prevQualKb = bnd.first;
+                        }
+                    }
+                    const size_t nQualBounds = s_qualBounds.size();
+                    if (nQualBounds == 0u) ++s_rdCutFlipsB0; // PROBE-T91
+                    else if (nQualBounds == 1u) ++s_rdCutFlipsB1; // PROBE-T91
+                    else ++s_rdCutFlipsB2p; // PROBE-T91
+                    const bool noCut = (nQualBounds == 0u);
                     // PROBE-V3P: cutlog probe in frame-cut publisher
                     if (s_rdCutLogMode >= 1) // PROBE-PA1c
                     {
@@ -3257,7 +3307,167 @@ void GS::latchHostPresentationFrame()
                             s_rd2dPointLineSkipped = 0u;
                             s_rd2dGMin = 0u;
                             s_rd2dGMax = 0u;
+                            pushSinglePubFrame(t1CutReason, rtSk, plSk, gMin, gMax); // FIX-T91
                         }
+                    }
+                    else if (s_rdSplitOn && nQualBounds >= 2u) // FIX-T91: split multi-boundary flip into separate per-frame publishes in order
+                    {
+                        s_rdNoCutStreak = 0u;
+                        s_rdCutHoldStreak = 0u;
+                        s_rdRejSinceLastPub = 0u;
+                        const size_t totalVerts = s_rd2dVerts.size();
+                        const bool hasFba = (s_rd2dFba.size() >= totalBatches);
+                        const bool hasCutSeq = (s_rdCutSeqRecs.size() >= totalBatches);
+                        size_t startB = 0u;
+                        size_t startV = 0u;
+                        uint32_t remGMin = s_rd2dGMin;
+                        uint32_t remGMax = s_rd2dGMax;
+                        size_t kickCursor = 0u;
+                        for (size_t bi = 0u; bi < nQualBounds; ++bi)
+                        {
+                            const uint32_t endB = s_qualBounds[bi].first;
+                            const uint32_t sb = s_qualBounds[bi].second;
+                            const size_t endV = (endB < totalBatches) ? static_cast<size_t>(s_rd2dBatches[endB].first) : totalVerts;
+                            if (endB <= startB || endV < startV || endV > totalVerts)
+                            {
+                                startB = endB;
+                                startV = std::min(endV, totalVerts);
+                                continue;
+                            }
+                            if (pubFrameCount >= s_pubFrames.size())
+                                s_pubFrames.resize(pubFrameCount + 1u);
+                            RdPubFrameData &pf = s_pubFrames[pubFrameCount++];
+                            const size_t vCnt = endV - startV;
+                            pf.verts.resize(vCnt);
+                            if (vCnt > 0u)
+                                std::memcpy(pf.verts.data(), s_rd2dVerts.data() + startV, vCnt * sizeof(RdVert));
+                            const size_t bCnt = static_cast<size_t>(endB) - startB;
+                            pf.batches.resize(bCnt);
+                            for (size_t i = 0u; i < bCnt; ++i)
+                            {
+                                Rd2DBatch b = s_rd2dBatches[startB + i];
+                                b.first -= static_cast<uint32_t>(startV);
+                                pf.batches[i] = b;
+                            }
+                            if (hasFba)
+                            {
+                                pf.fba.resize(bCnt);
+                                for (size_t i = 0u; i < bCnt; ++i)
+                                    pf.fba[i] = s_rd2dFba[startB + i];
+                            }
+                            else
+                            {
+                                pf.fba.clear();
+                            }
+                            if (hasCutSeq)
+                            {
+                                pf.cutSeqRecs.resize(bCnt);
+                                for (size_t i = 0u; i < bCnt; ++i)
+                                    pf.cutSeqRecs[i] = s_rdCutSeqRecs[startB + i];
+                            }
+                            else
+                            {
+                                pf.cutSeqRecs.clear();
+                            }
+                            pf.kickRecs.clear();
+                            for (size_t i = kickCursor; i < s_rdKickRecs.size(); ++i)
+                            {
+                                if (s_rdKickRecs[i].serial < sb)
+                                    pf.kickRecs.push_back(s_rdKickRecs[i]);
+                            }
+                            // Only advance kickCursor if serials are monotonic; otherwise scan remaining in next loop
+                            // (Filter s_rdKickRecs below using a consumed flag or serial >= lastSb)
+                            pf.rtSk = (bi == 0u) ? s_rd2dRtSkipped : 0u;
+                            pf.plSk = (bi == 0u) ? s_rd2dPointLineSkipped : 0u;
+                            pf.gMin = remGMin;
+                            pf.gMax = (sb > 0u && remGMax >= sb) ? (sb - 1u) : remGMax;
+                            if (pf.gMin > pf.gMax) pf.gMin = pf.gMax;
+                            if (remGMax >= sb)
+                                remGMin = sb;
+                            else
+                            {
+                                remGMin = 0u;
+                                remGMax = 0u;
+                            }
+                            pf.t1CutReason = "boundary-cut-split";
+                            ++s_rdCutPub;
+                            ++s_rdCutSplitPubs;
+                            startB = endB;
+                            startV = endV;
+                        }
+                        // Re-partition s_rdKickRecs cleanly across emitted split frames by serial intervals [prevSb, sb)
+                        if (!s_rdKickRecs.empty())
+                        {
+                            const size_t emitted = pubFrameCount;
+                            for (size_t fi = 0u; fi < emitted; ++fi)
+                                s_pubFrames[fi].kickRecs.clear();
+                            static std::vector<RdKickRec> s_keptKicks;
+                            s_keptKicks.clear();
+                            const uint32_t lastSb = s_qualBounds.back().second;
+                            for (const RdKickRec &kr : s_rdKickRecs)
+                            {
+                                if (kr.serial >= lastSb)
+                                {
+                                    s_keptKicks.push_back(kr);
+                                    continue;
+                                }
+                                for (size_t bi = 0u; bi < nQualBounds && bi < emitted; ++bi)
+                                {
+                                    if (kr.serial < s_qualBounds[bi].second)
+                                    {
+                                        s_pubFrames[bi].kickRecs.push_back(kr);
+                                        break;
+                                    }
+                                }
+                            }
+                            s_rdKickRecs.swap(s_keptKicks);
+                            if (s_rdKickRecs.empty())
+                                s_rdLastKickRecSerial = 0u;
+                        }
+                        // Keep tail [startB .. totalBatches) for the next flip
+                        const size_t keptVertCnt = (totalVerts > startV) ? (totalVerts - startV) : 0u;
+                        if (keptVertCnt > 0u && startV > 0u)
+                            std::memmove(s_rd2dVerts.data(), s_rd2dVerts.data() + startV, keptVertCnt * sizeof(RdVert));
+                        s_rd2dVerts.resize(keptVertCnt);
+                        const size_t keptBatchCnt = (totalBatches > startB) ? (totalBatches - startB) : 0u;
+                        if (keptBatchCnt > 0u)
+                        {
+                            for (size_t i = 0u; i < keptBatchCnt; ++i)
+                            {
+                                Rd2DBatch b = s_rd2dBatches[startB + i];
+                                b.first -= static_cast<uint32_t>(startV);
+                                s_rd2dBatches[i] = b;
+                            }
+                        }
+                        s_rd2dBatches.resize(keptBatchCnt);
+                        if (keptBatchCnt > 0u && hasFba)
+                        {
+                            for (size_t i = 0u; i < keptBatchCnt; ++i)
+                                s_rd2dFba[i] = s_rd2dFba[startB + i];
+                            s_rd2dFba.resize(keptBatchCnt);
+                        }
+                        else
+                        {
+                            s_rd2dFba.clear();
+                        }
+                        if (keptBatchCnt > 0u && hasCutSeq)
+                        {
+                            for (size_t i = 0u; i < keptBatchCnt; ++i)
+                                s_rdCutSeqRecs[i] = s_rdCutSeqRecs[startB + i];
+                            s_rdCutSeqRecs.resize(keptBatchCnt);
+                        }
+                        else
+                        {
+                            s_rdCutSeqRecs.clear();
+                        }
+                        s_rdBoundaries.clear();
+                        s_rdLastCopyBIdx = 0xFFFFFFFFu;
+                        s_rdCopyArmed = false;
+                        s_rdBoundaries.push_back({0u, s_qualBounds.back().second});
+                        s_rd2dRtSkipped = 0u;
+                        s_rd2dPointLineSkipped = 0u;
+                        s_rd2dGMin = remGMin;
+                        s_rd2dGMax = remGMax;
                     }
                     else
                     {
@@ -3346,6 +3556,7 @@ void GS::latchHostPresentationFrame()
                             s_rd2dGMin = 0u;
                             s_rd2dGMax = 0u;
                         }
+                        pushSinglePubFrame(t1CutReason, rtSk, plSk, gMin, gMax); // FIX-T91
                     }
                 }
                 else
@@ -3367,12 +3578,25 @@ void GS::latchHostPresentationFrame()
                     s_rd2dPointLineSkipped = 0u;
                     s_rd2dGMin = 0u; // FEAT-RD13
                     s_rd2dGMax = 0u; // FEAT-RD13
+                    pushSinglePubFrame(t1CutReason, rtSk, plSk, gMin, gMax); // FIX-T91
                 }
             }
             uint32_t keptAtFlip = 0u;
             uint32_t droppedAtFlip = 0u;
             if (!skipPublishHold) // FEAT-RD54
+            for (size_t pubIdx = 0u; pubIdx < pubFrameCount; ++pubIdx) // FIX-T91
             {
+                RdPubFrameData &curPf = s_pubFrames[pubIdx];
+                s_pubVerts.swap(curPf.verts);
+                s_pubBatches.swap(curPf.batches);
+                s_pubFba.swap(curPf.fba);
+                s_pubCutSeqRecs.swap(curPf.cutSeqRecs);
+                s_pubKickRecs.swap(curPf.kickRecs);
+                rtSk = curPf.rtSk;
+                plSk = curPf.plSk;
+                gMin = curPf.gMin;
+                gMax = curPf.gMax;
+                t1CutReason = curPf.t1CutReason;
             // FEAT-RD33: pick main pass of THIS frame = (display FBP, XYOFFSET) with most draws
             s_pubSerials.clear();
             s_pubRanges.clear();
@@ -4099,8 +4323,10 @@ void GS::latchHostPresentationFrame()
             s_rd2dDroppedAtFlip += droppedAtFlip;
             static auto s_rdFlipLogT = std::chrono::steady_clock::now();
             const auto flipNow = std::chrono::steady_clock::now();
-            if (std::chrono::duration_cast<std::chrono::milliseconds>(flipNow - s_rdFlipLogT).count() >= 5000)
+            const long long flipElapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(flipNow - s_rdFlipLogT).count();
+            if (flipElapsedMs >= 5000)
             {
+                const double cutWinSec = std::max(0.001, static_cast<double>(flipElapsedMs) / 1000.0); // PROBE-T91
                 s_rdFlipLogT = flipNow;
                 const uint32_t totF = s_rdClassicFrames + s_rdRdFrames;
                 const double fr = totF ? static_cast<double>(totF) : 1.0;
@@ -4128,6 +4354,7 @@ void GS::latchHostPresentationFrame()
                     float cgBbW = 0.0f, cgBbH = 0.0f; // PROBE-CUT2B
                     uint32_t fxMark = 0u; // FIX-FX1
                     uint32_t fxTint = 0u, fxBlur = 0u; // FIX-FX2
+                    uint32_t cutB0 = 0u, cutB1 = 0u, cutB2p = 0u, cutSplitPub = 0u; // PROBE-T91
                     size_t batchesSz = 0u;
                     {
                         std::lock_guard<std::mutex> capLock(s_rd2dCapMutex);
@@ -4156,11 +4383,19 @@ void GS::latchHostPresentationFrame()
                         s_rdRejGapSum = 0ull;
                         s_rdRejGapCnt = 0u;
                         batchesSz = s_rd2dBatches.size();
+                        cutB0 = s_rdCutFlipsB0; s_rdCutFlipsB0 = 0u; // PROBE-T91
+                        cutB1 = s_rdCutFlipsB1; s_rdCutFlipsB1 = 0u; // PROBE-T91
+                        cutB2p = s_rdCutFlipsB2p; s_rdCutFlipsB2p = 0u; // PROBE-T91
+                        cutSplitPub = s_rdCutSplitPubs; s_rdCutSplitPubs = 0u; // PROBE-T91
                     }
-                    ps2xSafeLog("[cut] rej=%u holdRej=%u holdNoClear=%u rejGap min/avg/max=%u/%u/%u ema=%.0f batches=%zu copyB=%u copyRej=%u armedAcc=%u clrIgn=%u cg=%u/%u/%u/%u/%u/%u last{fbp=%u psm=%u sc=%u,%u,%u,%u scWH=%ux%u bb=%.0fx%.0f} fxMark=%u fxClassic=%u fxTint=%u fxBlur=%u fxHeld=%u\n", // FIX-CUT2 // PROBE-CUT2B // FIX-CUT2D // FIX-CUT3 // FIX-FX1 // FIX-FX2 // FIX-FX3
+                    ps2xSafeLog("[cut] rej=%u holdRej=%u holdNoClear=%u rejGap min/avg/max=%u/%u/%u ema=%.0f batches=%zu copyB=%u copyRej=%u armedAcc=%u clrIgn=%u cg=%u/%u/%u/%u/%u/%u last{fbp=%u psm=%u sc=%u,%u,%u,%u scWH=%ux%u bb=%.0fx%.0f} fxMark=%u fxClassic=%u fxTint=%u fxBlur=%u fxHeld=%u b0=%.1f/s b1=%.1f/s b2p=%.1f/s splitPub=%.1f/s\n", // FIX-CUT2 // PROBE-CUT2B // FIX-CUT2D // FIX-CUT3 // FIX-FX1 // FIX-FX2 // FIX-FX3 // PROBE-T91
                                 cutRej, holdRej, holdNoClear, gMin, gAvg, gMax, logEmaSpacing, batchesSz, copyB, copyRej, armedAcc, clrIgn,
                                 cg0, cg1, cg2, cg3, cg4, cg5, cgFbp, cgPsm, cgScX0, cgScX1, cgScY0, cgScY1, cgScW, cgScH, cgBbW, cgBbH,
-                                fxMark, s_rdFxClassic, fxTint, fxBlur, s_rdFxHeld);
+                                fxMark, s_rdFxClassic, fxTint, fxBlur, s_rdFxHeld,
+                                static_cast<double>(cutB0) / cutWinSec,
+                                static_cast<double>(cutB1) / cutWinSec,
+                                static_cast<double>(cutB2p) / cutWinSec,
+                                static_cast<double>(cutSplitPub) / cutWinSec);
                 }
             }
         }
@@ -6441,7 +6676,11 @@ void GS::queueDraw(const GSPrimitiveBatch &batch)
                                     (((ctx.test >> 1u) & 7ull) == 6ull) &&
                                     (((ctx.test >> 4u) & 0xFFull) == 0ull); // FIX-E5c
             const bool noColour = writesNoColour(ctx.test, ctx.frame.fbmsk); // PROBE-PA1c
-            const bool wantClearCheck = rdFrameCutOn() && !prim.tme && addCount > 0u && !isFadeQuad && // FEAT-RD55: O(1) early-out when FRAMECUT=0, TME=1, or count==0 // FIX-E5c
+            // FIX-SAVE2: the save menu draws a dim overlay between the 3D scene and the menu; counting it as a screen clear cut the
+            // frame there and put the menu before the next frame's scene. PS2X_RD_DIMCLEAR=1 restores.
+            static const bool s_rdDimNoClear = []() { const char *e = std::getenv("PS2X_RD_DIMCLEAR"); return !(e && e[0] == '1'); }();
+            const bool isDimOverlay = prim.abe && (ctx.test & 1ull) != 0ull && ((ctx.test >> 1u) & 7ull) == 0ull && ((ctx.test >> 12u) & 3ull) == 1ull;
+            const bool wantClearCheck = rdFrameCutOn() && !prim.tme && addCount > 0u && !isFadeQuad && !(isDimOverlay && s_rdDimNoClear) && // FEAT-RD55: O(1) early-out when FRAMECUT=0, TME=1, or count==0 // FIX-E5c
                                         (!prim.abe || ((b2d.alpha & 0xFFull) == 0x44ull)) &&
                                         ((b2d.frame >> 32) & 0xFFFFFFull) == 0ull &&
                                         !noColour; // FIX-E8b

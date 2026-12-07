@@ -27,6 +27,10 @@ const uint16_t *ExportPageTable(int idx, size_t *entries); // FIX-RD73
 #include <intrin.h>    // FEAT-RD45
 
 extern void ps2xSafeLog(const char *fmt, ...); // FEAT-RD3
+extern bool ps2xRdSceneryStageName(char *out, size_t cap); // PROBE-T93
+extern void ps2xRdVkLogMemStats(); // PROBE-T93
+extern void ps2xRdMemProbeLogProc(); // PROBE-T94
+extern void ps2xRdMemProbeLogVm(); // PROBE-T94
 extern bool ps2xRdActive(); // FEAT-RD49
 extern bool ps2xVkSyncPagesForCpu(uint32_t firstPage, uint32_t lastPage, uint32_t *outBytes = nullptr); // FEAT-RD28
 extern uint32_t ps2xVkTakeExtraSyncedPages(uint16_t *out, uint32_t cap); // FIX-RD76
@@ -74,7 +78,7 @@ namespace
 {
 std::atomic<const uint8_t *> g_rdVram{nullptr}; // FEAT-RD3
 
-constexpr uint32_t kRdRingSize = 65536u; // FEAT-RD5
+constexpr uint32_t kRdRingSize = 1u << 19; // FEAT-RD5 // FIX-GEOHOLE1: states were overwritten before late frames drew
 struct RdSerialSlot                      // FEAT-RD5
 {
     std::atomic<uint32_t> serial{0};
@@ -120,10 +124,26 @@ struct RdContentEntry // FEAT-RD5
     uint32_t w = 0;
     uint32_t h = 0;
     uint32_t psm = 0; // FEAT-RD6
+    uint32_t lastFrame = 0; // FIX-T95
     std::vector<uint8_t> rgba;
 };
 std::mutex g_contentMutex;                                // FEAT-RD5
 std::unordered_map<uint64_t, RdContentEntry> g_contentMap;   // FEAT-RD5
+static const uint64_t g_contentBudgetBytes = []() { // FIX-T95
+    const char *e = std::getenv("PS2X_RD_CONTENT_MB");
+    if (e && *e)
+    {
+        char *end = nullptr;
+        const unsigned long long mb = std::strtoull(e, &end, 10);
+        if (end != e)
+            return mb * 1024ull * 1024ull;
+    }
+    return 256ull * 1024ull * 1024ull;
+}();
+std::atomic<uint64_t> g_contentEraseEpoch{0ull};   // FIX-T95
+std::vector<uint64_t> g_erasedContentIds;          // FIX-T95 (guarded by g_contentMutex)
+bool g_erasedContentOverflow = false;              // FIX-T95 (guarded by g_contentMutex)
+std::atomic<uint64_t> g_contentErasedTotal{0ull};  // FIX-T95
 
 struct RdContentGl // FEAT-RD5
 {
@@ -141,6 +161,60 @@ std::unordered_map<std::string, std::string> g_replaceMap;
 bool g_replaceScanned = false;
 std::unordered_set<uint64_t> g_replaceFailed;
 uint32_t g_rd6Dumped = 0;
+
+// FEAT-T70: region-based HUD sheet replacement (<replace dir>/regions.txt)
+struct Rd6RegionEntry
+{
+    uint32_t w = 0;
+    uint32_t h = 0;
+    uint32_t rows = 0;
+    uint64_t hash = 0;
+    std::string displayFile;
+    std::string fullPath;
+    bool bad = false;
+    bool loggedMatch = false;
+    unsigned int glId = 0u; // FIX-T84
+};
+std::vector<Rd6RegionEntry> g_regionEntries;
+std::unordered_map<uint64_t, std::vector<size_t>> g_regionsBySize;
+std::unordered_map<uint64_t, int> g_regionCidCache;
+std::unordered_set<unsigned int> g_regionSharedGlIds; // FIX-T84
+
+bool isSharedRegionTexture(unsigned int glId) // FIX-T84
+{
+    return glId != 0u && g_regionSharedGlIds.find(glId) != g_regionSharedGlIds.end();
+}
+
+struct RdTexMeta // FEAT-T112
+{
+    uint64_t contentHash = 0;
+    uint32_t w = 0;
+    uint32_t h = 0;
+};
+std::mutex g_texMetaMutex; // FEAT-T112
+std::unordered_map<unsigned int, RdTexMeta> g_texMetaByGlId; // FEAT-T112
+
+void noteGlIdMeta(unsigned int glId, uint64_t cid, uint32_t w, uint32_t h) // FEAT-T112
+{
+    if (glId == 0u)
+        return;
+    std::lock_guard<std::mutex> lk(g_texMetaMutex);
+    g_texMetaByGlId[glId] = RdTexMeta{cid, w, h};
+}
+
+void freeOwnedTexture(unsigned int glId) // FIX-T84
+{
+    if (glId != 0u && !isSharedRegionTexture(glId))
+    {
+        {
+            std::lock_guard<std::mutex> lk(g_texMetaMutex);
+            g_texMetaByGlId.erase(glId);
+        }
+        rdgfx::freeTexture(glId); // RDG1
+    }
+}
+
+uint64_t fnv1a64(const void *data, size_t len, uint64_t seed = 14695981039346656037ull);
 
 // PROBE-E3c: per-texture use tracking & texture dumping configuration
 static const auto s_processStartTime = std::chrono::steady_clock::now();
@@ -276,9 +350,216 @@ void rd6Scan()
             g_replaceMap[key] = de.path().string();
     }
     ps2xSafeLog("[texrep] scanned %u replacement files\n", static_cast<unsigned>(g_replaceMap.size()));
+    const std::filesystem::path regPath = dir / "regions.txt"; // FEAT-T70
+    if (std::filesystem::is_regular_file(regPath, ec))
+    {
+        if (FILE *f = std::fopen(regPath.string().c_str(), "r"))
+        {
+            char lineBuf[1024];
+            uint32_t lineNo = 0u;
+            while (std::fgets(lineBuf, sizeof(lineBuf), f))
+            {
+                ++lineNo;
+                if (char *hashPos = std::strchr(lineBuf, '#'))
+                    *hashPos = '\0';
+                const char *p = lineBuf;
+                while (*p && std::isspace(static_cast<unsigned char>(*p)))
+                    ++p;
+                if (*p == '\0')
+                    continue;
+
+                char *endPtr = nullptr;
+                const unsigned long w = std::strtoul(p, &endPtr, 10);
+                if (endPtr == p) { ps2xSafeLog("[texrep] regions.txt:%u: invalid width\n", lineNo); continue; }
+                p = endPtr;
+                const unsigned long h = std::strtoul(p, &endPtr, 10);
+                if (endPtr == p) { ps2xSafeLog("[texrep] regions.txt:%u: invalid height\n", lineNo); continue; }
+                p = endPtr;
+                const unsigned long rows = std::strtoul(p, &endPtr, 10);
+                if (endPtr == p) { ps2xSafeLog("[texrep] regions.txt:%u: invalid rows\n", lineNo); continue; }
+                p = endPtr;
+                while (*p && std::isspace(static_cast<unsigned char>(*p)))
+                    ++p;
+                const unsigned long long regHash = std::strtoull(p, &endPtr, 16);
+                if (endPtr == p) { ps2xSafeLog("[texrep] regions.txt:%u: invalid hash\n", lineNo); continue; }
+                p = endPtr;
+                while (*p && std::isspace(static_cast<unsigned char>(*p)))
+                    ++p;
+                std::string fileStr(p);
+                while (!fileStr.empty() && std::isspace(static_cast<unsigned char>(fileStr.back())))
+                    fileStr.pop_back();
+
+                if (w == 0ul || h == 0ul || rows == 0ul || rows > h || fileStr.empty())
+                {
+                    ps2xSafeLog("[texrep] regions.txt:%u: invalid entry\n", lineNo);
+                    continue;
+                }
+
+                Rd6RegionEntry entry;
+                entry.w = static_cast<uint32_t>(w);
+                entry.h = static_cast<uint32_t>(h);
+                entry.rows = static_cast<uint32_t>(rows);
+                entry.hash = static_cast<uint64_t>(regHash);
+                entry.displayFile = fileStr;
+                const std::filesystem::path fp(fileStr);
+                entry.fullPath = fp.is_relative() ? (dir / fp).string() : fp.string();
+
+                const size_t idx = g_regionEntries.size();
+                g_regionEntries.push_back(std::move(entry));
+                const uint64_t sizeKey = (static_cast<uint64_t>(w) << 32u) | static_cast<uint64_t>(h);
+                g_regionsBySize[sizeKey].push_back(idx);
+            }
+            std::fclose(f);
+            if (!g_regionEntries.empty())
+                ps2xSafeLog("[texrep] loaded %u region entries from regions.txt\n", static_cast<unsigned>(g_regionEntries.size()));
+        }
+    }
 }
 
-unsigned int rd6Upload(uint64_t cid, uint32_t w, uint32_t h, uint32_t psm, const std::vector<uint8_t> &rgba)
+unsigned int rd6TryRegionReplace(uint64_t cid, uint32_t w, uint32_t h, const std::vector<uint8_t> &rgba) // FEAT-T70
+{
+    if (g_regionsBySize.empty())
+        return 0u;
+    const uint64_t sizeKey = (static_cast<uint64_t>(w) << 32u) | static_cast<uint64_t>(h);
+    const auto sit = g_regionsBySize.find(sizeKey);
+    if (sit == g_regionsBySize.end())
+        return 0u;
+
+    int matchIdx = -2;
+    auto cit = g_regionCidCache.find(cid);
+    if (cit != g_regionCidCache.end())
+    {
+        matchIdx = cit->second;
+        if (matchIdx < 0)
+            return 0u;
+    }
+    else
+    {
+        matchIdx = -1;
+        uint32_t cachedRows = 0u;
+        uint64_t cachedHash = 0ull;
+        for (const size_t idx : sit->second)
+        {
+            const Rd6RegionEntry &entry = g_regionEntries[idx];
+            if (entry.bad)
+                continue;
+            const size_t regionBytes = static_cast<size_t>(w) * static_cast<size_t>(entry.rows) * 4u;
+            if (rgba.size() < regionBytes)
+                continue;
+            if (cachedRows != entry.rows)
+            {
+                cachedRows = entry.rows;
+                cachedHash = fnv1a64(rgba.data(), regionBytes);
+            }
+            if (cachedHash == entry.hash)
+            {
+                matchIdx = static_cast<int>(idx);
+                break;
+            }
+        }
+        if (g_regionCidCache.size() > 65536u)
+            g_regionCidCache.clear();
+        g_regionCidCache.emplace(cid, matchIdx);
+        if (matchIdx < 0)
+            return 0u;
+    }
+
+    Rd6RegionEntry &entry = g_regionEntries[static_cast<size_t>(matchIdx)];
+    if (entry.bad)
+        return 0u;
+    if (entry.glId != 0u) // FIX-T84
+    {
+        ++g_replacedSinceLog;
+        return entry.glId;
+    }
+
+    Image img = LoadImage(entry.fullPath.c_str());
+    if (img.data == nullptr || img.width <= 0 || img.height <= 0)
+    {
+        if (img.data != nullptr)
+            UnloadImage(img);
+        entry.bad = true;
+        ps2xSafeLog("[texrep] region %s: failed to load %s\n", entry.displayFile.c_str(), entry.fullPath.c_str());
+        return 0u;
+    }
+
+    const uint32_t iw = static_cast<uint32_t>(img.width);
+    const uint32_t ih = static_cast<uint32_t>(img.height);
+    const uint32_t s = (w > 0u) ? (iw / w) : 0u;
+    if (s == 0u || (iw % w) != 0u || ih != entry.rows * s)
+    {
+        UnloadImage(img);
+        entry.bad = true;
+        ps2xSafeLog("[texrep] region %s: wrong size %ux%u (expected %ux%u * scale)\n",
+                    entry.displayFile.c_str(), iw, ih, w, entry.rows);
+        return 0u;
+    }
+
+    ImageFormat(&img, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8);
+    const auto *srcPng = static_cast<const uint8_t *>(img.data);
+    const uint32_t outW = w * s;
+    const uint32_t outH = h * s;
+    std::vector<uint8_t> out(static_cast<size_t>(outW) * static_cast<size_t>(outH) * 4u);
+
+    const size_t topPixels = static_cast<size_t>(outW) * static_cast<size_t>(entry.rows * s);
+    for (size_t i = 0; i < topPixels; ++i)
+    {
+        out[i * 4u + 0u] = srcPng[i * 4u + 0u];
+        out[i * 4u + 1u] = srcPng[i * 4u + 1u];
+        out[i * 4u + 2u] = srcPng[i * 4u + 2u];
+        out[i * 4u + 3u] = static_cast<uint8_t>((static_cast<uint32_t>(srcPng[i * 4u + 3u]) + 1u) / 2u);
+    }
+
+    for (uint32_t oy = entry.rows * s; oy < outH; ++oy)
+    {
+        const uint32_t sy = oy / s;
+        const uint8_t *srcRow = rgba.data() + static_cast<size_t>(sy) * w * 4u;
+        uint8_t *dstRow = out.data() + static_cast<size_t>(oy) * outW * 4u;
+        if (s == 1u)
+        {
+            std::memcpy(dstRow, srcRow, static_cast<size_t>(w) * 4u);
+        }
+        else
+        {
+            for (uint32_t sx = 0; sx < w; ++sx)
+            {
+                const uint8_t *sp = srcRow + static_cast<size_t>(sx) * 4u;
+                for (uint32_t k = 0; k < s; ++k)
+                {
+                    uint8_t *dp = dstRow + (static_cast<size_t>(sx) * s + k) * 4u;
+                    dp[0] = sp[0];
+                    dp[1] = sp[1];
+                    dp[2] = sp[2];
+                    dp[3] = sp[3];
+                }
+            }
+        }
+    }
+
+    UnloadImage(img);
+
+    const unsigned int glId = rdgfx::createTextureRGBA8(out.data(), static_cast<int>(outW), static_cast<int>(outH));
+    if (glId == 0u) // FIX-T84
+    {
+        entry.bad = true;
+        return 0u;
+    }
+    rdgfx::generateMipmaps(glId, static_cast<int>(outW), static_cast<int>(outH));
+    rdgfx::setTextureFilter(glId, true, rdgfx::TextureFilter::MipLinear);
+    rdgfx::setTextureFilter(glId, false, rdgfx::TextureFilter::Linear);
+    entry.glId = glId; // FIX-T84
+    g_regionSharedGlIds.insert(glId); // FIX-T84
+    if (!entry.loggedMatch)
+    {
+        entry.loggedMatch = true;
+        ps2xSafeLog("[texrep] region match %s %ux%u scale=%u\n", entry.displayFile.c_str(), w, h, s);
+        ps2xSafeLog("[texrep] region texture built %s %ux%u\n", entry.displayFile.c_str(), outW, outH); // FIX-T84
+    }
+    ++g_replacedSinceLog;
+    return glId;
+}
+
+unsigned int rd6Upload(uint64_t cid, uint32_t w, uint32_t h, uint32_t psm, const std::vector<uint8_t> &rgba, bool allowDump = true)
 {
     static const bool s_dump = []() {
         const char *e = std::getenv("PS2X_RD_TEXDUMP");
@@ -290,7 +571,7 @@ unsigned int rd6Upload(uint64_t cid, uint32_t w, uint32_t h, uint32_t psm, const
     const auto now = std::chrono::steady_clock::now(); // PROBE-E3c
     const uint64_t elapsedMs = static_cast<uint64_t>( // PROBE-E3c
         std::chrono::duration_cast<std::chrono::milliseconds>(now - s_processStartTime).count()); // PROBE-E3c
-    if (s_dump) // PROBE-E3c
+    if (s_dump && allowDump) // PROBE-E3c / FEAT-T70
     {
         if (elapsedMs < s_texdumpAfterMs) // PROBE-E3c
         {
@@ -344,6 +625,7 @@ unsigned int rd6Upload(uint64_t cid, uint32_t w, uint32_t h, uint32_t psm, const
             ps2xSafeLog("[texrep] %s <- %s (%dx%d)\n", idStr, rit->second.c_str(), img.width, img.height);
             UnloadImage(img);
             ++g_replacedSinceLog;
+            noteGlIdMeta(glId, cid, w, h); // FEAT-T112
             return glId;
         }
         if (img.data != nullptr)
@@ -351,7 +633,14 @@ unsigned int rd6Upload(uint64_t cid, uint32_t w, uint32_t h, uint32_t psm, const
         g_replaceFailed.insert(cid);
         ps2xSafeLog("[texrep] %s: failed to load %s, using decoded texture\n", idStr, rit->second.c_str());
     }
-    return rdgfx::createTextureRGBA8(rgba.data(), static_cast<int>(w), static_cast<int>(h)); // RDG1
+    if (const unsigned int regGlId = rd6TryRegionReplace(cid, w, h, rgba); regGlId != 0u) // FEAT-T70
+    {
+        noteGlIdMeta(regGlId, cid, w, h); // FEAT-T112
+        return regGlId;
+    }
+    const unsigned int glId = rdgfx::createTextureRGBA8(rgba.data(), static_cast<int>(w), static_cast<int>(h)); // RDG1
+    noteGlIdMeta(glId, cid, w, h); // FEAT-T112
+    return glId;
 }
 
 struct RdTexKey // FEAT-RD3
@@ -361,7 +650,7 @@ struct RdTexKey // FEAT-RD3
     bool operator==(const RdTexKey &o) const = default;
 };
 
-uint64_t fnv1a64(const void *data, size_t len, uint64_t seed = 14695981039346656037ull) // FEAT-RD3
+uint64_t fnv1a64(const void *data, size_t len, uint64_t seed) // FEAT-RD3
 {
     const auto *p = static_cast<const uint8_t *>(data);
     uint64_t h = seed;
@@ -416,7 +705,7 @@ uint32_t g_notedClutSinceLog = 0;                                         // FEA
 uint32_t g_fallbackClutSinceLog = 0;                                      // FEAT-RD3c
 
 std::unordered_map<RdTexKey, RdTexEntry, RdTexKeyHash> g_texCache; // FEAT-RD3
-uint32_t g_texFrame = 1;                                           // FEAT-RD3
+std::atomic<uint32_t> g_texFrame{1u};                              // FEAT-RD3 / FIX-T95
 uint32_t g_decodesSinceLog = 0;                                    // FEAT-RD3
 uint32_t g_unsupportedSinceLog = 0;                                // FEAT-RD3
 auto g_lastTexLog = std::chrono::steady_clock::now();              // FEAT-RD3
@@ -1320,18 +1609,92 @@ void ps2xRdSetVram(const uint8_t *vram) // FEAT-RD3
     g_rdVram.store(vram, std::memory_order_release);
 }
 
+static inline bool probeMemLogOn() // PROBE-T93
+{
+    static const bool s_on = []() {
+        const char *e = std::getenv("PS2X_MEM_LOG");
+        return e && e[0] == '1';
+    }();
+    return s_on;
+}
+
+static void probeLogMemBlock() // PROBE-T93 / PROBE-T94
+{
+    ps2xRdMemProbeLogProc(); // PROBE-T94
+
+    const size_t tcCnt = g_texCache.size();
+    const size_t tcBytes = tcCnt * (sizeof(RdTexKey) + sizeof(RdTexEntry) + 32u) +
+                           g_texCache.bucket_count() * sizeof(void *);
+    const size_t gcCnt = g_glByContentId.size();
+    const size_t gcBytes = gcCnt * (sizeof(uint64_t) + sizeof(RdContentGl) + 32u) +
+                           g_glByContentId.bucket_count() * sizeof(void *);
+    size_t tuCnt = 0u, tuBytes = 0u;
+    {
+        std::lock_guard<std::mutex> lk(s_texUseMutex);
+        tuCnt = s_texUses.size();
+        tuBytes = tuCnt * (sizeof(uint64_t) + sizeof(RdTexUseEntry) + 32u) +
+                  s_texUses.bucket_count() * sizeof(void *);
+    }
+    size_t cmCnt = 0u, cmBytes = 0u;
+    {
+        std::lock_guard<std::mutex> lk(g_contentMutex);
+        cmCnt = g_contentMap.size();
+        cmBytes = cmCnt * (sizeof(uint64_t) + sizeof(RdContentEntry) + 32u) +
+                  g_contentMap.bucket_count() * sizeof(void *);
+        for (const auto &kv : g_contentMap)
+            cmBytes += kv.second.rgba.capacity();
+    }
+    size_t cnCnt = 0u, cnBytes = 0u;
+    {
+        std::lock_guard<std::mutex> lk(g_clutMutex);
+        cnCnt = g_clutNotes.size();
+        cnBytes = cnCnt * (sizeof(RdClutKey) + sizeof(RdClutNote) + 32u) +
+                  g_clutNotes.bucket_count() * sizeof(void *);
+    }
+    size_t otherCnt = g_replaceMap.size() + g_replaceFailed.size() + g_regionEntries.size() +
+                      g_regionsBySize.size() + g_regionCidCache.size() + g_regionSharedGlIds.size();
+    size_t otherBytes = g_replaceMap.size() * (sizeof(std::string) * 2u + 32u) +
+                        g_replaceFailed.size() * (sizeof(uint64_t) + 24u) +
+                        g_regionEntries.capacity() * sizeof(Rd6RegionEntry) +
+                        g_regionsBySize.size() * (sizeof(uint64_t) + sizeof(std::vector<size_t>) + 32u) +
+                        g_regionCidCache.size() * (sizeof(uint64_t) + sizeof(int) + 32u) +
+                        g_regionSharedGlIds.size() * (sizeof(unsigned int) + 24u);
+    for (const auto &kv : g_replaceMap)
+        otherBytes += kv.first.capacity() + kv.second.capacity();
+    for (const auto &re : g_regionEntries)
+        otherBytes += re.displayFile.capacity() + re.fullPath.capacity();
+    for (const auto &kv : g_regionsBySize)
+        otherBytes += kv.second.capacity() * sizeof(size_t);
+
+    ps2xSafeLog("[mem] tex: texCache=%zu(%.1fKB) glCid=%zu(%.1fKB) texUses=%zu(%.1fKB) contentMap=%zu(%.1fMB) erased=%llu clutNotes=%zu(%.1fKB) other=%zu(%.1fKB)\n",
+                tcCnt, static_cast<double>(tcBytes) / 1024.0,
+                gcCnt, static_cast<double>(gcBytes) / 1024.0,
+                tuCnt, static_cast<double>(tuBytes) / 1024.0,
+                cmCnt, static_cast<double>(cmBytes) / (1024.0 * 1024.0),
+                static_cast<unsigned long long>(g_contentErasedTotal.load(std::memory_order_relaxed)),
+                cnCnt, static_cast<double>(cnBytes) / 1024.0,
+                otherCnt, static_cast<double>(otherBytes) / 1024.0);
+
+    char stageBuf[128]{};
+    if (ps2xRdSceneryStageName(stageBuf, sizeof(stageBuf)))
+        ps2xSafeLog("[mem] stage=%s\n", stageBuf);
+
+    ps2xRdVkLogMemStats();
+
+    ps2xRdMemProbeLogVm(); // PROBE-T94
+}
+
 void ps2xRdTexTickFrame() // FEAT-RD3
 {
-    ++g_texFrame;
+    const uint32_t curFrame = g_texFrame.fetch_add(1u, std::memory_order_relaxed) + 1u;
     ++g_texFramesSinceLog; // FEAT-RD5
-    if ((g_texFrame & 15u) == 0u) // PERF-EX5: amortise full-cache eviction scan (600-frame threshold unchanged)
+    if ((curFrame & 15u) == 0u) // PERF-EX5: amortise full-cache eviction scan (600-frame threshold unchanged)
     {
         for (auto it = g_texCache.begin(); it != g_texCache.end();)
         {
-            if ((g_texFrame - it->second.lastFrame) >= 600u)
+            if ((curFrame - it->second.lastFrame) >= 600u)
             {
-                if (it->second.glId != 0u)
-                    rdgfx::freeTexture(it->second.glId); // RDG1
+                freeOwnedTexture(it->second.glId); // FIX-T84
                 it = g_texCache.erase(it);
             }
             else
@@ -1341,15 +1704,76 @@ void ps2xRdTexTickFrame() // FEAT-RD3
         }
         for (auto it = g_glByContentId.begin(); it != g_glByContentId.end();) // FEAT-RD5
         {
-            if ((g_texFrame - it->second.lastFrame) >= 600u)
+            if ((curFrame - it->second.lastFrame) >= 600u)
             {
-                if (it->second.glId != 0u)
-                    rdgfx::freeTexture(it->second.glId); // RDG1
+                freeOwnedTexture(it->second.glId); // FIX-T84
                 it = g_glByContentId.erase(it);
             }
             else
             {
                 ++it;
+            }
+        }
+        if (g_contentBudgetBytes > 0ull) // FIX-T95
+        {
+            std::vector<uint64_t> erasedNow;
+            {
+                std::lock_guard<std::mutex> lk(g_contentMutex);
+                for (const auto &gkv : g_glByContentId)
+                {
+                    auto cit = g_contentMap.find(gkv.first);
+                    if (cit != g_contentMap.end() && static_cast<int32_t>(gkv.second.lastFrame - cit->second.lastFrame) > 0)
+                        cit->second.lastFrame = gkv.second.lastFrame;
+                }
+                uint64_t totalRgbaBytes = 0ull;
+                for (const auto &kv : g_contentMap)
+                    totalRgbaBytes += static_cast<uint64_t>(kv.second.rgba.capacity());
+                if (totalRgbaBytes > g_contentBudgetBytes)
+                {
+                    struct EvictCand { uint64_t cid; uint32_t lastFrame; uint64_t bytes; };
+                    std::vector<EvictCand> cands;
+                    for (const auto &kv : g_contentMap)
+                    {
+                        if ((curFrame - kv.second.lastFrame) >= 600u)
+                            cands.push_back(EvictCand{kv.first, kv.second.lastFrame, static_cast<uint64_t>(kv.second.rgba.capacity())});
+                    }
+                    std::sort(cands.begin(), cands.end(), [](const EvictCand &a, const EvictCand &b) {
+                        return static_cast<int32_t>(a.lastFrame - b.lastFrame) < 0;
+                    });
+                    for (const EvictCand &c : cands)
+                    {
+                        if (totalRgbaBytes <= g_contentBudgetBytes)
+                            break;
+                        g_contentMap.erase(c.cid);
+                        totalRgbaBytes = (totalRgbaBytes > c.bytes) ? (totalRgbaBytes - c.bytes) : 0ull;
+                        erasedNow.push_back(c.cid);
+                    }
+                    if (!erasedNow.empty())
+                    {
+                        if (g_erasedContentIds.size() + erasedNow.size() > 65536u)
+                        {
+                            g_erasedContentIds.clear();
+                            g_erasedContentOverflow = true;
+                        }
+                        else
+                        {
+                            g_erasedContentIds.insert(g_erasedContentIds.end(), erasedNow.begin(), erasedNow.end());
+                        }
+                        g_contentErasedTotal.fetch_add(erasedNow.size(), std::memory_order_relaxed);
+                        g_contentEraseEpoch.fetch_add(1ull, std::memory_order_release);
+                    }
+                }
+            }
+            for (const uint64_t cid : erasedNow)
+            {
+                g_regionCidCache.erase(cid);
+                g_replaceFailed.erase(cid);
+                auto git = g_glByContentId.find(cid);
+                if (git != g_glByContentId.end())
+                {
+                    freeOwnedTexture(git->second.glId);
+                    g_glByContentId.erase(git);
+                }
             }
         }
     }
@@ -1384,6 +1808,8 @@ void ps2xRdTexTickFrame() // FEAT-RD3
         g_decodesSinceLog = 0;
         g_unsupportedSinceLog = 0;
         g_lastTexLog = now;
+        if (probeMemLogOn()) // PROBE-T93
+            probeLogMemBlock(); // PROBE-T94
         if (g_probeBt1) // PROBE-BT1
         {
             ps2xSafeLog("[rdbt] 5s counts: note=%u fallback=%u reuse=%u changed=%u\n",
@@ -1419,7 +1845,7 @@ void ps2xRdTexTickFrame() // FEAT-RD3
     if (g_probeRtt0b) // PROBE-RTT0B
     {
         static uint32_t s_rtt0bBlocks = 0u;
-        static uint32_t s_lastRtt0bFrame = g_texFrame;
+        static uint32_t s_lastRtt0bFrame = g_texFrame.load(std::memory_order_relaxed);
         static auto s_lastRtt0bLog = std::chrono::steady_clock::now();
         if (s_rtt0bBlocks < 4u &&
             std::chrono::duration_cast<std::chrono::milliseconds>(now - s_lastRtt0bLog).count() >= 1000)
@@ -1432,8 +1858,9 @@ void ps2xRdTexTickFrame() // FEAT-RD3
                 std::lock_guard<std::mutex> lk(g_rtt0bMutex);
                 snap.swap(g_rtt0bMap);
             }
-            const uint32_t frames = g_texFrame - s_lastRtt0bFrame;
-            s_lastRtt0bFrame = g_texFrame;
+            const uint32_t rttCurFrame = g_texFrame.load(std::memory_order_relaxed);
+            const uint32_t frames = rttCurFrame - s_lastRtt0bFrame;
+            s_lastRtt0bFrame = rttCurFrame;
             if (flagOn)
             {
                 ++s_rtt0bBlocks;
@@ -1518,6 +1945,7 @@ unsigned int ps2xRdGetTexture(uint64_t tex0, uint64_t texa) // FEAT-RD3
             curClutHash = nit->second.clutHash;
     }
 
+    const uint32_t curFrame = g_texFrame.load(std::memory_order_relaxed);
     auto it = g_texCache.find(key);
     if (it != g_texCache.end() && it->second.clutHash == curClutHash) // FEAT-RD3c
     {
@@ -1539,15 +1967,15 @@ unsigned int ps2xRdGetTexture(uint64_t tex0, uint64_t texa) // FEAT-RD3
             bt1Report("reuse", g_bt1CntReuse, false, tex0, tex0Key, psm, info.w, info.h, tbp0, cbp, cpsm,
                       idx, info.clutNoted, curClutHash, info.clutAllZero, 0u, pageSum, true);
         };
-        if (it->second.lastFrame == g_texFrame)
+        if (it->second.lastFrame == curFrame)
         {
             bt1Reuse(); // PROBE-BT1
             noteTexUse(it->second.contentHash, tex0); // PROBE-E3c
             return it->second.glId;
         }
-        if (!s_checkEveryFrame && (g_texFrame - it->second.lastCheckFrame) < 30u)
+        if (!s_checkEveryFrame && (curFrame - it->second.lastCheckFrame) < 30u)
         {
-            it->second.lastFrame = g_texFrame;
+            it->second.lastFrame = curFrame;
             bt1Reuse(); // PROBE-BT1
             noteTexUse(it->second.contentHash, tex0); // PROBE-E3c
             return it->second.glId;
@@ -1728,13 +2156,12 @@ unsigned int ps2xRdGetTexture(uint64_t tex0, uint64_t texa) // FEAT-RD3
 
     if (it != g_texCache.end())
     {
-        it->second.lastFrame = g_texFrame;
-        it->second.lastCheckFrame = g_texFrame;
+        it->second.lastFrame = curFrame;
+        it->second.lastCheckFrame = curFrame;
         if (it->second.contentHash != hash)
         {
-            if (it->second.glId != 0u)
-                rdgfx::freeTexture(it->second.glId); // RDG1
-            it->second.glId = rdgfx::createTextureRGBA8(s_rgba.data(), static_cast<int>(w), static_cast<int>(h)); // RDG1
+            freeOwnedTexture(it->second.glId); // FIX-T84
+            it->second.glId = rd6Upload(hash, w, h, psm, s_rgba, false); // FEAT-T70
             it->second.contentHash = hash;
         }
         it->second.clutHash = curClutHash; // FEAT-RD3c
@@ -1749,8 +2176,8 @@ unsigned int ps2xRdGetTexture(uint64_t tex0, uint64_t texa) // FEAT-RD3
         return it->second.glId;
     }
 
-    const unsigned int glId = rdgfx::createTextureRGBA8(s_rgba.data(), static_cast<int>(w), static_cast<int>(h)); // RDG1
-    g_texCache.emplace(key, RdTexEntry{glId, hash, g_texFrame, g_texFrame, curClutHash}); // FEAT-RD3c
+    const unsigned int glId = rd6Upload(hash, w, h, psm, s_rgba, false); // FEAT-T70
+    g_texCache.emplace(key, RdTexEntry{glId, hash, curFrame, curFrame, curClutHash}); // FEAT-RD3c
     if (g_probeBt1 && w >= 16u && h >= 16u) // PROBE-BT1
     {
         std::lock_guard<std::mutex> lk(g_bt1Mutex);
@@ -1882,6 +2309,76 @@ void ps2xRdNoteDraw(uint32_t serial, uint64_t tex0, uint64_t texa, const uint8_t
     static thread_local uint64_t t_lastContentId = 0ull;
     if (syncedFromGpu) // FEAT-RD28
         t_lastContentId = 0ull;
+
+    static std::unordered_map<uint64_t, uint64_t> s_keyToContent; // GS thread only (moved up for FIX-T95)
+    static std::unordered_map<uint64_t, uint64_t> s_rawToContent; // GS thread only (moved up for FIX-T95)
+    static std::unordered_map<uint64_t, uint32_t> s_gsLastRefresh; // FIX-T95: GS thread only
+    static uint64_t s_seenEraseEpoch = 0ull; // FIX-T95
+    if (g_contentEraseEpoch.load(std::memory_order_acquire) != s_seenEraseEpoch)
+    {
+        std::vector<uint64_t> erasedLocal;
+        bool overflow = false;
+        {
+            std::lock_guard<std::mutex> lk(g_contentMutex);
+            s_seenEraseEpoch = g_contentEraseEpoch.load(std::memory_order_relaxed);
+            overflow = g_erasedContentOverflow;
+            g_erasedContentOverflow = false;
+            erasedLocal.swap(g_erasedContentIds);
+        }
+        if (overflow)
+        {
+            t_lastContentId = 0ull;
+            for (uint32_t s = 0u; s < kFastSets; ++s)
+            {
+                g_fastCache[s][0].valid = false;
+                g_fastCache[s][1].valid = false;
+            }
+            s_keyToContent.clear();
+            s_rawToContent.clear();
+            s_gsLastRefresh.clear();
+        }
+        else if (!erasedLocal.empty())
+        {
+            std::unordered_set<uint64_t> erasedSet(erasedLocal.begin(), erasedLocal.end());
+            if (erasedSet.count(t_lastContentId))
+                t_lastContentId = 0ull;
+            for (uint32_t s = 0u; s < kFastSets; ++s)
+            {
+                for (uint32_t way = 0u; way < 2u; ++way)
+                {
+                    if (g_fastCache[s][way].valid && erasedSet.count(g_fastCache[s][way].contentId))
+                        g_fastCache[s][way].valid = false;
+                }
+            }
+            for (auto itk = s_keyToContent.begin(); itk != s_keyToContent.end();)
+                itk = erasedSet.count(itk->second) ? s_keyToContent.erase(itk) : std::next(itk);
+            for (auto itr = s_rawToContent.begin(); itr != s_rawToContent.end();)
+                itr = erasedSet.count(itr->second) ? s_rawToContent.erase(itr) : std::next(itr);
+            for (const uint64_t cid : erasedLocal)
+                s_gsLastRefresh.erase(cid);
+        }
+    }
+    auto noteGsCidUse = [&](uint64_t cid) -> bool { // FIX-T95
+        const uint32_t curFrame = g_texFrame.load(std::memory_order_relaxed);
+        auto rit = s_gsLastRefresh.find(cid);
+        if (rit != s_gsLastRefresh.end() && (curFrame - rit->second) < 32u)
+            return true;
+        {
+            std::lock_guard<std::mutex> lk(g_contentMutex);
+            auto cit = g_contentMap.find(cid);
+            if (cit == g_contentMap.end())
+            {
+                s_gsLastRefresh.erase(cid);
+                return false;
+            }
+            cit->second.lastFrame = curFrame;
+        }
+        if (s_gsLastRefresh.size() > 65536u)
+            s_gsLastRefresh.clear();
+        s_gsLastRefresh[cid] = curFrame;
+        return true;
+    };
+
     const uint32_t fastIdx = static_cast<uint32_t>(((tex0Key * 0x9E3779B97F4A7C15ull) ^ (texa * 0xC2B2AE3D27D4EB4Full)) >> 53) & (kFastSets - 1u); // FEAT-RD5c / FEAT-RD45
     {
         RdpSubScope subFast(1); // FEAT-RD45: fast cache lookup
@@ -1914,12 +2411,19 @@ void ps2xRdNoteDraw(uint32_t serial, uint64_t tex0, uint64_t texa, const uint8_t
                     }
                     if (pageOk)
                     {
-                        g_rdNoteCalls.fetch_add(1u, std::memory_order_relaxed);
-                        g_rdFastHits.fetch_add(1u, std::memory_order_relaxed);
-                        if (g_probeBt1 && w >= 16u && h >= 16u) // PROBE-BT1
-                            bt1ReportReuseCid(fe.contentId, tex0, tex0Key, psm, tbp0, tbw, cbp, cpsm, indexed, serial);
-                        writeSerialRing(serial, fe.contentId);
-                        return;
+                        if (!noteGsCidUse(fe.contentId))
+                        {
+                            fe.valid = false;
+                        }
+                        else
+                        {
+                            g_rdNoteCalls.fetch_add(1u, std::memory_order_relaxed);
+                            g_rdFastHits.fetch_add(1u, std::memory_order_relaxed);
+                            if (g_probeBt1 && w >= 16u && h >= 16u) // PROBE-BT1
+                                bt1ReportReuseCid(fe.contentId, tex0, tex0Key, psm, tbp0, tbw, cbp, cpsm, indexed, serial);
+                            writeSerialRing(serial, fe.contentId);
+                            return;
+                        }
                     }
                 }
             }
@@ -1927,16 +2431,19 @@ void ps2xRdNoteDraw(uint32_t serial, uint64_t tex0, uint64_t texa, const uint8_t
     }
     if (serial == t_lastSerial && tex0Key == t_lastTex0Key && texa == t_lastTexa && t_lastContentId != 0ull)
     {
-        if (g_probeBt1 && w >= 16u && h >= 16u) // PROBE-BT1
-            bt1ReportReuseCid(t_lastContentId, tex0, tex0Key, psm, tbp0, tbw, cbp, cpsm, indexed, serial);
-        writeSerialRing(serial, t_lastContentId);
-        return;
+        if (noteGsCidUse(t_lastContentId))
+        {
+            if (g_probeBt1 && w >= 16u && h >= 16u) // PROBE-BT1
+                bt1ReportReuseCid(t_lastContentId, tex0, tex0Key, psm, tbp0, tbw, cbp, cpsm, indexed, serial);
+            writeSerialRing(serial, t_lastContentId);
+            return;
+        }
+        t_lastContentId = 0ull;
     }
 
     g_rdNoteCalls.fetch_add(1u, std::memory_order_relaxed); // FEAT-RD5b
 
     // FEAT-RD5b: cheap key from VRAM page write generations + CLUT hash; full decode only when unseen.
-    static std::unordered_map<uint64_t, uint64_t> s_keyToContent; // GS thread only
     uint64_t quickKey = 0ull;
     {
         RdpSubScope subQk(3); // FEAT-RD45: quick key
@@ -1955,19 +2462,22 @@ void ps2xRdNoteDraw(uint32_t serial, uint64_t tex0, uint64_t texa, const uint8_t
         auto itKey = s_keyToContent.find(quickKey);
         if (itKey != s_keyToContent.end())
         {
-            t_lastSerial = serial;
-            t_lastTex0Key = tex0Key;
-            t_lastTexa = texa;
-            t_lastContentId = itKey->second;
-            storeFast(fastIdx, tex0Key, texa, itKey->second, fpFirst, fpLast, fpCp, indexed, vramClut, curClutHash); // FEAT-RD5c / FEAT-RD45 / FIX-RD77
-            if (g_probeBt1 && w >= 16u && h >= 16u) // PROBE-BT1
-                bt1ReportReuseCid(itKey->second, tex0, tex0Key, psm, tbp0, tbw, cbp, cpsm, indexed, serial);
-            writeSerialRing(serial, itKey->second);
-            return;
+            if (noteGsCidUse(itKey->second))
+            {
+                t_lastSerial = serial;
+                t_lastTex0Key = tex0Key;
+                t_lastTexa = texa;
+                t_lastContentId = itKey->second;
+                storeFast(fastIdx, tex0Key, texa, itKey->second, fpFirst, fpLast, fpCp, indexed, vramClut, curClutHash); // FEAT-RD5c / FEAT-RD45 / FIX-RD77
+                if (g_probeBt1 && w >= 16u && h >= 16u) // PROBE-BT1
+                    bt1ReportReuseCid(itKey->second, tex0, tex0Key, psm, tbp0, tbw, cbp, cpsm, indexed, serial);
+                writeSerialRing(serial, itKey->second);
+                return;
+            }
+            s_keyToContent.erase(itKey);
         }
     }
     // FEAT-RD5d: raw VRAM CRC key (no per-texel reads); falls through to full decode only if unseen.
-    static std::unordered_map<uint64_t, uint64_t> s_rawToContent; // GS thread only
     uint64_t rawKey = 0ull;
     {
         RdpSubScope subCrc(4); // FEAT-RD45: raw VRAM CRC
@@ -2024,19 +2534,23 @@ void ps2xRdNoteDraw(uint32_t serial, uint64_t tex0, uint64_t texa, const uint8_t
         auto itRaw = s_rawToContent.find(rawKey);
         if (itRaw != s_rawToContent.end())
         {
-            g_rdRawHits.fetch_add(1u, std::memory_order_relaxed);
-            if (s_keyToContent.size() > 200000u)
-                s_keyToContent.clear();
-            s_keyToContent[quickKey] = itRaw->second;
-            t_lastSerial = serial;
-            t_lastTex0Key = tex0Key;
-            t_lastTexa = texa;
-            t_lastContentId = itRaw->second;
-            storeFast(fastIdx, tex0Key, texa, itRaw->second, fpFirst, fpLast, fpCp, indexed, vramClut, curClutHash); // FEAT-RD45 / FIX-RD77
-            if (g_probeBt1 && w >= 16u && h >= 16u) // PROBE-BT1
-                bt1ReportReuseCid(itRaw->second, tex0, tex0Key, psm, tbp0, tbw, cbp, cpsm, indexed, serial);
-            writeSerialRing(serial, itRaw->second);
-            return;
+            if (noteGsCidUse(itRaw->second))
+            {
+                g_rdRawHits.fetch_add(1u, std::memory_order_relaxed);
+                if (s_keyToContent.size() > 200000u)
+                    s_keyToContent.clear();
+                s_keyToContent[quickKey] = itRaw->second;
+                t_lastSerial = serial;
+                t_lastTex0Key = tex0Key;
+                t_lastTexa = texa;
+                t_lastContentId = itRaw->second;
+                storeFast(fastIdx, tex0Key, texa, itRaw->second, fpFirst, fpLast, fpCp, indexed, vramClut, curClutHash); // FEAT-RD45 / FIX-RD77
+                if (g_probeBt1 && w >= 16u && h >= 16u) // PROBE-BT1
+                    bt1ReportReuseCid(itRaw->second, tex0, tex0Key, psm, tbp0, tbw, cbp, cpsm, indexed, serial);
+                writeSerialRing(serial, itRaw->second);
+                return;
+            }
+            s_rawToContent.erase(itRaw);
         }
     }
     RdpSubScope subDec(5); // FEAT-RD45: full decode + other
@@ -2087,24 +2601,36 @@ void ps2xRdNoteDraw(uint32_t serial, uint64_t tex0, uint64_t texa, const uint8_t
     bool bt1DecodedNew = false; // PROBE-BT1
     bool bt1Black = false;      // PROBE-BT1
     {
-        std::lock_guard<std::mutex> lk(g_contentMutex);
-        if (g_contentMap.find(contentId) == g_contentMap.end())
+        const uint32_t curFrame = g_texFrame.load(std::memory_order_relaxed);
         {
-            RdContentEntry entry;
-            entry.w = w;
-            entry.h = h;
-            entry.psm = psm; // FEAT-RD6
-            entry.rgba.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
-            auto *dst = reinterpret_cast<uint32_t *>(entry.rgba.data());
-            for (size_t i = 0; i < t_raw.size(); ++i)
-                dst[i] = decodeTexel(t_raw[i], psm, texa, indexed, clut);
-            if (g_probeBt1 && w >= 16u && h >= 16u) // PROBE-BT1
+            std::lock_guard<std::mutex> lk(g_contentMutex);
+            auto itContent = g_contentMap.find(contentId);
+            if (itContent == g_contentMap.end())
             {
-                bt1DecodedNew = true;
-                bt1Black = bt1IsRgbaBlack(entry.rgba.data(), w, h);
+                RdContentEntry entry;
+                entry.w = w;
+                entry.h = h;
+                entry.psm = psm; // FEAT-RD6
+                entry.lastFrame = curFrame; // FIX-T95
+                entry.rgba.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
+                auto *dst = reinterpret_cast<uint32_t *>(entry.rgba.data());
+                for (size_t i = 0; i < t_raw.size(); ++i)
+                    dst[i] = decodeTexel(t_raw[i], psm, texa, indexed, clut);
+                if (g_probeBt1 && w >= 16u && h >= 16u) // PROBE-BT1
+                {
+                    bt1DecodedNew = true;
+                    bt1Black = bt1IsRgbaBlack(entry.rgba.data(), w, h);
+                }
+                g_contentMap.emplace(contentId, std::move(entry));
             }
-            g_contentMap.emplace(contentId, std::move(entry));
+            else
+            {
+                itContent->second.lastFrame = curFrame; // FIX-T95
+            }
         }
+        if (s_gsLastRefresh.size() > 65536u)
+            s_gsLastRefresh.clear();
+        s_gsLastRefresh[contentId] = curFrame;
     }
     if (g_probeBt1 && w >= 16u && h >= 16u) // PROBE-BT1
     {
@@ -2169,13 +2695,14 @@ uint64_t ps2xRdLookupContentId(uint32_t serial) // FEAT-RD5
 
 unsigned int ps2xRdGetTextureForBatch(uint32_t serial, uint64_t tex0, uint64_t texa) // FEAT-RD5
 {
+    const uint32_t curFrame = g_texFrame.load(std::memory_order_relaxed);
     const uint64_t cid = ps2xRdLookupContentId(serial);
     if (cid != 0ull)
     {
         auto it = g_glByContentId.find(cid);
         if (it != g_glByContentId.end())
         {
-            it->second.lastFrame = g_texFrame;
+            it->second.lastFrame = curFrame;
             ++g_exactSinceLog;
             if (g_probeBt1) // PROBE-BT1
             {
@@ -2202,6 +2729,7 @@ unsigned int ps2xRdGetTextureForBatch(uint32_t serial, uint64_t tex0, uint64_t t
                         auto cit = g_contentMap.find(cid);
                         if (cit != g_contentMap.end())
                         {
+                            cit->second.lastFrame = curFrame; // FIX-T95
                             w = cit->second.w;
                             h = cit->second.h;
                             rgbaCopy = cit->second.rgba;
@@ -2221,6 +2749,7 @@ unsigned int ps2xRdGetTextureForBatch(uint32_t serial, uint64_t tex0, uint64_t t
             auto cit = g_contentMap.find(cid);
             if (cit != g_contentMap.end())
             {
+                cit->second.lastFrame = curFrame; // FIX-T95
                 w = cit->second.w;
                 h = cit->second.h;
                 cpsmFeat = cit->second.psm;
@@ -2237,7 +2766,7 @@ unsigned int ps2xRdGetTextureForBatch(uint32_t serial, uint64_t tex0, uint64_t t
                 ip2MaybeTexSave(tbp0, tbw, static_cast<uint8_t>(cpsmFeat), w, h, cbp, rgbaCopy.data(), g_rdVram.load(std::memory_order_acquire));
             }
             const unsigned int glId = rd6Upload(cid, w, h, cpsmFeat, rgbaCopy); // FEAT-RD6
-            g_glByContentId.emplace(cid, RdContentGl{glId, g_texFrame});
+            g_glByContentId.emplace(cid, RdContentGl{glId, curFrame});
             ++g_decodesSinceLog;
             ++g_exactSinceLog;
             noteTexUse(cid, tex0); // PROBE-E3c
@@ -2434,5 +2963,29 @@ bool ps2xRdGetClutRgba256(uint64_t tex0, uint64_t texa, uint32_t out[256]) // FI
         else
             out[i] = raw;
     }
+    return true;
+}
+
+bool ps2xRdLookupTexMeta(uint32_t glId, uint64_t &outContentHash, uint32_t &outW, uint32_t &outH) // FEAT-T112
+{
+    if (glId == 0u)
+    {
+        outContentHash = 0ull;
+        outW = 0u;
+        outH = 0u;
+        return false;
+    }
+    std::lock_guard<std::mutex> lk(g_texMetaMutex);
+    auto it = g_texMetaByGlId.find(glId);
+    if (it == g_texMetaByGlId.end())
+    {
+        outContentHash = 0ull;
+        outW = 0u;
+        outH = 0u;
+        return false;
+    }
+    outContentHash = it->second.contentHash;
+    outW = it->second.w;
+    outH = it->second.h;
     return true;
 }

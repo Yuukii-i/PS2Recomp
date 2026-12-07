@@ -3,6 +3,23 @@
 void ps2xSafeLog(const char *fmt, ...);
 void ps2xSpu2GuestVblank(); // FIX-AU4
 void ps2xCid1Vblank(); // FIX-AU5
+bool ps2xLevelHoldActive(); // FEAT-T110
+namespace ps2x::iop
+{
+    struct Sg2DiagSnapshot
+    {
+        uint32_t sg2Base = 0u;
+        uint64_t heartbeatCount = 0u;
+        uint64_t tickCount = 0u;
+        uint64_t naxPollCount = 0u;
+        uint32_t lastReturnPointer = 0u;
+        uint32_t lastIopStatusNonZero = 0u;
+        uint32_t vblankHandlers = 0u;
+        uint64_t vblankDelivered = 0u;
+    };
+
+    void getSg2DiagSnapshot(Sg2DiagSnapshot &outSnapshot);
+}
 class EeScheduler; // FIX-T3
 void ps2xRpcBlockCheckTimeout(EeScheduler *sched, uint64_t eeCycle); // FIX-T3
 extern bool g_ps2Ft2On; extern "C" void ps2_ft2_ev(uint32_t type, uint64_t arg); // PROBE-FT2
@@ -844,12 +861,12 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
     }
 
     // PERF-KM: apply the cycle accounting (EE timers, IOP, deadline/time-slice checks) in steps of >= kBatch cycles instead of at every checkpoint
-    // (~4.5M calls/s). Total emulated cycles are unchanged; timers, deadlines and preemption fire up to kBatch cycles (~1 us at 256) late.
+    // (~4.5M calls/s). Total emulated cycles are unchanged; timers, deadlines and preemption fire up to kBatch cycles (~3.5 us at 1024) late.
     // A pending cross-thread event or stop request still takes the normal path immediately. PS2X_CKPT_BATCH=<cycles> overrides (0 = old behaviour).
     static const uint32_t kCkptBatch = []() -> uint32_t
     {
         const char *e = std::getenv("PS2X_CKPT_BATCH");
-        return e ? static_cast<uint32_t>(std::strtoul(e, nullptr, 10)) : 256u;
+        return e ? static_cast<uint32_t>(std::strtoul(e, nullptr, 10)) : 1024u;
     }();
     if (kCkptBatch > cycles) [[likely]]
     {
@@ -2659,6 +2676,54 @@ void EeScheduler::processDueDeadlines()
         {
             if (scheduled.event.type == EeEventType::VBlankStart)
             {
+                if (!m_stopRequested.load(std::memory_order_acquire) && ::ps2xLevelHoldActive()) // FEAT-T110
+                {
+                    ps2x::iop::Sg2DiagSnapshot sg2Before{};
+                    ps2x::iop::getSg2DiagSnapshot(sg2Before);
+                    auto holdLastTp = std::chrono::steady_clock::now();
+                    uint64_t holdEeCycles = 0u;
+                    uint64_t holdCycleRem = 0u;
+                    constexpr uint64_t kMaxStepNs = 20000000ull;
+                    constexpr uint64_t kSubStepEeCycles = (EeScheduler::kEeClockHz + 999ull) / 1000ull;
+                    while (!m_stopRequested.load(std::memory_order_acquire) && ::ps2xLevelHoldActive())
+                    {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                        if (m_stopRequested.load(std::memory_order_acquire) || !::ps2xLevelHoldActive())
+                            break;
+                        const auto nowTp = std::chrono::steady_clock::now();
+                        uint64_t dtNs = static_cast<uint64_t>(std::max<int64_t>(
+                            0, std::chrono::duration_cast<std::chrono::nanoseconds>(nowTp - holdLastTp).count()));
+                        holdLastTp = nowTp;
+                        if (dtNs > kMaxStepNs)
+                            dtNs = kMaxStepNs;
+                        const uint64_t num = holdCycleRem + dtNs * EeScheduler::kEeClockHz;
+                        const uint64_t eeCycles = num / 1000000000ull;
+                        holdCycleRem = num % 1000000000ull;
+                        uint64_t remaining = eeCycles;
+                        while (remaining > 0u && !m_stopRequested.load(std::memory_order_acquire) && ::ps2xLevelHoldActive())
+                        {
+                            const uint64_t step = std::min(remaining, kSubStepEeCycles);
+                            m_runtime.advanceIopEeCycles(step);
+                            holdEeCycles += step;
+                            remaining -= step;
+                        }
+                    }
+                    ps2x::iop::Sg2DiagSnapshot sg2After{};
+                    ps2x::iop::getSg2DiagSnapshot(sg2After);
+                    const double iopMs = (static_cast<double>(holdEeCycles) * 1000.0) / static_cast<double>(EeScheduler::kEeClockHz);
+                    const uint64_t iopVb = (sg2After.vblankDelivered >= sg2Before.vblankDelivered)
+                                               ? (sg2After.vblankDelivered - sg2Before.vblankDelivered)
+                                               : 0ull;
+                    const uint64_t sg2Ticks = (sg2After.tickCount >= sg2Before.tickCount)
+                                                  ? (sg2After.tickCount - sg2Before.tickCount)
+                                                  : 0ull;
+                    ps2xSafeLog("[hold] audio iopMs=%.1f iopVb=%llu sg2ticks=%llu\n",
+                                iopMs,
+                                static_cast<unsigned long long>(iopVb),
+                                static_cast<unsigned long long>(sg2Ticks));
+                }
+                if (m_stopRequested.load(std::memory_order_acquire))
+                    return;
                 if (g_ps2xPause.load(std::memory_order_relaxed) != 0) // FEAT-PA1
                 {
                     while (!m_stopRequested.load(std::memory_order_acquire) &&

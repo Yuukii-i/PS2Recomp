@@ -1,6 +1,13 @@
 // RDG2: Vulkan implementation of rdgfx:: interface.
 
 #include "rd_gfx_vk.h"
+#include "rd_enhance.h" // FEAT-ENH1
+#include "rd_lamps.h" // FEAT-LAMP
+#include "rd_emitters.h" // FEAT-T115
+#include "rd_grass.h" // FEAT-GRASS
+#include "rd_bounce.h" // FEAT-BOUNCE
+#include "rd_scenery.h" // FEAT-SCN2
+#include "../dev/free_cam.h" // FEAT-LAMP
 
 #if defined(PS2X_HAS_SDL3)
 
@@ -18,18 +25,28 @@
 #include <vulkan/vulkan.h>
 
 #include <algorithm>
+#include <array> // FEAT-T15
+#include <atomic> // FEAT-PERFHUD
 #include <chrono>
 #include <cmath>
+#include <condition_variable> // FEAT-T21
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream> // FEAT-T15
+#include <memory>
+#include <sstream> // FEAT-T32
+#include <mutex> // FEAT-LIGHT1
+#include <thread> // FEAT-WATER3e
 #include <unordered_map>
+#include <unordered_set> // FEAT-T15
 #include <vector>
 
 VkInstance ps2xSdlVkInstance();
 VkPhysicalDevice ps2xSdlVkPhysicalDevice();
 VkDevice ps2xSdlVkDevice();
+bool ps2xSdlVkSamplerAnisotropy(); // FEAT-WATER4c
 VkQueue ps2xSdlVkQueue();
 uint32_t ps2xSdlVkQueueFamily();
 VkFormat ps2xSdlVkSwapFormat();
@@ -40,6 +57,17 @@ double ps2xSdlVkLastBeginWaitMs(); // PROBE-RDG4P
 VkImageView ps2xSdlVkCurrentSwapView();
 bool ps2xSdlImGuiRecord(VkCommandBuffer cb, VkImage swapImage, VkImageView swapView, uint32_t w, uint32_t h);
 extern int ps2xGfxGetAspectMode(); // FIX-P2
+extern void ps2xSafeLog(const char *fmt, ...); // FEAT-ENH1: raw stderr is redirected to NUL
+extern bool ps2xRdLookupTexMeta(uint32_t glId, uint64_t &outContentHash, uint32_t &outW, uint32_t &outH); // FEAT-T112
+extern bool ps2xReadyLogEnabled(); // PROBE-T100
+extern uint64_t ps2xReadyStageSeq(); // PROBE-T100
+extern double ps2xReadySinceEntryMs(); // PROBE-T100
+extern bool ps2xReadyIsLevel(); // PROBE-T102
+extern void ps2xReadyLog(const char *stageOverride, const char *ev, const char *fmt, ...); // PROBE-T100
+extern uint64_t ps2xSceneryStageSeq();
+extern void ps2xSceneryNoteWaterDrawn(uint64_t stageSeq, uint64_t scnGen);
+extern uint64_t ps2xLevelHoldCaptureSeq(); // FEAT-T108
+extern const uint8_t *ps2xSdlLastFrameRgba(uint32_t &w, uint32_t &h, uint32_t &strideBytes); // FEAT-T108
 extern "C" bool ps2xRdDrawProfIn3d(); // PROBE-FG5
 extern "C" void ps2xRdDrawProfAddVk(int64_t stateBindTicks, int64_t uniformTicks, int64_t drawCallTicks,
                                     uint64_t nStateChanges, uint64_t nUniformUpdates, uint64_t nDraws); // PROBE-FG5
@@ -90,10 +118,141 @@ namespace probe_v3b
     uint32_t cntAsyncUpload = 0; // FIX-V3D
 } // PROBE-V3B
 
+float ps2xLevelHoldOverlayAlpha(); // FEAT-T104
+int ps2xToolGet(); // FEAT-T113
+
 namespace rdgfx_vk
 {
+static std::atomic<int> s_cutoutDepthThresh{8}; // FEAT-T65: 0..96, default 8, 0 = off
 namespace
 {
+
+// PROBE-T93: Vulkan memory allocation tracking
+inline bool probeMemLogOn() // PROBE-T93
+{
+    static const bool s_on = []() {
+        const char *e = std::getenv("PS2X_MEM_LOG");
+        return e && e[0] == '1';
+    }();
+    return s_on;
+}
+
+struct ProbeVkMemInfo // PROBE-T93
+{
+    uint64_t bytes = 0;
+    bool deviceLocal = false;
+    const char *file = "";
+};
+
+std::mutex s_probeVkMemMtx; // PROBE-T93
+std::unordered_map<VkDeviceMemory, ProbeVkMemInfo> s_probeVkMemMap; // PROBE-T93
+
+inline const char *probeBaseName(const char *path) // PROBE-T93
+{
+    if (!path)
+        return "";
+    const char *last = path;
+    for (const char *p = path; *p; ++p)
+    {
+        if (*p == '/' || *p == '\\')
+            last = p + 1;
+    }
+    return last;
+}
+
+VkResult probeVkAlloc(VkDevice dev, const VkMemoryAllocateInfo *pAllocInfo,
+                      const VkAllocationCallbacks *pAlloc, VkDeviceMemory *pMem, const char *file) // PROBE-T93
+{
+    const VkResult res = vkAllocateMemory(dev, pAllocInfo, pAlloc, pMem);
+    if (probeMemLogOn() && res == VK_SUCCESS && pAllocInfo && pMem && *pMem != VK_NULL_HANDLE)
+    {
+        static VkPhysicalDeviceMemoryProperties s_memProps{};
+        static bool s_memPropsInit = false;
+        bool devLocal = false;
+        {
+            std::lock_guard<std::mutex> lk(s_probeVkMemMtx);
+            if (!s_memPropsInit)
+            {
+                VkPhysicalDevice pd = ps2xSdlVkPhysicalDevice();
+                if (pd != VK_NULL_HANDLE)
+                {
+                    vkGetPhysicalDeviceMemoryProperties(pd, &s_memProps);
+                    s_memPropsInit = true;
+                }
+            }
+            if (s_memPropsInit && pAllocInfo->memoryTypeIndex < s_memProps.memoryTypeCount)
+            {
+                devLocal = (s_memProps.memoryTypes[pAllocInfo->memoryTypeIndex].propertyFlags &
+                            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
+            }
+            s_probeVkMemMap[*pMem] = ProbeVkMemInfo{
+                static_cast<uint64_t>(pAllocInfo->allocationSize),
+                devLocal,
+                probeBaseName(file)};
+        }
+    }
+    return res;
+}
+
+void probeVkFree(VkDevice dev, VkDeviceMemory mem, const VkAllocationCallbacks *pAlloc) // PROBE-T93
+{
+    if (probeMemLogOn() && mem != VK_NULL_HANDLE)
+    {
+        std::lock_guard<std::mutex> lk(s_probeVkMemMtx);
+        s_probeVkMemMap.erase(mem);
+    }
+    vkFreeMemory(dev, mem, pAlloc);
+}
+
+#define vkAllocateMemory(dev, pAi, pCb, pMem) probeVkAlloc((dev), (pAi), (pCb), (pMem), __FILE__) // PROBE-T93
+#define vkFreeMemory(dev, mem, pCb) probeVkFree((dev), (mem), (pCb)) // PROBE-T93
+
+VkResult probeVkCreateGraphicsPipelines(VkDevice dev, VkPipelineCache cache, uint32_t count,
+                                        const VkGraphicsPipelineCreateInfo *pInfos,
+                                        const VkAllocationCallbacks *pAlloc, VkPipeline *pPipes,
+                                        const char *file, int line) // PROBE-T100
+{
+    const bool logOn = ps2xReadyLogEnabled();
+    const auto t0 = logOn ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const VkResult res = vkCreateGraphicsPipelines(dev, cache, count, pInfos, pAlloc, pPipes);
+    if (logOn && res == VK_SUCCESS)
+    {
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        const double sinceEntry = ps2xReadySinceEntryMs();
+        if (ms > 2.0 && sinceEntry >= 0.0 && sinceEntry <= 10000.0)
+        {
+            ps2xReadyLog(nullptr, "pipe", "kind=gfx count=%u ms=%.2f loc=%s:%d",
+                         count, ms, probeBaseName(file), line);
+        }
+    }
+    return res;
+}
+
+VkResult probeVkCreateComputePipelines(VkDevice dev, VkPipelineCache cache, uint32_t count,
+                                       const VkComputePipelineCreateInfo *pInfos,
+                                       const VkAllocationCallbacks *pAlloc, VkPipeline *pPipes,
+                                       const char *file, int line) // PROBE-T100
+{
+    const bool logOn = ps2xReadyLogEnabled();
+    const auto t0 = logOn ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const VkResult res = vkCreateComputePipelines(dev, cache, count, pInfos, pAlloc, pPipes);
+    if (logOn && res == VK_SUCCESS)
+    {
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        const double sinceEntry = ps2xReadySinceEntryMs();
+        if (ms > 2.0 && sinceEntry >= 0.0 && sinceEntry <= 10000.0)
+        {
+            ps2xReadyLog(nullptr, "pipe", "kind=comp count=%u ms=%.2f loc=%s:%d",
+                         count, ms, probeBaseName(file), line);
+        }
+    }
+    return res;
+}
+
+#define vkCreateGraphicsPipelines(dev, cache, count, pInfos, pAlloc, pPipes) \
+    probeVkCreateGraphicsPipelines((dev), (cache), (count), (pInfos), (pAlloc), (pPipes), __FILE__, __LINE__) // PROBE-T100
+#define vkCreateComputePipelines(dev, cache, count, pInfos, pAlloc, pPipes) \
+    probeVkCreateComputePipelines((dev), (cache), (count), (pInfos), (pAlloc), (pPipes), __FILE__, __LINE__) // PROBE-T100
 
 struct PushConstants
 {
@@ -183,7 +342,8 @@ struct BufferCopy
 struct PendingBufferWrite
 {
     int offset = 0;
-    std::vector<uint8_t> data;
+    int size = 0;
+    std::shared_ptr<const uint8_t[]> data;
 };
 
 struct GpuBuffer
@@ -338,6 +498,17 @@ struct HandleTable
     }
 };
 
+static std::atomic<bool> s_emitPickOn{false}; // FEAT-T112
+static std::atomic<uint32_t> s_emitPickGen{0u}; // FEAT-T112
+static std::atomic<bool> s_emitClickPending{false}; // FEAT-T112
+static std::mutex s_emitMutex; // FEAT-T112
+static float s_emitClickNormX = 0.0f; // FEAT-T112
+static float s_emitClickNormY = 0.0f; // FEAT-T112
+static std::string s_emitLastText; // FEAT-T112
+static RdEmitClickInfo s_emitClickInfo{}; // FEAT-T115
+static std::atomic<int> s_emitActiveCount{0}; // FEAT-T115
+static std::atomic<int> s_emitCandidateCount{0}; // FEAT-T115
+
 struct RdVkState
 {
     bool initialized = false;
@@ -440,6 +611,8 @@ struct RdVkState
     bool lastPcValid = false;
     PushConstants lastPc{};
     int32_t curAtInvert = 0; // FIX-FG8
+    bool curDrawCutoutOverride = false; // FEAT-T65
+    bool lastPcHadCutoutOverride = false; // FEAT-T65
     bool lastVpValid = false;
     VkViewport lastVp{};
     bool lastScValid = false;
@@ -459,6 +632,18 @@ struct RdVkState
 
     HandleTable<GpuTexture> textures;
     uint32_t defaultWhiteTex = 0;
+    uint32_t holdCopyTexId = 0; // FEAT-T108
+    int holdCopyW = 0;
+    int holdCopyH = 0;
+    bool holdCopyValid = false;
+    bool hasLastLiveVkFrame = false;
+    bool lastPresentWasVk = false;
+    uint64_t holdCaptureSeenSeq = 0;
+    bool holdCaptureFromVkPending = false;
+    bool holdCaptureFromCpuPending = false;
+    std::vector<uint8_t> holdPendingCpuRgba;
+    int holdPendingCpuW = 0;
+    int holdPendingCpuH = 0;
 
     std::vector<std::vector<GarbageBuffer>> garbageBuffers;
     std::vector<std::vector<GarbageTexture>> garbageTextures;
@@ -495,6 +680,102 @@ struct RdVkState
     uint64_t statUniformSets = 0;
     uint64_t statPassBegun = 0;
     bool firstDrawLogged = false;
+
+    // FEAT-ENH2: transform of this frame's largest 3D draw (tracked only with a debug view)
+    bool enhTrack = false;
+    uint32_t enh3dCount = 0;
+    uint64_t ready3dTris = 0; // PROBE-T100
+    bool readySceneryInView = false; // PROBE-T102
+    bool readyHasOverlay = false; // PROBE-T102
+    float readyOverlayAlpha = 0.0f; // PROBE-T102
+    uint8_t readyOverlayRgb[3] = {0, 0, 0}; // PROBE-T102
+    bool readyOverlayTex = false; // PROBE-T102
+    float enhFlip[4] = {};
+    float enhVpA[4] = {};
+    float enhVpB[4] = {};
+    float enhFbSize[2] = {};
+    float enhZBias = 0.0f;
+    VkViewport enh3dViewport{};
+    uint64_t enhHostFrame = 0; // FEAT-FSR1
+
+    struct SeeThroughDraw // FEAT-T60: blended / non-depth-writing 3D draws replayed for water occlusion
+    {
+        PushConstants pc{};
+        VkDescriptorSet descSet = VK_NULL_HANDLE;
+        VkBuffer vb = VK_NULL_HANDLE;
+        VkDeviceSize vbOffset = 0;
+        VkBuffer ib = VK_NULL_HANDLE;
+        VkIndexType idxType = VK_INDEX_TYPE_UINT16;
+        VkViewport vp{};
+        VkRect2D sc{};
+        rdgfx::DepthFunc depthFunc = rdgfx::DepthFunc::Lequal;
+        rdgfx::BlendFactor srcRgb = rdgfx::BlendFactor::SrcAlpha; // FEAT-T62
+        rdgfx::BlendEq eqRgb = rdgfx::BlendEq::Add; // FEAT-T62
+        bool cull = false;
+        bool indexed = false;
+        uint32_t first = 0;
+        uint32_t count = 0;
+        uint32_t firstInst = 0;
+    };
+    bool enhRecordSeeThrough = false; // FEAT-T60
+    bool enhRecordAdditive = false; // FEAT-T111
+    bool enhEmitPick = false; // FEAT-T112
+    bool enhEmitRuntime = false; // FEAT-T115
+    int enhCutoutThresh = 0; // FEAT-T65
+    std::vector<SeeThroughDraw> seeThroughDraws; // FEAT-T60
+    std::vector<SeeThroughDraw> additiveDraws; // FEAT-T62
+    struct EmitDrawRecord // FEAT-T112
+    {
+        PushConstants pc{};
+        VkViewport vp{};
+        VkRect2D sc{};
+        uint32_t texId = 0;
+        uint32_t vboId = 0;
+        VkDeviceSize vbOffset = 0;
+        uint32_t eboId = 0;
+        VkIndexType idxType = VK_INDEX_TYPE_UINT16;
+        bool indexed = false;
+        uint32_t first = 0;
+        uint32_t count = 0;
+        bool depthTest = false;
+        bool depthMask = true;
+        rdgfx::DepthFunc depthFunc = rdgfx::DepthFunc::Lequal;
+        bool blendEnable = false;
+        bool isAdditive = false;
+        bool isScreenGeo = false;
+    };
+    std::vector<EmitDrawRecord> emitDraws; // FEAT-T112
+    uint32_t stStatIncluded = 0; // FEAT-T62
+    uint32_t stStatAdditive = 0;
+    uint32_t stStatLowAlpha = 0;
+    uint32_t stStatScreen = 0;
+    uint32_t stStatZWrite = 0; // FEAT-T65
+
+    struct DrawOrderEntry // PROBE-T63: 1-frame 3D draw order dump entry
+    {
+        uint32_t idx = 0;
+        uint32_t verts = 0;
+        bool blendEnable = false;
+        rdgfx::BlendEq eqRgb = rdgfx::BlendEq::Add;
+        rdgfx::BlendFactor srcRgb = rdgfx::BlendFactor::One;
+        rdgfx::BlendFactor dstRgb = rdgfx::BlendFactor::Zero;
+        bool depthTest = false;
+        bool depthMask = true;
+        rdgfx::DepthFunc depthFunc = rdgfx::DepthFunc::Lequal;
+        int32_t uAtst = 1;
+        int32_t uAref = 0;
+        int32_t uAtInvert = 0;
+        int32_t uTex = 0;
+        int32_t uTcc = 0;
+        float uFixAlpha = -1.0f;
+        bool persp = false;
+        int32_t cutoutThresh = 0; // FEAT-T65
+        const char *t62Class = "opaque";
+    };
+    uint32_t probe3dDrawIdx = 0; // PROBE-T63
+    bool probeDumpingThisFrame = false; // PROBE-T63
+    int probeEnhanceMarkerIdx = -1; // PROBE-T63
+    std::vector<DrawOrderEntry> probeDrawOrder; // PROBE-T63
 
     // PROBE-RDG4P
     int probeDrawDepth = 0;
@@ -847,10 +1128,465 @@ std::filesystem::path getExeDir()
     return std::filesystem::current_path();
 }
 
+void enhanceDestroyTargets(); // FEAT-ENH1 (rd_enhance_vk.inc)
+void sceneryDestroy(); // FEAT-SCN2 (rd_scenery_vk.inc)
+void reliefDestroy(); // FEAT-RELIEF (rd_relief_vk.inc)
+void dofDestroy(); // FEAT-DOF1 (rd_dof_vk.inc)
+void waterDestroy(); // FEAT-WATER1 (rd_water_vk.inc)
+bool waterCopyShoreGrid(float outBounds[4], uint32_t &outSize, std::vector<float> &outDist); // FEAT-T14 FEAT-T15 (rd_water_vk.inc)
+void enhanceVerifyCollect(uint32_t frameIdx); // PROBE-ENH1
+
+enum PerfTsSlot // FEAT-PERFHUD
+{
+    kPerfTsFrame0 = 0,
+    kPerfTsFrame1 = 1,
+    kPerfTsFx0 = 2,
+    kPerfTsFx1 = 3,
+    kPerfTsBloom0 = 4,
+    kPerfTsBloom1 = 5,
+    kPerfTsShadow0 = 6,
+    kPerfTsShadow1 = 7,
+    kPerfTsDof0 = 8, // FEAT-DOF1
+    kPerfTsDof1 = 9, // FEAT-DOF1
+    kPerfTsWater0 = 10, // FEAT-WATER2b
+    kPerfTsWater1 = 11, // FEAT-WATER2b
+    kPerfTsFog0 = 12, // FEAT-T8
+    kPerfTsFog1 = 13, // FEAT-T8
+    kPerfTsWaterSetup0 = 14, // FEAT-T68
+    kPerfTsWaterSetup1 = 15, // FEAT-T68
+    kPerfTsWaterRipple0 = 16, // FEAT-T68
+    kPerfTsWaterRipple1 = 17, // FEAT-T68
+    kPerfTsWaterFoam0 = 18, // FEAT-T68
+    kPerfTsWaterFoam1 = 19, // FEAT-T68
+    kPerfTsWaterSeeThrough0 = 20, // FEAT-T68
+    kPerfTsWaterSeeThrough1 = 21, // FEAT-T68
+    kPerfTsWaterSurf0 = 22, // FEAT-T68
+    kPerfTsWaterSurf1 = 23, // FEAT-T68
+    kPerfTsWaterSplash0 = 24, // FEAT-T68
+    kPerfTsWaterSplash1 = 25, // FEAT-T68
+    kPerfTsCount = 26
+};
+
+struct PerfHudState // FEAT-PERFHUD
+{
+    std::atomic<bool> enabled{[]() {
+        const char *e = std::getenv("PS2X_PERFHUD");
+        return e && (e[0] == '1' || std::strcmp(e, "true") == 0);
+    }()};
+    std::mutex mtx;
+    bool queriesInit = false;
+    bool gpuNa = false;
+    float timestampPeriod = 0.0f;
+    uint64_t tsMask = 0;
+    std::vector<VkQueryPool> pools;
+    std::vector<bool> frameWritten;
+    bool curFrameActive = false;
+
+    struct PresentSample
+    {
+        double tSec = 0.0;
+        float dtMs = 0.0f;
+        bool had3d = false;
+    };
+    static constexpr int kMaxHist = 512;
+    PresentSample hist[kMaxHist]{};
+    int histHead = 0;
+    int histCount = 0;
+
+    bool hasLastPresent = false;
+    std::chrono::steady_clock::time_point lastPresentTp{};
+    std::chrono::steady_clock::time_point t0{};
+    std::chrono::steady_clock::time_point lastStatsTp{};
+    std::chrono::steady_clock::time_point lastLogTp{};
+    bool hasStatsTp = false;
+    bool hasLogTp = false;
+
+    float lastGpuFrameMs = 0.0f;
+    float lastGpuFxMs = 0.0f;
+    float lastGpuBloomMs = 0.0f;
+    float lastGpuShadowMs = 0.0f;
+    float lastGpuDofMs = 0.0f; // FEAT-DOF1
+    float lastGpuWaterMs = 0.0f; // FEAT-WATER2b
+    float lastGpuFogMs = 0.0f; // FEAT-T8
+    bool lastGpuValid = false;
+    int lastGrassBlades = 0; // FEAT-GRASS
+
+    struct WaterPerfPublished // FEAT-T68
+    {
+        bool valid = false;
+        float totalMs = 0.0f;
+        float setupMs = 0.0f;
+        float rippleMs = 0.0f;
+        float foamMs = 0.0f;
+        float seeThroughMs = 0.0f;
+        float surfMs = 0.0f;
+        float splashMs = 0.0f;
+        float otherMs = 0.0f;
+        float idlePct = 0.0f;
+        uint32_t gridVerts = 0u;
+        uint32_t gridTris = 0u;
+        uint32_t resW = 0u;
+        uint32_t resH = 0u;
+    };
+    uint32_t waterAccSamples = 0u;
+    double waterAccTotalMs = 0.0;
+    double waterAccSetupMs = 0.0;
+    double waterAccRippleMs = 0.0;
+    double waterAccFoamMs = 0.0;
+    double waterAccSeeThroughMs = 0.0;
+    double waterAccSurfMs = 0.0;
+    double waterAccSplashMs = 0.0;
+    uint32_t waterSimFrames = 0u;
+    uint32_t waterIdleFrames = 0u;
+    uint32_t curWaterGridVerts = 0u;
+    uint32_t curWaterGridTris = 0u;
+    uint32_t curWaterResW = 0u;
+    uint32_t curWaterResH = 0u;
+    WaterPerfPublished publishedWater{};
+
+    RdPerfHudData published{};
+} s_perf;
+
+void perfHudDestroyQueries() // FEAT-PERFHUD
+{
+    if (s_vk.device != VK_NULL_HANDLE)
+    {
+        for (VkQueryPool p : s_perf.pools)
+        {
+            if (p != VK_NULL_HANDLE)
+                vkDestroyQueryPool(s_vk.device, p, nullptr);
+        }
+    }
+    s_perf.pools.clear();
+    s_perf.frameWritten.clear();
+    s_perf.queriesInit = false;
+    s_perf.curFrameActive = false;
+}
+
+bool perfHudEnsureQueries() // FEAT-PERFHUD
+{
+    if (s_perf.queriesInit)
+        return !s_perf.gpuNa;
+    s_perf.queriesInit = true;
+    if (s_vk.device == VK_NULL_HANDLE || s_vk.physicalDevice == VK_NULL_HANDLE)
+    {
+        s_perf.gpuNa = true;
+        return false;
+    }
+    VkPhysicalDeviceProperties props{};
+    vkGetPhysicalDeviceProperties(s_vk.physicalDevice, &props);
+    uint32_t qfCount = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(s_vk.physicalDevice, &qfCount, nullptr);
+    std::vector<VkQueueFamilyProperties> qfs(qfCount);
+    if (qfCount > 0)
+        vkGetPhysicalDeviceQueueFamilyProperties(s_vk.physicalDevice, &qfCount, qfs.data());
+    const uint32_t qf = ps2xSdlVkQueueFamily();
+    const uint32_t validBits = (qf < qfCount) ? qfs[qf].timestampValidBits : 0u;
+    if (validBits == 0u || props.limits.timestampPeriod <= 0.0f)
+    {
+        s_perf.gpuNa = true;
+        return false;
+    }
+    s_perf.gpuNa = false;
+    s_perf.timestampPeriod = props.limits.timestampPeriod;
+    s_perf.tsMask = (validBits >= 64u) ? ~0ULL : ((1ULL << validBits) - 1ULL);
+    s_perf.pools.assign(s_vk.framesInFlight, VK_NULL_HANDLE);
+    s_perf.frameWritten.assign(s_vk.framesInFlight, false);
+    for (uint32_t i = 0; i < s_vk.framesInFlight; ++i)
+    {
+        VkQueryPoolCreateInfo qci{};
+        qci.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+        qci.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        qci.queryCount = kPerfTsCount;
+        if (vkCreateQueryPool(s_vk.device, &qci, nullptr, &s_perf.pools[i]) != VK_SUCCESS)
+        {
+            perfHudDestroyQueries();
+            s_perf.gpuNa = true;
+            s_perf.queriesInit = true;
+            return false;
+        }
+    }
+    return true;
+}
+
+void perfHudBeginFrame(uint32_t frameIdx, VkCommandBuffer cmd) // FEAT-PERFHUD
+{
+    s_perf.curFrameActive = false;
+    if (!s_perf.enabled.load(std::memory_order_relaxed))
+        return;
+    if (!perfHudEnsureQueries() || frameIdx >= s_perf.pools.size() || s_perf.pools[frameIdx] == VK_NULL_HANDLE)
+        return;
+
+    if (s_perf.frameWritten[frameIdx])
+    {
+        uint64_t raw[kPerfTsCount][2]{};
+        const VkResult res = vkGetQueryPoolResults(
+            s_vk.device, s_perf.pools[frameIdx], 0, kPerfTsCount,
+            sizeof(raw), raw, sizeof(uint64_t) * 2u,
+            VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+        if (res == VK_SUCCESS || res == VK_NOT_READY)
+        {
+            auto pairMs = [&](int a, int b, bool &ok) -> float {
+                if (raw[a][1] == 0 || raw[b][1] == 0)
+                {
+                    ok = false;
+                    return 0.0f;
+                }
+                ok = true;
+                const uint64_t delta = (raw[b][0] - raw[a][0]) & s_perf.tsMask;
+                return static_cast<float>(static_cast<double>(delta) * static_cast<double>(s_perf.timestampPeriod) * 1e-6);
+            };
+            bool frameOk = false, fxOk = false, bloomOk = false, shadowOk = false, dofOk = false, waterOk = false, fogOk = false;
+            const float frameMs = pairMs(kPerfTsFrame0, kPerfTsFrame1, frameOk);
+            const float fxMs = pairMs(kPerfTsFx0, kPerfTsFx1, fxOk);
+            const float bloomMs = pairMs(kPerfTsBloom0, kPerfTsBloom1, bloomOk);
+            const float shadowMs = pairMs(kPerfTsShadow0, kPerfTsShadow1, shadowOk);
+            const float dofMs = pairMs(kPerfTsDof0, kPerfTsDof1, dofOk); // FEAT-DOF1
+            const float waterMs = pairMs(kPerfTsWater0, kPerfTsWater1, waterOk); // FEAT-WATER2b
+            const float fogMs = pairMs(kPerfTsFog0, kPerfTsFog1, fogOk); // FEAT-T8
+            bool wSetupOk = false, wRippleOk = false, wFoamOk = false, wSeeThroughOk = false, wSurfOk = false, wSplashOk = false; // FEAT-T68
+            const float wSetupMs = pairMs(kPerfTsWaterSetup0, kPerfTsWaterSetup1, wSetupOk);
+            const float wRippleMs = pairMs(kPerfTsWaterRipple0, kPerfTsWaterRipple1, wRippleOk);
+            const float wFoamMs = pairMs(kPerfTsWaterFoam0, kPerfTsWaterFoam1, wFoamOk);
+            const float wSeeThroughMs = pairMs(kPerfTsWaterSeeThrough0, kPerfTsWaterSeeThrough1, wSeeThroughOk);
+            const float wSurfMs = pairMs(kPerfTsWaterSurf0, kPerfTsWaterSurf1, wSurfOk);
+            const float wSplashMs = pairMs(kPerfTsWaterSplash0, kPerfTsWaterSplash1, wSplashOk);
+            if (frameOk)
+            {
+                std::lock_guard<std::mutex> lock(s_perf.mtx);
+                s_perf.lastGpuFrameMs = frameMs;
+                s_perf.lastGpuFxMs = fxOk ? fxMs : 0.0f;
+                s_perf.lastGpuBloomMs = bloomOk ? bloomMs : 0.0f;
+                s_perf.lastGpuShadowMs = shadowOk ? shadowMs : 0.0f;
+                s_perf.lastGpuDofMs = dofOk ? dofMs : 0.0f; // FEAT-DOF1
+                s_perf.lastGpuWaterMs = waterOk ? waterMs : 0.0f; // FEAT-WATER2b
+                s_perf.lastGpuFogMs = fogOk ? fogMs : 0.0f; // FEAT-T8
+                s_perf.lastGpuValid = true;
+                if (waterOk) // FEAT-T68
+                {
+                    ++s_perf.waterAccSamples;
+                    s_perf.waterAccTotalMs += static_cast<double>(waterMs);
+                    s_perf.waterAccSetupMs += wSetupOk ? static_cast<double>(wSetupMs) : 0.0;
+                    s_perf.waterAccRippleMs += wRippleOk ? static_cast<double>(wRippleMs) : 0.0;
+                    s_perf.waterAccFoamMs += wFoamOk ? static_cast<double>(wFoamMs) : 0.0;
+                    s_perf.waterAccSeeThroughMs += wSeeThroughOk ? static_cast<double>(wSeeThroughMs) : 0.0;
+                    s_perf.waterAccSurfMs += wSurfOk ? static_cast<double>(wSurfMs) : 0.0;
+                    s_perf.waterAccSplashMs += wSplashOk ? static_cast<double>(wSplashMs) : 0.0;
+                }
+            }
+        }
+    }
+
+    vkCmdResetQueryPool(cmd, s_perf.pools[frameIdx], 0, kPerfTsCount);
+    vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s_perf.pools[frameIdx], kPerfTsFrame0);
+    s_perf.frameWritten[frameIdx] = true;
+    s_perf.curFrameActive = true;
+}
+
+void perfHudWriteTimestamp(VkPipelineStageFlagBits stage, PerfTsSlot slot) // FEAT-PERFHUD
+{
+    if (!s_perf.curFrameActive || s_vk.curFrame >= s_perf.pools.size())
+        return;
+    VkQueryPool pool = s_perf.pools[s_vk.curFrame];
+    if (pool != VK_NULL_HANDLE)
+        vkCmdWriteTimestamp(s_vk.cmd, stage, pool, static_cast<uint32_t>(slot));
+}
+
+void perfHudEndFrame(bool had3d) // FEAT-PERFHUD
+{
+    if (s_perf.curFrameActive)
+    {
+        perfHudWriteTimestamp(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, kPerfTsFrame1);
+        s_perf.curFrameActive = false;
+    }
+    if (!s_perf.enabled.load(std::memory_order_relaxed))
+    {
+        s_perf.hasLastPresent = false;
+        s_perf.hasStatsTp = false;
+        s_perf.hasLogTp = false;
+        return;
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+    if (!s_perf.hasLastPresent)
+    {
+        s_perf.t0 = now;
+        s_perf.lastPresentTp = now;
+        s_perf.hasLastPresent = true;
+        s_perf.lastStatsTp = now;
+        s_perf.hasStatsTp = true;
+        s_perf.lastLogTp = now;
+        s_perf.hasLogTp = true;
+        return;
+    }
+    const float dtMs = static_cast<float>(std::chrono::duration<double, std::milli>(now - s_perf.lastPresentTp).count());
+    const double tSec = std::chrono::duration<double>(now - s_perf.t0).count();
+    s_perf.lastPresentTp = now;
+
+    s_perf.hist[s_perf.histHead] = {tSec, dtMs, had3d};
+    s_perf.histHead = (s_perf.histHead + 1) % PerfHudState::kMaxHist;
+    if (s_perf.histCount < PerfHudState::kMaxHist)
+        ++s_perf.histCount;
+
+    const double sinceStats = std::chrono::duration<double>(now - s_perf.lastStatsTp).count();
+    if (!s_perf.hasStatsTp || sinceStats >= 0.25)
+    {
+        s_perf.lastStatsTp = now;
+        s_perf.hasStatsTp = true;
+
+        std::vector<float> winDt;
+        winDt.reserve(static_cast<size_t>(s_perf.histCount));
+        double sumDt = 0.0;
+        float worstDt = 0.0f;
+        int gameFrames = 0;
+        double minT = tSec;
+
+        const int oldest = (s_perf.histHead - s_perf.histCount + PerfHudState::kMaxHist) % PerfHudState::kMaxHist;
+        for (int i = 0; i < s_perf.histCount; ++i)
+        {
+            const auto &smp = s_perf.hist[(oldest + i) % PerfHudState::kMaxHist];
+            if (tSec - smp.tSec <= 2.0)
+            {
+                winDt.push_back(smp.dtMs);
+                sumDt += smp.dtMs;
+                if (smp.dtMs > worstDt)
+                    worstDt = smp.dtMs;
+                if (smp.had3d)
+                    ++gameFrames;
+                if (smp.tSec < minT)
+                    minT = smp.tSec;
+            }
+        }
+
+        RdPerfHudData next{};
+        next.enabled = true;
+        if (!winDt.empty())
+        {
+            next.avgMs = static_cast<float>(sumDt / static_cast<double>(winDt.size()));
+            next.fps = (next.avgMs > 1e-4f) ? (1000.0f / next.avgMs) : 0.0f;
+            next.worstMs = worstDt;
+            std::sort(winDt.begin(), winDt.end(), std::greater<float>());
+            const size_t kLow = std::max<size_t>(1u, winDt.size() / 100u);
+            double lowSum = 0.0;
+            for (size_t i = 0; i < kLow; ++i)
+                lowSum += winDt[i];
+            const float lowAvgMs = static_cast<float>(lowSum / static_cast<double>(kLow));
+            next.low1Fps = (lowAvgMs > 1e-4f) ? (1000.0f / lowAvgMs) : 0.0f;
+            const double spanSec = std::max(tSec - minT, static_cast<double>(next.avgMs) * 1e-3);
+            next.hasGameFps = true;
+            next.gameFps = (spanSec > 1e-4) ? static_cast<float>(static_cast<double>(gameFrames) / spanSec) : 0.0f;
+        }
+
+        const int graphN = std::min(s_perf.histCount, 200);
+        next.frameTimeCount = graphN;
+        const int gStart = (s_perf.histHead - graphN + PerfHudState::kMaxHist) % PerfHudState::kMaxHist;
+        for (int i = 0; i < graphN; ++i)
+            next.frameTimesMs[i] = s_perf.hist[(gStart + i) % PerfHudState::kMaxHist].dtMs;
+
+        const RdLampSnapshot lampSnap = ps2xLampsSnapshot();
+        next.lampCount = static_cast<int>(lampSnap.lamps.size());
+        next.beamCount = static_cast<int>(lampSnap.beams.size());
+        next.puffCount = static_cast<int>(lampSnap.puffs.size());
+
+        {
+            std::lock_guard<std::mutex> lock(s_perf.mtx);
+            next.gpuNa = s_perf.gpuNa;
+            next.gpuValid = !s_perf.gpuNa && s_perf.lastGpuValid;
+            next.gpuFrameMs = s_perf.lastGpuFrameMs;
+            next.gpuFxMs = s_perf.lastGpuFxMs;
+            next.gpuBloomMs = s_perf.lastGpuBloomMs;
+            next.gpuShadowMs = s_perf.lastGpuShadowMs;
+            next.gpuDofMs = s_perf.lastGpuDofMs; // FEAT-DOF1
+            next.gpuWaterMs = s_perf.lastGpuWaterMs; // FEAT-WATER2b
+            next.gpuFogMs = s_perf.lastGpuFogMs; // FEAT-T8
+            next.grassBladesDrawn = s_perf.lastGrassBlades; // FEAT-GRASS
+            s_perf.published = next;
+
+            if (s_perf.waterAccSamples > 0u) // FEAT-T68
+            {
+                const double invN = 1.0 / static_cast<double>(s_perf.waterAccSamples);
+                auto &pw = s_perf.publishedWater;
+                pw.valid = !s_perf.gpuNa && s_perf.lastGpuValid;
+                pw.totalMs = static_cast<float>(s_perf.waterAccTotalMs * invN);
+                pw.setupMs = static_cast<float>(s_perf.waterAccSetupMs * invN);
+                pw.rippleMs = static_cast<float>(s_perf.waterAccRippleMs * invN);
+                pw.foamMs = static_cast<float>(s_perf.waterAccFoamMs * invN);
+                pw.seeThroughMs = static_cast<float>(s_perf.waterAccSeeThroughMs * invN);
+                pw.surfMs = static_cast<float>(s_perf.waterAccSurfMs * invN);
+                pw.splashMs = static_cast<float>(s_perf.waterAccSplashMs * invN);
+                const float sumStages = pw.setupMs + pw.rippleMs + pw.foamMs + pw.seeThroughMs + pw.surfMs + pw.splashMs;
+                pw.otherMs = std::max(0.0f, pw.totalMs - sumStages);
+                pw.idlePct = (s_perf.waterSimFrames > 0u)
+                                 ? (100.0f * static_cast<float>(s_perf.waterIdleFrames) / static_cast<float>(s_perf.waterSimFrames))
+                                 : 0.0f;
+                pw.gridVerts = s_perf.curWaterGridVerts;
+                pw.gridTris = s_perf.curWaterGridTris;
+                pw.resW = s_perf.curWaterResW;
+                pw.resH = s_perf.curWaterResH;
+            }
+            else
+            {
+                s_perf.publishedWater.gridVerts = s_perf.curWaterGridVerts;
+                s_perf.publishedWater.gridTris = s_perf.curWaterGridTris;
+                s_perf.publishedWater.resW = s_perf.curWaterResW;
+                s_perf.publishedWater.resH = s_perf.curWaterResH;
+                if (s_perf.waterSimFrames > 0u)
+                    s_perf.publishedWater.idlePct = 100.0f * static_cast<float>(s_perf.waterIdleFrames) / static_cast<float>(s_perf.waterSimFrames);
+            }
+        }
+
+        const double sinceLog = std::chrono::duration<double>(now - s_perf.lastLogTp).count();
+        if (!s_perf.hasLogTp || sinceLog >= 5.0)
+        {
+            s_perf.lastLogTp = now;
+            s_perf.hasLogTp = true;
+            PerfHudState::WaterPerfPublished wp{}; // FEAT-T68
+            {
+                std::lock_guard<std::mutex> lock(s_perf.mtx);
+                wp = s_perf.publishedWater;
+                s_perf.waterAccSamples = 0u;
+                s_perf.waterAccTotalMs = 0.0;
+                s_perf.waterAccSetupMs = 0.0;
+                s_perf.waterAccRippleMs = 0.0;
+                s_perf.waterAccFoamMs = 0.0;
+                s_perf.waterAccSeeThroughMs = 0.0;
+                s_perf.waterAccSurfMs = 0.0;
+                s_perf.waterAccSplashMs = 0.0;
+                s_perf.waterSimFrames = 0u;
+                s_perf.waterIdleFrames = 0u;
+            }
+            if (next.gpuValid)
+            {
+                ps2xSafeLog("[perfhud] fps=%.1f worst=%.2f gpu=%.2f fx=%.2f bloom=%.2f shadow=%.2f dof=%.2f water=%.2f\n",
+                            next.fps, next.worstMs, next.gpuFrameMs, next.gpuFxMs, next.gpuBloomMs, next.gpuShadowMs, next.gpuDofMs, next.gpuWaterMs);
+                if (wp.valid) // FEAT-T68
+                {
+                    ps2xSafeLog("[waterperf] total=%.2f setup=%.2f ripple=%.2f foam=%.2f seethru=%.2f surf=%.2f splash=%.2f other=%.2f idle=%.0f%% verts=%u tris=%u res=%ux%u\n",
+                                wp.totalMs, wp.setupMs, wp.rippleMs, wp.foamMs, wp.seeThroughMs, wp.surfMs, wp.splashMs, wp.otherMs,
+                                wp.idlePct, wp.gridVerts, wp.gridTris, wp.resW, wp.resH);
+                }
+            }
+            else
+            {
+                ps2xSafeLog("[perfhud] fps=%.1f worst=%.2f gpu=n/a fx=n/a bloom=n/a shadow=n/a dof=n/a water=n/a\n",
+                            next.fps, next.worstMs);
+                ps2xSafeLog("[waterperf] total=n/a idle=%.0f%% verts=%u tris=%u res=%ux%u\n",
+                            wp.idlePct, wp.gridVerts, wp.gridTris, wp.resW, wp.resH);
+            }
+        }
+    }
+}
+
 void destroyTargets()
 {
     if (s_vk.device == VK_NULL_HANDLE)
         return;
+    perfHudDestroyQueries(); // FEAT-PERFHUD
+    enhanceDestroyTargets(); // FEAT-ENH1
+    sceneryDestroy(); // FEAT-SCN2
+    reliefDestroy(); // FEAT-RELIEF
+    dofDestroy(); // FEAT-DOF1
+    waterDestroy(); // FEAT-WATER1
     if (s_vk.colorView != VK_NULL_HANDLE)
     {
         vkDestroyImageView(s_vk.device, s_vk.colorView, nullptr);
@@ -955,6 +1691,7 @@ bool ensureTargets(uint32_t w, uint32_t h)
         return true;
 
     const auto t_dw0 = std::chrono::steady_clock::now(); // PROBE-V3B
+    ::ps2xFsrVkReleaseFrameContext(); // FEAT-FSR2: its inputs are about to be destroyed; no-op when off
     vkDeviceWaitIdle(s_vk.device);
     const auto t_dw1 = std::chrono::steady_clock::now(); // PROBE-V3B
     const double dwMs = std::chrono::duration<double, std::milli>(t_dw1 - t_dw0).count(); // PROBE-V3B
@@ -968,7 +1705,7 @@ bool ensureTargets(uint32_t w, uint32_t h)
     const bool useMsaa = (s_vk.msaaSamples > VK_SAMPLE_COUNT_1_BIT); // RDG2B
     const VkImageUsageFlags colorUsage = useMsaa
                                              ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
-                                             : (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+                                             : (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT); // FIX-SUN4
 
     if (!createImageAndView(w, h, VK_FORMAT_R8G8B8A8_UNORM, s_vk.msaaSamples, colorUsage,
                             VK_IMAGE_ASPECT_COLOR_BIT, s_vk.colorImage, s_vk.colorMem, s_vk.colorView))
@@ -978,7 +1715,7 @@ bool ensureTargets(uint32_t w, uint32_t h)
     }
 
     if (!createImageAndView(w, h, VK_FORMAT_D32_SFLOAT, s_vk.msaaSamples,
-                            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+                            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, // FEAT-ENH1
                             VK_IMAGE_ASPECT_DEPTH_BIT, s_vk.depthImage, s_vk.depthMem, s_vk.depthView))
     {
         destroyTargets();
@@ -988,7 +1725,7 @@ bool ensureTargets(uint32_t w, uint32_t h)
     if (useMsaa) // RDG2B
     {
         if (!createImageAndView(w, h, VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_1_BIT,
-                                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, // FIX-SUN4
                                 VK_IMAGE_ASPECT_COLOR_BIT, s_vk.resolveImage, s_vk.resolveMem, s_vk.resolveView))
         {
             destroyTargets();
@@ -1047,6 +1784,7 @@ void invalidateCommandBufferState()
     s_vk.dirtyTextures = true;
     s_vk.dirtyPushConstants = true;
     s_vk.curAtInvert = 0; // FIX-FG8
+    s_vk.lastPcHadCutoutOverride = false; // FEAT-T65
     s_vk.dirtyVertexBuffer = true;
     s_vk.dirtyIndexBuffer = true;
 }
@@ -1454,13 +2192,25 @@ void updateDynBuffer(HandleTable<GpuBuffer> &table, uint32_t id, const void *dat
         std::memcpy(static_cast<uint8_t *>(buf.copies[cur].mapped) + offsetBytes, data, static_cast<size_t>(sizeBytes));
     }
 
-    PendingBufferWrite w;
-    w.offset = offsetBytes;
-    w.data.assign(static_cast<const uint8_t *>(data), static_cast<const uint8_t *>(data) + sizeBytes);
+    if (s_vk.framesInFlight <= 1)
+        return;
+
+    auto shared = std::make_shared_for_overwrite<uint8_t[]>(static_cast<size_t>(sizeBytes));
+    std::memcpy(shared.get(), data, static_cast<size_t>(sizeBytes));
+    PendingBufferWrite w{offsetBytes, sizeBytes, std::move(shared)};
+    const int newEnd = offsetBytes + sizeBytes;
     for (uint32_t i = 0; i < s_vk.framesInFlight; ++i)
     {
-        if (i != cur)
-            buf.pending[i].push_back(w);
+        if (i == cur)
+            continue;
+        auto &list = buf.pending[i];
+        const auto tailBegin = list.size() > 8 ? list.end() - 8 : list.begin();
+        list.erase(std::remove_if(tailBegin, list.end(),
+                                  [offsetBytes, newEnd](const PendingBufferWrite &pw) {
+                                      return pw.offset >= offsetBytes && (pw.offset + pw.size) <= newEnd;
+                                  }),
+                   list.end());
+        list.push_back(w);
     }
 }
 
@@ -1632,7 +2382,7 @@ void applyPendingBufferWrites(uint32_t frameIdx)
             uint8_t *dst = static_cast<uint8_t *>(buf.copies[frameIdx].mapped);
             for (const auto &pw : buf.pending[frameIdx])
             {
-                std::memcpy(dst + pw.offset, pw.data.data(), pw.data.size());
+                std::memcpy(dst + pw.offset, pw.data.get(), static_cast<size_t>(pw.size));
             }
             buf.pending[frameIdx].clear();
         }
@@ -1718,6 +2468,21 @@ uint32_t resolveBoundEbo()
             return vao->ebo;
     }
     return s_vk.boundEbo;
+}
+
+// FEAT-ENH2
+void enhTrackDraw(uint32_t count)
+{
+    const PushConstants &pc = s_vk.pc;
+    if (pc.uMode2d != 0 || !(pc.uVpB[3] > 0.5f) || count <= s_vk.enh3dCount || !s_vk.lastVpValid)
+        return;
+    s_vk.enh3dCount = count;
+    std::memcpy(s_vk.enhFlip, pc.uFlip, sizeof(s_vk.enhFlip));
+    std::memcpy(s_vk.enhVpA, pc.uVpA, sizeof(s_vk.enhVpA));
+    std::memcpy(s_vk.enhVpB, pc.uVpB, sizeof(s_vk.enhVpB));
+    std::memcpy(s_vk.enhFbSize, pc.uFbSize, sizeof(s_vk.enhFbSize));
+    s_vk.enhZBias = pc.uZBias;
+    s_vk.enh3dViewport = s_vk.lastVp;
 }
 
 bool prepareDraw()
@@ -1910,9 +2675,33 @@ bool prepareDraw()
     }
     if (fg5On) fg9BindDescT += (probeQpcNow() - fg9DescT0); // PROBE-FG9
 
-    // PERF-RDG4R / FIX-FG7: only push the changed 4-byte-aligned push-constant span.
-    if (s_vk.dirtyPushConstants || !s_vk.lastPcValid)
+    // FEAT-T65: discard sub-threshold alpha on depth-writing blended 3D draws (e.g. monkey nets) while water see-through is active
+    const bool cutoutOverride =
+        (s_vk.enhCutoutThresh > 0) &&
+        (s_vk.pc.uMode2d == 0) &&
+        (s_vk.pc.uTex != 0) &&
+        (s_vk.pc.uTcc == 1) &&
+        (s_vk.pc.uFixAlpha < 0.0f) &&
+        (s_vk.pc.uVpB[3] > 0.5f) &&
+        s_vk.pipeKey.blendEnable &&
+        (s_vk.pipeKey.eqRgb == rdgfx::BlendEq::Add) &&
+        (s_vk.pipeKey.srcRgb == rdgfx::BlendFactor::SrcAlpha) &&
+        (s_vk.pipeKey.dstRgb == rdgfx::BlendFactor::OneMinusSrcAlpha) &&
+        s_vk.pipeKey.depthTest &&
+        s_vk.pipeKey.depthMask &&
+        (s_vk.pc.uAtst == 1);
+    s_vk.curDrawCutoutOverride = cutoutOverride;
+
+    // PERF-RDG4R / FIX-FG7 / FEAT-T65: only push the changed 4-byte-aligned push-constant span.
+    if (s_vk.dirtyPushConstants || !s_vk.lastPcValid || cutoutOverride || s_vk.lastPcHadCutoutOverride)
     {
+        PushConstants effectivePc = s_vk.pc; // FEAT-T65: do not mutate saved GS state
+        if (cutoutOverride)
+        {
+            effectivePc.uAtst = 5; // GEQUAL
+            effectivePc.uAref = s_vk.enhCutoutThresh;
+            effectivePc.uAtInvert = 0;
+        }
         uint32_t byteOff = 0u;
         uint32_t byteSize = 0u;
         if (!s_vk.lastPcValid)
@@ -1922,7 +2711,7 @@ bool prepareDraw()
         }
         else
         {
-            const uint32_t *curW = reinterpret_cast<const uint32_t *>(&s_vk.pc);
+            const uint32_t *curW = reinterpret_cast<const uint32_t *>(&effectivePc);
             const uint32_t *oldW = reinterpret_cast<const uint32_t *>(&s_vk.lastPc);
             constexpr uint32_t kWords = static_cast<uint32_t>(sizeof(PushConstants) / 4u);
             uint32_t firstW = kWords;
@@ -1947,16 +2736,17 @@ bool prepareDraw()
             const int64_t fg5UT0 = fg5On ? probeQpcNow() : 0; // PROBE-FG5
             vkCmdPushConstants(s_vk.cmd, s_vk.pipelineLayout,
                                VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-                               byteOff, byteSize, reinterpret_cast<const uint8_t *>(&s_vk.pc) + byteOff);
+                               byteOff, byteSize, reinterpret_cast<const uint8_t *>(&effectivePc) + byteOff);
             if (fg5On) // PROBE-FG5 / PROBE-FG7
             {
                 fg5UniformTicks += (probeQpcNow() - fg5UT0);
                 ++fg5UniformUpdates;
                 ps2xRdDrawProfAddFg7Pc(1, byteSize);
             }
-            s_vk.lastPc = s_vk.pc;
+            s_vk.lastPc = effectivePc;
             s_vk.lastPcValid = true;
         }
+        s_vk.lastPcHadCutoutOverride = cutoutOverride;
         s_vk.dirtyPushConstants = false;
     }
 
@@ -2007,9 +2797,41 @@ bool prepareDraw()
 
 } // namespace
 
+uint32_t createTexture2DInternal(const void *data, int w, int h, uint32_t mipLevels, const SamplerKey &sampler, bool clearBlackOpaque); // FEAT-T105
+void drawTextureOverlay(uint32_t texId, int texW, int texH,
+                        float srcX, float srcY, float srcW, float srcH,
+                        float dstX, float dstY, float dstW, float dstH,
+                        uint8_t alpha); // FEAT-T105
+
 bool active()
 {
     return s_vk.initialized;
+}
+
+bool waterGetPerfStats(float outMs[8], float &outIdlePct, uint32_t outCounts[4]) // FEAT-T68 FEAT-T69
+{
+    std::lock_guard<std::mutex> lock(s_perf.mtx);
+    const auto &w = s_perf.publishedWater;
+    if (outMs)
+    {
+        outMs[0] = w.totalMs;
+        outMs[1] = w.setupMs;
+        outMs[2] = w.rippleMs;
+        outMs[3] = w.foamMs;
+        outMs[4] = w.seeThroughMs;
+        outMs[5] = w.surfMs;
+        outMs[6] = w.splashMs;
+        outMs[7] = w.otherMs;
+    }
+    outIdlePct = w.idlePct;
+    if (outCounts)
+    {
+        outCounts[0] = w.gridVerts;
+        outCounts[1] = w.gridTris;
+        outCounts[2] = w.resW;
+        outCounts[3] = w.resH;
+    }
+    return w.valid;
 }
 
 bool init()
@@ -2166,6 +2988,10 @@ void setRenderScalePercent(int percent)
     s_renderScalePercent = percent;
 }
 
+static std::atomic<int> s_probeDrawLimit{0}; // PROBE-T63
+static std::atomic<bool> s_probeDumpReq{false}; // PROBE-T63
+static std::atomic<uint32_t> s_probeLast3dCount{0}; // PROBE-T63
+
 void beginFrame()
 {
     if (!s_vk.initialized)
@@ -2192,6 +3018,9 @@ void beginFrame()
         s_vk.curFrameDescMisses = 0;
     }
 
+    enhanceVerifyCollect(frameIdx); // PROBE-ENH1: this slot's fence has completed
+    perfHudBeginFrame(frameIdx, cmd); // FEAT-PERFHUD
+
     s_vk.cmd = cmd;
     s_vk.swapImage = swapImg;
     s_vk.swapW = w; // FIX-R2
@@ -2199,6 +3028,37 @@ void beginFrame()
     s_vk.curFrame = frameIdx;
     s_vk.inRenderPass = false;
     s_vk.firstPassInFrame = true;
+    s_vk.enhEmitPick = s_emitPickOn.load(std::memory_order_relaxed); // FEAT-T112
+    s_vk.enhEmitRuntime = ps2xEnhanceOn() && ps2xEmittersHasEnabled(); // FEAT-T115
+    s_vk.enhTrack = ps2xEnhanceOn() || ps2xEnhanceFgInputsOn() || s_vk.enhEmitPick || s_vk.enhEmitRuntime; // FEAT-ENH2 FEAT-ENH4 FEAT-FSR1 FEAT-T112 FEAT-T115
+    s_vk.seeThroughDraws.clear(); // FEAT-T60
+    s_vk.additiveDraws.clear(); // FEAT-T62
+    if (s_vk.enhEmitPick || s_vk.enhEmitRuntime || !s_vk.emitDraws.empty()) // FEAT-T112 FEAT-T115
+        s_vk.emitDraws.clear();
+    s_vk.stStatIncluded = 0;
+    s_vk.stStatAdditive = 0;
+    s_vk.stStatLowAlpha = 0;
+    s_vk.stStatScreen = 0;
+    s_vk.stStatZWrite = 0; // FEAT-T65
+    s_vk.probe3dDrawIdx = 0; // PROBE-T63
+    s_vk.ready3dTris = 0; // PROBE-T100
+    s_vk.readySceneryInView = false; // PROBE-T102
+    s_vk.readyHasOverlay = false; // PROBE-T102
+    s_vk.readyOverlayAlpha = 0.0f; // PROBE-T102
+    s_vk.readyOverlayRgb[0] = s_vk.readyOverlayRgb[1] = s_vk.readyOverlayRgb[2] = 0u; // PROBE-T102
+    s_vk.readyOverlayTex = false; // PROBE-T102
+    s_vk.probeEnhanceMarkerIdx = -1;
+    s_vk.probeDrawOrder.clear();
+    s_vk.probeDumpingThisFrame = s_probeDumpReq.exchange(false, std::memory_order_relaxed);
+    {
+        const RdEnhanceSettings stEnh = ps2xEnhanceSettings();
+        s_vk.enhRecordSeeThrough = s_vk.enhTrack && stEnh.water.on && stEnh.water.seethrough;
+        s_vk.enhRecordAdditive = s_vk.enhTrack && stEnh.dark.on; // FEAT-T111
+        const int thresh = s_cutoutDepthThresh.load(std::memory_order_relaxed); // FEAT-T65
+        s_vk.enhCutoutThresh = s_vk.enhRecordSeeThrough ? std::clamp(thresh, 0, 96) : 0; // FEAT-T65
+    }
+    ++s_vk.enhHostFrame; // FEAT-FSR1
+    s_vk.enh3dCount = 0; // FEAT-ENH2
     invalidateCommandBufferState(); // PERF-RDG4R
     s_vk.cachedDescSet = VK_NULL_HANDLE;
 
@@ -2273,6 +3133,90 @@ void beginFrame()
     applyPendingBufferWrites(frameIdx);
     s_vk.overlayVertexCursor = 0; // RDG2B
 
+    if (s_vk.holdCaptureFromVkPending) // FEAT-T108
+    {
+        s_vk.holdCaptureFromVkPending = false;
+        const bool useMsaa = (s_vk.msaaSamples > VK_SAMPLE_COUNT_1_BIT && s_vk.resolveImage != VK_NULL_HANDLE);
+        VkImage srcImage = useMsaa ? s_vk.resolveImage : s_vk.colorImage;
+        VkImageLayout &srcLayout = useMsaa ? s_vk.resolveLayout : s_vk.colorLayout;
+        if (srcImage != VK_NULL_HANDLE && srcLayout != VK_IMAGE_LAYOUT_UNDEFINED && s_vk.targetW != 0u && s_vk.targetH != 0u)
+        {
+            const int wantW = static_cast<int>(s_vk.targetW);
+            const int wantH = static_cast<int>(s_vk.targetH);
+            if (s_vk.holdCopyTexId == 0u || s_vk.holdCopyW != wantW || s_vk.holdCopyH != wantH)
+            {
+                if (s_vk.holdCopyTexId != 0u)
+                {
+                    rdgfx_vk::freeTexture(s_vk.holdCopyTexId);
+                    s_vk.holdCopyTexId = 0u;
+                }
+                SamplerKey samp{rdgfx::TextureFilter::Linear, rdgfx::TextureFilter::Linear,
+                                rdgfx::TextureWrap::Clamp, rdgfx::TextureWrap::Clamp};
+                s_vk.holdCopyTexId = createTexture2DInternal(nullptr, wantW, wantH, 1u, samp, false);
+                s_vk.holdCopyW = wantW;
+                s_vk.holdCopyH = wantH;
+            }
+            if (const GpuTexture *tex = s_vk.textures.find(s_vk.holdCopyTexId))
+            {
+                if (srcLayout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
+                {
+                    imageBarrier(cmd, srcImage, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                                 VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                                 VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
+                                 srcLayout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+                }
+                imageBarrier(cmd, tex->image, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                             VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+                             VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+                VkImageBlit blit{};
+                blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                blit.srcOffsets[0] = {0, 0, 0};
+                blit.srcOffsets[1] = {wantW, wantH, 1};
+                blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                blit.dstOffsets[0] = {0, 0, 0};
+                blit.dstOffsets[1] = {wantW, wantH, 1};
+                vkCmdBlitImage(cmd,
+                               srcImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                               tex->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                               1, &blit, VK_FILTER_NEAREST);
+                imageBarrier(cmd, tex->image, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                             VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                             VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                imageBarrier(cmd, srcImage, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                             VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
+                             VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                             VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                             VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+                srcLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                s_vk.holdCopyValid = true;
+            }
+        }
+    }
+    else if (s_vk.holdCaptureFromCpuPending) // FEAT-T108
+    {
+        s_vk.holdCaptureFromCpuPending = false;
+        if (s_vk.holdPendingCpuW > 0 && s_vk.holdPendingCpuH > 0 &&
+            s_vk.holdPendingCpuRgba.size() == static_cast<size_t>(s_vk.holdPendingCpuW) * static_cast<size_t>(s_vk.holdPendingCpuH) * 4u)
+        {
+            if (s_vk.holdCopyTexId != 0u)
+            {
+                rdgfx_vk::freeTexture(s_vk.holdCopyTexId);
+                s_vk.holdCopyTexId = 0u;
+            }
+            SamplerKey samp{rdgfx::TextureFilter::Linear, rdgfx::TextureFilter::Linear,
+                            rdgfx::TextureWrap::Clamp, rdgfx::TextureWrap::Clamp};
+            s_vk.holdCopyTexId = createTexture2DInternal(s_vk.holdPendingCpuRgba.data(),
+                                                         s_vk.holdPendingCpuW, s_vk.holdPendingCpuH, 1u, samp, false);
+            s_vk.holdCopyW = s_vk.holdPendingCpuW;
+            s_vk.holdCopyH = s_vk.holdPendingCpuH;
+            s_vk.holdCopyValid = (s_vk.holdCopyTexId != 0u);
+        }
+        s_vk.holdPendingCpuRgba.clear();
+        s_vk.holdPendingCpuRgba.shrink_to_fit();
+    }
+
     s_vk.frameActive = true;
     if (s_vk.logEnabled) // PROBE-RDG4P
         s_vk.recStartQpc = probeQpcNow();
@@ -2282,6 +3226,191 @@ void endFrame()
 {
     if (!s_vk.initialized || !s_vk.frameActive)
         return;
+    s_probeLast3dCount.store(s_vk.probe3dDrawIdx, std::memory_order_relaxed); // PROBE-T63
+    if (ps2xReadyLogEnabled()) // PROBE-T100 PROBE-T102
+    {
+        const auto nowTp = std::chrono::steady_clock::now();
+        static bool s_hasPrevFrameTp = false;
+        static std::chrono::steady_clock::time_point s_prevFrameTp{};
+        if (s_hasPrevFrameTp)
+        {
+            const double dtMs = std::chrono::duration<double, std::milli>(nowTp - s_prevFrameTp).count();
+            if (dtMs > 200.0)
+            {
+                ps2xReadyLog(nullptr, "gamestall", "dt=%.1f", dtMs);
+            }
+        }
+        s_prevFrameTp = nowTp;
+        s_hasPrevFrameTp = true;
+
+        static bool s_readyHas3d = false;
+        static uint32_t s_readyPrevBatches = 0;
+        static uint64_t s_readyPrevTris = 0;
+        const bool has3d = (s_vk.probe3dDrawIdx > 0u);
+        if (has3d != s_readyHas3d)
+        {
+            if (has3d)
+            {
+                ps2xReadyLog(nullptr, "view3d", "state=resume batches=%u tris=%llu",
+                             s_vk.probe3dDrawIdx, static_cast<unsigned long long>(s_vk.ready3dTris));
+            }
+            else
+            {
+                ps2xReadyLog(nullptr, "view3d", "state=stop batches=0 tris=0 prevBatches=%u prevTris=%llu",
+                             s_readyPrevBatches, static_cast<unsigned long long>(s_readyPrevTris));
+            }
+            s_readyHas3d = has3d;
+        }
+        if (has3d)
+        {
+            s_readyPrevBatches = s_vk.probe3dDrawIdx;
+            s_readyPrevTris = s_vk.ready3dTris;
+        }
+
+        if (ps2xReadyIsLevel())
+        {
+            const uint64_t rseq = ps2xReadyStageSeq();
+            const double sinceMs = ps2xReadySinceEntryMs();
+            if (rseq != 0 && sinceMs >= 0.0 && sinceMs <= 8000.0)
+            {
+                static uint64_t s_frameSeq = 0;
+                static uint32_t s_frameLines = 0;
+                static bool s_hasPrev = false;
+                static uint32_t s_prevBatches = 0;
+                static uint64_t s_prevTris = 0;
+                static bool s_prevScnView = false;
+                static int s_prevAlphaPct = -1;
+                static uint8_t s_prevRgb[3] = {0, 0, 0};
+                static bool s_prevTex = false;
+
+                if (rseq != s_frameSeq)
+                {
+                    s_frameSeq = rseq;
+                    s_frameLines = 0;
+                    s_hasPrev = false;
+                }
+
+                if (s_frameLines < 400u)
+                {
+                    const uint32_t batches = s_vk.probe3dDrawIdx;
+                    const uint64_t tris = s_vk.ready3dTris;
+                    const bool scnView = s_vk.readySceneryInView;
+                    const float alpha = s_vk.readyHasOverlay ? s_vk.readyOverlayAlpha : 0.0f;
+                    const int alphaPct = static_cast<int>(std::lround(alpha * 100.0f));
+                    const uint8_t r = s_vk.readyHasOverlay ? s_vk.readyOverlayRgb[0] : 0u;
+                    const uint8_t g = s_vk.readyHasOverlay ? s_vk.readyOverlayRgb[1] : 0u;
+                    const uint8_t b = s_vk.readyHasOverlay ? s_vk.readyOverlayRgb[2] : 0u;
+                    const bool ftex = s_vk.readyHasOverlay && s_vk.readyOverlayTex;
+
+                    const bool changed = !s_hasPrev ||
+                                         batches != s_prevBatches ||
+                                         tris != s_prevTris ||
+                                         scnView != s_prevScnView ||
+                                         alphaPct != s_prevAlphaPct ||
+                                         r != s_prevRgb[0] || g != s_prevRgb[1] || b != s_prevRgb[2] ||
+                                         ftex != s_prevTex;
+                    if (changed)
+                    {
+                        s_hasPrev = true;
+                        s_prevBatches = batches;
+                        s_prevTris = tris;
+                        s_prevScnView = scnView;
+                        s_prevAlphaPct = alphaPct;
+                        s_prevRgb[0] = r; s_prevRgb[1] = g; s_prevRgb[2] = b;
+                        s_prevTex = ftex;
+                        ++s_frameLines;
+                        ps2xReadyLog(nullptr, "frame",
+                                     "batches=%u tris=%llu scnView=%d fadeA=%.2f fadeRgb=%u,%u,%u fadeTex=%d",
+                                     batches,
+                                     static_cast<unsigned long long>(tris),
+                                     scnView ? 1 : 0,
+                                     alpha,
+                                     static_cast<unsigned>(r),
+                                     static_cast<unsigned>(g),
+                                     static_cast<unsigned>(b),
+                                     ftex ? 1 : 0);
+                    }
+                }
+            }
+        }
+    }
+    if (s_vk.probeDumpingThisFrame)
+    {
+        s_vk.probeDumpingThisFrame = false;
+        std::error_code ec;
+        std::filesystem::create_directories("logs", ec);
+        std::ofstream f("logs/draw_order.txt", std::ios::trunc);
+        uint32_t runs = 0;
+        if (f.is_open())
+        {
+            auto sameState = [](const RdVkState::DrawOrderEntry &a, const RdVkState::DrawOrderEntry &b) {
+                return a.blendEnable == b.blendEnable && a.eqRgb == b.eqRgb &&
+                       a.srcRgb == b.srcRgb && a.dstRgb == b.dstRgb &&
+                       a.depthTest == b.depthTest && a.depthMask == b.depthMask &&
+                       a.depthFunc == b.depthFunc && a.uAtst == b.uAtst &&
+                       a.uAref == b.uAref && a.uAtInvert == b.uAtInvert &&
+                       a.uTex == b.uTex && a.uTcc == b.uTcc &&
+                       a.uFixAlpha == b.uFixAlpha && a.persp == b.persp &&
+                       a.cutoutThresh == b.cutoutThresh &&
+                       std::strcmp(a.t62Class, b.t62Class) == 0;
+            };
+            bool markerWritten = false;
+            const size_t n = s_vk.probeDrawOrder.size();
+            size_t i = 0;
+            while (i < n)
+            {
+                const auto &e0 = s_vk.probeDrawOrder[i];
+                size_t j = i + 1;
+                uint64_t sumVerts = e0.verts;
+                while (j < n && sameState(e0, s_vk.probeDrawOrder[j]))
+                {
+                    sumVerts += s_vk.probeDrawOrder[j].verts;
+                    ++j;
+                }
+                const uint32_t firstIdx = e0.idx;
+                const uint32_t lastIdx = s_vk.probeDrawOrder[j - 1].idx;
+                const uint32_t drawCount = static_cast<uint32_t>(j - i);
+                if (!markerWritten && s_vk.probeEnhanceMarkerIdx >= 0 &&
+                    static_cast<int>(firstIdx) > s_vk.probeEnhanceMarkerIdx)
+                {
+                    f << "--- ENHANCE / waterDraw after 3D draw " << s_vk.probeEnhanceMarkerIdx << " ---\n";
+                    markerWritten = true;
+                }
+                f << firstIdx << "-" << lastIdx
+                  << " draws=" << drawCount
+                  << " verts=" << sumVerts
+                  << " class=" << e0.t62Class
+                  << " blend=" << (e0.blendEnable ? 1 : 0)
+                  << " eq=" << static_cast<int>(e0.eqRgb)
+                  << " src=" << static_cast<int>(e0.srcRgb)
+                  << " dst=" << static_cast<int>(e0.dstRgb)
+                  << " zTest=" << (e0.depthTest ? 1 : 0)
+                  << " zMask=" << (e0.depthMask ? 1 : 0)
+                  << " zFunc=" << static_cast<int>(e0.depthFunc)
+                  << " atst=" << e0.uAtst
+                  << " aref=" << e0.uAref
+                  << " atInv=" << e0.uAtInvert
+                  << " tex=" << e0.uTex
+                  << " tcc=" << e0.uTcc
+                  << " fixA=" << e0.uFixAlpha
+                  << " persp=" << (e0.persp ? 1 : 0)
+                  << " cutout=" << e0.cutoutThresh
+                  << "\n";
+                ++runs;
+                if (!markerWritten && s_vk.probeEnhanceMarkerIdx >= 0 &&
+                    static_cast<int>(lastIdx) >= s_vk.probeEnhanceMarkerIdx)
+                {
+                    f << "--- ENHANCE / waterDraw after 3D draw " << s_vk.probeEnhanceMarkerIdx << " ---\n";
+                    markerWritten = true;
+                }
+                i = j;
+            }
+            if (!markerWritten && s_vk.probeEnhanceMarkerIdx >= 0)
+                f << "--- ENHANCE / waterDraw after 3D draw " << s_vk.probeEnhanceMarkerIdx << " ---\n";
+        }
+        ps2xSafeLog("[probe] draw order written: %u draws, %u runs\n",
+                    static_cast<unsigned>(s_vk.probeDrawOrder.size()), runs);
+    }
 
     // FIX-V3G: submit batched upload commands before main frame command buffer
     if (s_vk.curFrame < s_vk.frameUploadCmd.size() && s_vk.frameUploadCmd[s_vk.curFrame] != VK_NULL_HANDLE)
@@ -2303,6 +3432,16 @@ void endFrame()
     {
         endStartQpc = probeQpcNow();
         s_vk.curFrameRecMs = (s_vk.recStartQpc != 0) ? probeQpcToMs(endStartQpc - s_vk.recStartQpc) : 0.0;
+    }
+
+    const float holdOverlayAlpha = ::ps2xLevelHoldOverlayAlpha(); // FEAT-T104 FEAT-T108
+    if (holdOverlayAlpha > 0.001f && s_vk.holdCopyValid && s_vk.holdCopyTexId != 0u &&
+        s_vk.holdCopyW > 0 && s_vk.holdCopyH > 0 && s_vk.targetW != 0u && s_vk.targetH != 0u)
+    {
+        const uint8_t aByte = static_cast<uint8_t>(std::clamp(std::lround(holdOverlayAlpha * 255.0f), 1L, 255L));
+        drawTextureOverlay(s_vk.holdCopyTexId, s_vk.holdCopyW, s_vk.holdCopyH,
+                           0.0f, 0.0f, static_cast<float>(s_vk.holdCopyW), static_cast<float>(s_vk.holdCopyH),
+                           0.0f, 0.0f, static_cast<float>(s_vk.targetW), static_cast<float>(s_vk.targetH), aByte);
     }
 
     if (s_vk.inRenderPass)
@@ -2357,13 +3496,21 @@ void endFrame()
     ps2xSdlImGuiRecord(s_vk.cmd, s_vk.swapImage, ps2xSdlVkCurrentSwapView(), s_vk.swapW, s_vk.swapH); // FIX-R2
 #endif // DBG1
 
+    // FEAT-FSR2: the frame generation swapchain takes its images in SHADER_READ_ONLY, not PRESENT_SRC.
+    const bool fsrSwap = ::ps2xFsrVkActive();
     imageBarrier(s_vk.cmd, s_vk.swapImage, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
                  VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                 VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 0,
-                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+                 fsrSwap ? VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT,
+                 fsrSwap ? VK_ACCESS_2_SHADER_READ_BIT : 0,
+                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                 fsrSwap ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
 
+    perfHudEndFrame(s_vk.enh3dCount > 0u); // FEAT-PERFHUD
     ps2xSdlVkEndRdFrame();
     s_vk.frameActive = false;
+    s_vk.lastPresentWasVk = true; // FEAT-T108
+    if (holdOverlayAlpha <= 0.001f)
+        s_vk.hasLastLiveVkFrame = true;
 
     ++s_vk.statFrames;
     if (s_vk.logEnabled)
@@ -2494,7 +3641,8 @@ void setUniformInt(rdgfx::Uniform u, int v)
     }
     ++s_vk.statUniformSets; // PROBE-RDG3B
     s_vk.dirtyPushConstants = true;
-    s_vk.curAtInvert = 0; // FIX-FG8 // PERF-RDG4R
+    s_vk.curAtInvert = 0; // FIX-FG8
+    s_vk.lastPcHadCutoutOverride = false; // FEAT-T65 // PERF-RDG4R
     switch (u)
     {
     case rdgfx::Uniform::Mode2d: s_vk.pc.uMode2d = v; break;
@@ -2529,7 +3677,8 @@ void setUniformFloat(rdgfx::Uniform u, float v)
     }
     ++s_vk.statUniformSets; // PROBE-RDG3B
     s_vk.dirtyPushConstants = true;
-    s_vk.curAtInvert = 0; // FIX-FG8 // PERF-RDG4R
+    s_vk.curAtInvert = 0; // FIX-FG8
+    s_vk.lastPcHadCutoutOverride = false; // FEAT-T65 // PERF-RDG4R
     switch (u)
     {
     case rdgfx::Uniform::ZBias: s_vk.pc.uZBias = v; break;
@@ -2556,7 +3705,8 @@ void setUniformVec2(rdgfx::Uniform u, const float *v)
     }
     ++s_vk.statUniformSets; // PROBE-RDG3B
     s_vk.dirtyPushConstants = true;
-    s_vk.curAtInvert = 0; // FIX-FG8 // PERF-RDG4R
+    s_vk.curAtInvert = 0; // FIX-FG8
+    s_vk.lastPcHadCutoutOverride = false; // FEAT-T65 // PERF-RDG4R
     if (u == rdgfx::Uniform::FbSize)
     {
         s_vk.pc.uFbSize[0] = v[0];
@@ -2582,7 +3732,8 @@ void setUniformVec3Immediate(rdgfx::Uniform u, const float *v)
     }
     ++s_vk.statUniformSets; // PROBE-RDG3B
     s_vk.dirtyPushConstants = true;
-    s_vk.curAtInvert = 0; // FIX-FG8 // PERF-RDG4R
+    s_vk.curAtInvert = 0; // FIX-FG8
+    s_vk.lastPcHadCutoutOverride = false; // FEAT-T65 // PERF-RDG4R
     if (u == rdgfx::Uniform::Flip)
     {
         s_vk.pc.uFlip[0] = v[0];
@@ -2610,7 +3761,8 @@ void setUniformVec4(rdgfx::Uniform u, const float *v)
     }
     ++s_vk.statUniformSets; // PROBE-RDG3B
     s_vk.dirtyPushConstants = true;
-    s_vk.curAtInvert = 0; // FIX-FG8 // PERF-RDG4R
+    s_vk.curAtInvert = 0; // FIX-FG8
+    s_vk.lastPcHadCutoutOverride = false; // FEAT-T65 // PERF-RDG4R
     if (u == rdgfx::Uniform::VpA)
         std::memcpy(s_vk.pc.uVpA, v, 4 * sizeof(float));
     else if (u == rdgfx::Uniform::VpB)
@@ -2627,6 +3779,7 @@ void setFog(float r, float g, float b, float enable) // FIX-E1c
     s_vk.pc.uFog[3] = enable;
     s_vk.dirtyPushConstants = true;
     s_vk.curAtInvert = 0; // FIX-FG8
+    s_vk.lastPcHadCutoutOverride = false; // FEAT-T65
 }
 
 void flushBatch() {}
@@ -2935,6 +4088,270 @@ void enableVertexAttribute(uint32_t)
                     first, count);
     };
 
+bool probeHandle3dDraw(uint32_t vertCount) // PROBE-T63: count, optionally dump, and enforce 3D draw limit
+{
+    const bool is3d = (s_vk.pc.uMode2d == 0) && (((s_vk.pipeKey.colorMask & 0x07u) != 0u) || s_vk.pipeKey.depthMask);
+    if (!is3d)
+        return true;
+    const uint32_t drawIdx = ++s_vk.probe3dDrawIdx;
+    s_vk.ready3dTris += vertCount / 3u; // PROBE-T100
+    if (s_vk.probeDumpingThisFrame)
+    {
+        RdVkState::DrawOrderEntry e{};
+        e.idx = drawIdx;
+        e.verts = vertCount;
+        e.blendEnable = s_vk.pipeKey.blendEnable;
+        e.eqRgb = s_vk.pipeKey.eqRgb;
+        e.srcRgb = s_vk.pipeKey.srcRgb;
+        e.dstRgb = s_vk.pipeKey.dstRgb;
+        e.depthTest = s_vk.pipeKey.depthTest;
+        e.depthMask = s_vk.pipeKey.depthMask;
+        e.depthFunc = s_vk.pipeKey.depthFunc;
+        e.uAtst = s_vk.pc.uAtst;
+        e.uAref = s_vk.pc.uAref;
+        e.uAtInvert = s_vk.pc.uAtInvert;
+        e.uTex = s_vk.pc.uTex;
+        e.uTcc = s_vk.pc.uTcc;
+        e.uFixAlpha = s_vk.pc.uFixAlpha;
+        e.persp = (s_vk.pc.uVpB[3] > 0.5f);
+        e.cutoutThresh = s_vk.curDrawCutoutOverride ? s_vk.enhCutoutThresh : 0; // FEAT-T65
+        if (!e.blendEnable && e.depthMask)
+            e.t62Class = "opaque";
+        else if (!e.depthTest || e.depthFunc == rdgfx::DepthFunc::Always || !e.persp || e.uTex == 0)
+            e.t62Class = "screen";
+        else if (e.blendEnable && (e.eqRgb != rdgfx::BlendEq::Add || e.dstRgb == rdgfx::BlendFactor::One))
+            e.t62Class = "additive";
+        else if (e.uFixAlpha >= 0.0f || e.uTcc == 0)
+            e.t62Class = "lowalpha";
+        else if (e.depthMask) // FEAT-T65
+            e.t62Class = "zwrite";
+        else
+            e.t62Class = "included";
+        s_vk.probeDrawOrder.push_back(e);
+    }
+    const int limit = s_probeDrawLimit.load(std::memory_order_relaxed);
+    if (limit > 0 && static_cast<int>(drawIdx) > limit)
+        return false;
+    return true;
+}
+
+void probeTrack2dOverlay(bool indexed, uint32_t first, uint32_t count, VkIndexType idxType) // PROBE-T102
+{
+    if (s_vk.pc.uMode2d == 0 || (s_vk.pipeKey.colorMask & 0x07u) == 0u || count < 3u || count > 64u)
+        return;
+    if (!ps2xReadyIsLevel())
+        return;
+    const double sinceMs = ps2xReadySinceEntryMs();
+    if (sinceMs < 0.0 || sinceMs > 8000.0)
+        return;
+
+    VkDeviceSize vbOff = 0;
+    const uint32_t activeVbo = resolveBoundVbo(&vbOff);
+    const GpuBuffer *vbo = s_vk.vbos.find(activeVbo);
+    if (!vbo || s_vk.curFrame >= vbo->copies.size() || !vbo->copies[s_vk.curFrame].mapped)
+        return;
+    const uint8_t *vbBase = static_cast<const uint8_t *>(vbo->copies[s_vk.curFrame].mapped);
+
+    const uint8_t *ibBase = nullptr;
+    size_t ibSize = 0;
+    if (indexed)
+    {
+        const uint32_t activeEbo = resolveBoundEbo();
+        const GpuBuffer *ebo = s_vk.ebos.find(activeEbo);
+        if (!ebo || s_vk.curFrame >= ebo->copies.size() || !ebo->copies[s_vk.curFrame].mapped)
+            return;
+        ibBase = static_cast<const uint8_t *>(ebo->copies[s_vk.curFrame].mapped);
+        ibSize = static_cast<size_t>(ebo->sizeBytes);
+    }
+
+    float minX = 1e30f, minY = 1e30f, maxX = -1e30f, maxY = -1e30f;
+    uint8_t maxA = 0u, bestR = 0u, bestG = 0u, bestB = 0u;
+    for (uint32_t i = 0; i < count; ++i)
+    {
+        uint32_t vIdx = first + i;
+        if (indexed)
+        {
+            if (idxType == VK_INDEX_TYPE_UINT32)
+            {
+                const size_t ioff = static_cast<size_t>(first + i) * 4u;
+                if (ioff + 4u > ibSize) return;
+                std::memcpy(&vIdx, ibBase + ioff, 4u);
+            }
+            else
+            {
+                const size_t ioff = static_cast<size_t>(first + i) * 2u;
+                if (ioff + 2u > ibSize) return;
+                uint16_t idx16 = 0;
+                std::memcpy(&idx16, ibBase + ioff, 2u);
+                vIdx = idx16;
+            }
+        }
+        const size_t vByteOff = static_cast<size_t>(vbOff) + static_cast<size_t>(vIdx) * 32u;
+        if (vByteOff + 32u > static_cast<size_t>(vbo->sizeBytes))
+            return;
+        float pos[2]{};
+        uint8_t col[4]{};
+        std::memcpy(pos, vbBase + vByteOff, 8u);
+        std::memcpy(col, vbBase + vByteOff + 16u, 4u);
+        minX = std::min(minX, pos[0]); maxX = std::max(maxX, pos[0]);
+        minY = std::min(minY, pos[1]); maxY = std::max(maxY, pos[1]);
+        if (i == 0u || col[3] >= maxA)
+        {
+            maxA = col[3];
+            bestR = col[0];
+            bestG = col[1];
+            bestB = col[2];
+        }
+    }
+
+    const float fbW = (s_vk.pc.uFbSize[0] > 1.0f) ? s_vk.pc.uFbSize[0] : static_cast<float>(s_vk.vpW > 0 ? s_vk.vpW : s_vk.targetW);
+    const float fbH = (s_vk.pc.uFbSize[1] > 1.0f) ? s_vk.pc.uFbSize[1] : static_cast<float>(s_vk.vpH > 0 ? s_vk.vpH : s_vk.targetH);
+    if (fbW <= 1.0f || fbH <= 1.0f)
+        return;
+    if ((maxX - minX) < fbW * 0.85f || (maxY - minY) < fbH * 0.85f)
+        return;
+
+    float effAlpha = 1.0f;
+    if (s_vk.pipeKey.blendEnable)
+    {
+        if (s_vk.pc.uFixAlpha >= 0.0f)
+            effAlpha = std::clamp(s_vk.pc.uFixAlpha, 0.0f, 1.0f);
+        else
+            effAlpha = std::clamp(static_cast<float>(maxA) / 255.0f, 0.0f, 1.0f);
+    }
+    if (!s_vk.readyHasOverlay || effAlpha >= s_vk.readyOverlayAlpha)
+    {
+        s_vk.readyHasOverlay = true;
+        s_vk.readyOverlayAlpha = effAlpha;
+        s_vk.readyOverlayRgb[0] = bestR;
+        s_vk.readyOverlayRgb[1] = bestG;
+        s_vk.readyOverlayRgb[2] = bestB;
+        s_vk.readyOverlayTex = (s_vk.pc.uTex != 0);
+    }
+}
+
+static void recordSeeThroughDraw(bool indexed, uint32_t first, uint32_t count, uint32_t firstInst, VkIndexType idxType) // FEAT-T60 FEAT-T62 FEAT-T65 FEAT-T111
+{
+    if ((!s_vk.enhRecordSeeThrough && !s_vk.enhRecordAdditive) || s_vk.pc.uMode2d != 0 ||
+        (!s_vk.pipeKey.blendEnable && s_vk.pipeKey.depthMask) ||
+        (s_vk.pipeKey.colorMask & 0x07u) == 0u ||
+        s_vk.lastBoundVb == VK_NULL_HANDLE || s_vk.lastBoundDescSet == VK_NULL_HANDLE || !s_vk.lastVpValid)
+        return;
+
+    const bool isScreen = !s_vk.pipeKey.depthTest || s_vk.pipeKey.depthFunc == rdgfx::DepthFunc::Always ||
+                          !(s_vk.pc.uVpB[3] > 0.5f) || s_vk.pc.uTex == 0;
+    const bool isScreenGeo = !s_vk.pipeKey.depthTest || s_vk.pipeKey.depthFunc == rdgfx::DepthFunc::Always ||
+                             !(s_vk.pc.uVpB[3] > 0.5f);
+    const bool isAdditive = s_vk.pipeKey.blendEnable &&
+                            (s_vk.pipeKey.eqRgb != rdgfx::BlendEq::Add || s_vk.pipeKey.dstRgb == rdgfx::BlendFactor::One);
+    const bool isLowAlpha = (s_vk.pc.uFixAlpha >= 0.0f) || (s_vk.pc.uTcc == 0);
+    if (isAdditive && !isScreenGeo && (!isScreen || s_vk.enhRecordAdditive))
+    {
+        ++s_vk.stStatAdditive;
+        RdVkState::SeeThroughDraw d{};
+        d.pc = s_vk.pc;
+        d.descSet = s_vk.lastBoundDescSet;
+        d.vb = s_vk.lastBoundVb;
+        d.vbOffset = s_vk.lastBoundVbOffset;
+        if (indexed)
+        {
+            d.ib = s_vk.lastBoundIb;
+            d.idxType = idxType;
+        }
+        d.vp = s_vk.lastVp;
+        d.sc = computeVkScissor();
+        d.depthFunc = s_vk.pipeKey.depthFunc;
+        d.srcRgb = s_vk.pipeKey.srcRgb;
+        d.eqRgb = s_vk.pipeKey.eqRgb;
+        d.cull = s_vk.pipeKey.cull;
+        d.indexed = indexed;
+        d.first = first;
+        d.count = count;
+        d.firstInst = firstInst;
+        s_vk.additiveDraws.push_back(d);
+    }
+    else if (!s_vk.enhRecordSeeThrough)
+    {
+        return;
+    }
+    else if (isScreen)
+    {
+        ++s_vk.stStatScreen;
+    }
+    else if (isLowAlpha)
+    {
+        ++s_vk.stStatLowAlpha;
+    }
+    else if (s_vk.pipeKey.depthMask) // FEAT-T65: depth-writing draws are already in scene depth
+    {
+        ++s_vk.stStatZWrite;
+    }
+    else
+    {
+        ++s_vk.stStatIncluded;
+        RdVkState::SeeThroughDraw d{}; // FEAT-T61
+        d.pc = s_vk.pc;
+        d.descSet = s_vk.lastBoundDescSet;
+        d.vb = s_vk.lastBoundVb;
+        d.vbOffset = s_vk.lastBoundVbOffset;
+        if (indexed)
+        {
+            d.ib = s_vk.lastBoundIb;
+            d.idxType = idxType;
+        }
+        d.vp = s_vk.lastVp;
+        d.sc = computeVkScissor();
+        d.depthFunc = s_vk.pipeKey.depthFunc;
+        d.cull = s_vk.pipeKey.cull;
+        d.indexed = indexed;
+        d.first = first;
+        d.count = count;
+        d.firstInst = firstInst;
+        s_vk.seeThroughDraws.push_back(d);
+    }
+}
+
+static void recordEmitDraw(bool indexed, uint32_t first, uint32_t count, VkIndexType idxType) // FEAT-T112 FEAT-T115
+{
+    if ((!s_vk.enhEmitPick && !s_vk.enhEmitRuntime) || s_vk.pc.uMode2d != 0 ||
+        ((s_vk.pipeKey.colorMask & 0x07u) == 0u && !s_vk.pipeKey.depthMask) ||
+        !s_vk.lastVpValid || count < 3u)
+        return;
+
+    const bool isAdditive = s_vk.pipeKey.blendEnable &&
+                            (s_vk.pipeKey.eqRgb != rdgfx::BlendEq::Add || s_vk.pipeKey.dstRgb == rdgfx::BlendFactor::One);
+    const bool isScreenGeo = !s_vk.pipeKey.depthTest || s_vk.pipeKey.depthFunc == rdgfx::DepthFunc::Always ||
+                             !(s_vk.pc.uVpB[3] > 0.5f);
+    if (!s_vk.enhEmitPick && (!isAdditive || isScreenGeo || s_vk.pipeKey.depthMask || s_vk.pc.uTex == 0))
+        return;
+
+    RdVkState::EmitDrawRecord d{};
+    d.pc = s_vk.pc;
+    d.vp = s_vk.lastVp;
+    d.sc = computeVkScissor();
+    d.texId = (s_vk.pc.uTex != 0) ? s_vk.boundTex[0] : 0u;
+    d.vboId = resolveBoundVbo(&d.vbOffset);
+    if (d.vboId == 0u)
+        return;
+    if (indexed)
+    {
+        d.eboId = resolveBoundEbo();
+        if (d.eboId == 0u)
+            return;
+        d.idxType = idxType;
+    }
+    d.indexed = indexed;
+    d.first = first;
+    d.count = count;
+    d.depthTest = s_vk.pipeKey.depthTest;
+    d.depthMask = s_vk.pipeKey.depthMask;
+    d.depthFunc = s_vk.pipeKey.depthFunc;
+    d.blendEnable = s_vk.pipeKey.blendEnable;
+    d.isAdditive = isAdditive;
+    d.isScreenGeo = isScreenGeo;
+    s_vk.emitDraws.push_back(d);
+}
+
 void drawArrays(rdgfx::PrimitiveTopology, int first, int count)
 {
     ProbeDrawScope drawProbe; // PROBE-RDG4P
@@ -2947,10 +4364,19 @@ void drawArrays(rdgfx::PrimitiveTopology, int first, int count)
     }
     if (!prepareDraw())
         return;
+    if (!probeHandle3dDraw(static_cast<uint32_t>(count))) // PROBE-T63
+        return;
+    if (s_vk.pc.uMode2d != 0 && ps2xReadyLogEnabled()) // PROBE-T102
+        probeTrack2dOverlay(false, static_cast<uint32_t>(first), static_cast<uint32_t>(count), VK_INDEX_TYPE_UINT16);
     const bool fg5On = fg5ProfActive(); // PROBE-FG5 // FEAT-FG6
     const int64_t fg5DrawT0 = fg5On ? probeQpcNow() : 0; // PROBE-FG5
-    const uint32_t firstInst = fg6StateCacheEnabled() ? (s_vk.curAtInvert != 0 ? 1u : 0u) : 0u; // FIX-FG8
+    const uint32_t firstInst = (fg6StateCacheEnabled() && !s_vk.curDrawCutoutOverride) ? (s_vk.curAtInvert != 0 ? 1u : 0u) : 0u; // FIX-FG8 FEAT-T65
     vkCmdDraw(s_vk.cmd, static_cast<uint32_t>(count), 1, static_cast<uint32_t>(first), firstInst); // FIX-FG8
+    recordSeeThroughDraw(false, static_cast<uint32_t>(first), static_cast<uint32_t>(count), firstInst, VK_INDEX_TYPE_UINT16); // FEAT-T60 FEAT-T62 FEAT-T65
+    if (s_vk.enhEmitPick || s_vk.enhEmitRuntime) // FEAT-T112 FEAT-T115
+        recordEmitDraw(false, static_cast<uint32_t>(first), static_cast<uint32_t>(count), VK_INDEX_TYPE_UINT16);
+    if (s_vk.enhTrack) // FEAT-ENH2
+        enhTrackDraw(count);
     if (fg5On) // PROBE-FG5
         ps2xRdDrawProfAddVk(0, 0, probeQpcNow() - fg5DrawT0, 0, 0, 1);
 }
@@ -2967,11 +4393,15 @@ void drawIndexed(rdgfx::PrimitiveTopology, uint32_t first, uint32_t count, bool 
     }
     if (!prepareDraw())
         return;
+    if (!probeHandle3dDraw(count)) // PROBE-T63
+        return;
     const bool fg5On = fg5ProfActive(); // PROBE-FG5 // FEAT-FG6
     const int64_t fg5IbT0 = fg5On ? probeQpcNow() : 0; // PROBE-FG5
     uint64_t fg5IbChg = 0; // PROBE-FG5
     // PERF-RDG4R: only resolve and bind index buffer when dirty or index type changed.
     const VkIndexType idxType = idx32 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16;
+    if (s_vk.pc.uMode2d != 0 && ps2xReadyLogEnabled()) // PROBE-T102
+        probeTrack2dOverlay(true, first, count, idxType);
     if (s_vk.dirtyIndexBuffer || s_vk.lastBoundIb == VK_NULL_HANDLE || idxType != s_vk.lastBoundIbType)
     {
         const uint32_t activeEbo = resolveBoundEbo(); // FIX-RDG3C
@@ -2992,8 +4422,13 @@ void drawIndexed(rdgfx::PrimitiveTopology, uint32_t first, uint32_t count, bool 
         s_vk.dirtyIndexBuffer = false;
     }
     const int64_t fg5DrawT0 = fg5On ? probeQpcNow() : 0; // PROBE-FG5
-    const uint32_t firstInst = fg6StateCacheEnabled() ? (s_vk.curAtInvert != 0 ? 1u : 0u) : 0u; // FIX-FG8
+    const uint32_t firstInst = (fg6StateCacheEnabled() && !s_vk.curDrawCutoutOverride) ? (s_vk.curAtInvert != 0 ? 1u : 0u) : 0u; // FIX-FG8 FEAT-T65
     vkCmdDrawIndexed(s_vk.cmd, count, 1, first, 0, firstInst); // FIX-FG8
+    recordSeeThroughDraw(true, first, count, firstInst, idxType); // FEAT-T60 FEAT-T62 FEAT-T65
+    if (s_vk.enhEmitPick || s_vk.enhEmitRuntime) // FEAT-T112 FEAT-T115
+        recordEmitDraw(true, first, count, idxType);
+    if (s_vk.enhTrack) // FEAT-ENH2
+        enhTrackDraw(count);
     if (fg5On) // PROBE-FG5 / PROBE-FG9
     {
         const int64_t fg5T1 = probeQpcNow();
@@ -3570,6 +5005,7 @@ void drawTextureOverlay(uint32_t texId, int texW, int texH,
     // PERF-RDG4R: mark dirty before overlay draw
     s_vk.dirtyPushConstants = true;
     s_vk.curAtInvert = 0; // FIX-FG8
+    s_vk.lastPcHadCutoutOverride = false; // FEAT-T65
     s_vk.dirtyPipeline = true;
     s_vk.dirtyViewport = true;
     s_vk.dirtyScissor = true;
@@ -3597,6 +5033,7 @@ void drawTextureOverlay(uint32_t texId, int texW, int texH,
     // PERF-RDG4R: mark dirty after restoring state
     s_vk.dirtyPushConstants = true;
     s_vk.curAtInvert = 0; // FIX-FG8
+    s_vk.lastPcHadCutoutOverride = false; // FEAT-T65
     s_vk.dirtyPipeline = true;
     s_vk.dirtyViewport = true;
     s_vk.dirtyScissor = true;
@@ -3688,6 +5125,7 @@ static void drawQuad2d(uint32_t texId,
     s_vk.boundTex[1] = 0u;
     s_vk.dirtyPushConstants = true;
     s_vk.curAtInvert = 0; // FIX-FG8
+    s_vk.lastPcHadCutoutOverride = false; // FEAT-T65
     s_vk.dirtyPipeline = true;
     s_vk.dirtyViewport = true;
     s_vk.dirtyScissor = true;
@@ -3713,6 +5151,7 @@ static void drawQuad2d(uint32_t texId,
     s_vk.boundTex[1] = savedTex1;
     s_vk.dirtyPushConstants = true;
     s_vk.curAtInvert = 0; // FIX-FG8
+    s_vk.lastPcHadCutoutOverride = false; // FEAT-T65
     s_vk.dirtyPipeline = true;
     s_vk.dirtyViewport = true;
     s_vk.dirtyScissor = true;
@@ -3774,6 +5213,7 @@ static void prepareCompositeState(int tw, int th,
     s_vk.dirtyTextures = true;
     s_vk.dirtyPushConstants = true;
     s_vk.curAtInvert = 0; // FIX-FG8
+    s_vk.lastPcHadCutoutOverride = false; // FEAT-T65
     s_vk.dirtyVertexBuffer = true;
     s_vk.dirtyIndexBuffer = true;
 }
@@ -3873,6 +5313,7 @@ void drawClassicAdditive(const uint8_t *rgba, int w, int h, int strideBytes) // 
     if (cur_bMs > probe_v3b::bMax) probe_v3b::bMax = cur_bMs; // PROBE-V3B
 
     const auto t_c2 = std::chrono::steady_clock::now(); // PROBE-V3B
+
     if (s_vk.inRenderPass)
     {
         vkCmdEndRendering(s_vk.cmd);
@@ -4060,6 +5501,331 @@ void endBackbufferCopy(const rdgfx::BackbufferCopyState &) {}
 
 uint32_t getLastError() { return 0u; }
 
+namespace { // FIX-SCN3
+bool sceneryEnsureBuffers(); // FEAT-SCN2
+void sceneryDrawLines(const float clipFromWorld[16]); // FEAT-SCN2
+void sceneryDrawClones(const RdEnhanceFrame &frame, bool useMsaa); // FEAT-T5
+bool waterGetCausticsInfo(float outBounds[4], float &outBaseY, VkImageView &outWaterHeight, VkImageView &outShoreDist,
+                          VkImageView &outSparkle, VkImageView &outWaveGrad, VkSampler &outRepeatSampler); // FEAT-T7
+bool sceneryEnsureSunResources(); // FEAT-SCN4
+bool sceneryUpdateSunMap(const float camPos[3], const float camFwd[3], const float sunDir[3]); // FEAT-SCN4 FIX-SCN14
+void scenerySunUniforms(float sunFromWorld[16], float params[4]); // FEAT-SCN4
+VkImageView scenerySunView(); // FEAT-SCN4
+bool sceneryUpdateFarMap(const float camPos[3], const float sunDir[3]); // FIX-SCN14
+void sceneryFarUniforms(float farFromWorld[16], float params[4]); // FIX-SCN14
+VkImageView sceneryFarView(); // FIX-SCN14
+VkSampler scenerySunSampler(); // FEAT-SCN4
+void sceneryDrawCastersDebug(const float camera[16], const double clipFromWorld[4][4], const double invClip[4][4], const float sunDir[3]); // FEAT-SCN7
+bool sceneryUpdateCharMap(const float camPos[3], const float camFwd[3], const float sunDir[3], const float camera[16]); // FEAT-SCN10
+void sceneryCharUniforms(float charFromWorld[16], float params[4]); // FEAT-SCN10
+VkImageView sceneryCharView(); // FEAT-SCN10
+void sceneryCharFarUniforms(float charFarFromWorld[16], float params[4]); // FIX-SCN16
+VkImageView sceneryCharFarView(); // FIX-SCN16
+void sceneryGetFlashMapInfo(bool &nearValid, bool &farValid, bool &charValid, bool &charFarValid,
+                            int64_t &nearSnapX, int64_t &nearSnapY, uint64_t &sceneryGen); // FIX-SCN19
+VkImageView reliefView(); // FEAT-RELIEF
+VkImageView reliefGeoView(); // FEAT-RELIEF2
+void reliefDraw(const RdEnhanceFrame &frame, bool needed, float depth, float distance, float smooth, float flat); // FEAT-RELIEF FEAT-RELIEF2b FEAT-RELIEF2d
+void dofDraw(const RdEnhanceFrame &frame, bool useMsaa, bool debugFocus); // FEAT-DOF1
+void waterDraw(const RdEnhanceFrame &frame, bool useMsaa); // FEAT-WATER2
+void waterDrawDebug(const RdEnhanceFrame &frame, bool useMsaa); // FEAT-WATER1
+} // namespace // FIX-SCN3
+#include "rd_enhance_vk.inc" // FEAT-ENH1
+#include "rd_scenery_vk.inc" // FEAT-SCN2
+#include "rd_relief_vk.inc" // FEAT-RELIEF
+#include "rd_dof_vk.inc" // FEAT-DOF1
+#include "rd_water_vk.inc" // FEAT-WATER1
+
+#undef vkAllocateMemory // PROBE-T93
+#undef vkFreeMemory // PROBE-T93
+#undef vkCreateGraphicsPipelines // PROBE-T100
+#undef vkCreateComputePipelines // PROBE-T100
+
+void logVkMemStatsInternal() // PROBE-T93
+{
+    if (!probeMemLogOn())
+        return;
+    uint64_t totalBytes = 0;
+    uint64_t devBytes = 0;
+    uint64_t hostBytes = 0;
+    size_t totalCount = 0;
+    struct FileAgg { uint64_t bytes = 0; uint32_t count = 0; };
+    std::unordered_map<std::string, FileAgg> byFile;
+    {
+        std::lock_guard<std::mutex> lk(s_probeVkMemMtx);
+        totalCount = s_probeVkMemMap.size();
+        for (const auto &kv : s_probeVkMemMap)
+        {
+            const ProbeVkMemInfo &info = kv.second;
+            totalBytes += info.bytes;
+            if (info.deviceLocal)
+                devBytes += info.bytes;
+            else
+                hostBytes += info.bytes;
+            auto &agg = byFile[info.file];
+            agg.bytes += info.bytes;
+            ++agg.count;
+        }
+    }
+    std::vector<std::pair<std::string, FileAgg>> sorted(byFile.begin(), byFile.end());
+    std::sort(sorted.begin(), sorted.end(), [](const auto &a, const auto &b) {
+        return a.second.bytes > b.second.bytes;
+    });
+    std::string detail;
+    for (const auto &kv : sorted)
+    {
+        char buf[96];
+        std::snprintf(buf, sizeof(buf), " %s=%.2fMB(%u)",
+                      kv.first.c_str(),
+                      static_cast<double>(kv.second.bytes) / (1024.0 * 1024.0),
+                      kv.second.count);
+        detail += buf;
+    }
+    ps2xSafeLog("[mem] vk: total=%.2fMB dev=%.2fMB host=%.2fMB cnt=%zu%s\n",
+                static_cast<double>(totalBytes) / (1024.0 * 1024.0),
+                static_cast<double>(devBytes) / (1024.0 * 1024.0),
+                static_cast<double>(hostBytes) / (1024.0 * 1024.0),
+                totalCount,
+                detail.c_str());
+}
+
 } // namespace rdgfx_vk
 
+// FEAT-ENH1
+void ps2xEnhanceApply(const RdEnhanceFrame &frame)
+{
+    if (rdgfx_vk::active())
+        rdgfx_vk::enhanceApply(frame);
+}
+
+void ps2xLevelHoldQueryReady(uint64_t scnGen, const char *stage,
+                             bool &outScnGpu, bool &outShadows, bool &outWater, bool &outBounce, bool &outHasSun) // FEAT-T104
+{
+    outScnGpu = false;
+    outShadows = false;
+    outWater = false;
+    outBounce = false;
+    outHasSun = false;
+    if (!rdgfx_vk::active() || scnGen == 0u)
+        return;
+    using namespace rdgfx_vk;
+    outScnGpu = (s_scn.uploadedGen == scnGen) && (s_scn.vertexBuffer.buffer != VK_NULL_HANDLE);
+    outHasSun = stage && (s_enh.fx.lastSunStage == stage) && s_enh.fx.lastHasSun;
+    const bool sunReady = s_scn.sunMapValid && (s_scn.sunCachedGen == scnGen);
+    const bool farReady = s_scn.farMapValid && (s_scn.farCachedGen == scnGen);
+    outShadows = outScnGpu && sunReady && farReady;
+    outWater = (s_water.holdAppliedGen == scnGen) && (s_water.seabedView != VK_NULL_HANDLE);
+    const std::shared_ptr<const RdBounceGrid> bg = ps2xBounceCurrent();
+    outBounce = bg && !bg->probes.empty() &&
+                (s_enh.fx.bounceBuf.buffer != VK_NULL_HANDLE) &&
+                (s_enh.fx.bounceUploadedGen == bg->generation);
+}
+
+void ps2xLevelHoldQueryWaterDiag(uint64_t &outHoldAppliedGen, bool &outHasSeabedView) // FEAT-T108
+{
+    outHoldAppliedGen = 0;
+    outHasSeabedView = false;
+    if (!rdgfx_vk::active())
+        return;
+    using namespace rdgfx_vk;
+    outHoldAppliedGen = s_water.holdAppliedGen;
+    outHasSeabedView = (s_water.seabedView != VK_NULL_HANDLE);
+}
+
+void ps2xLevelHoldVkCheckCapture() // FEAT-T108
+{
+    if (!rdgfx_vk::active())
+        return;
+    using namespace rdgfx_vk;
+    const uint64_t seq = ::ps2xLevelHoldCaptureSeq();
+    if (seq == 0u || seq == s_vk.holdCaptureSeenSeq)
+        return;
+    s_vk.holdCaptureSeenSeq = seq;
+    s_vk.holdCopyValid = false;
+    s_vk.holdCaptureFromVkPending = false;
+    s_vk.holdCaptureFromCpuPending = false;
+    if (s_vk.lastPresentWasVk && s_vk.hasLastLiveVkFrame)
+    {
+        s_vk.holdCaptureFromVkPending = true;
+        return;
+    }
+    uint32_t cw = 0u, ch = 0u, cstride = 0u;
+    const uint8_t *rgba = ::ps2xSdlLastFrameRgba(cw, ch, cstride);
+    if (rgba && cw > 0u && ch > 0u)
+    {
+        const size_t rowBytes = static_cast<size_t>(cw) * 4u;
+        const size_t srcStride = (cstride >= rowBytes) ? static_cast<size_t>(cstride) : rowBytes;
+        s_vk.holdPendingCpuRgba.resize(rowBytes * static_cast<size_t>(ch));
+        for (uint32_t y = 0u; y < ch; ++y)
+            std::memcpy(s_vk.holdPendingCpuRgba.data() + static_cast<size_t>(y) * rowBytes,
+                        rgba + static_cast<size_t>(y) * srcStride, rowBytes);
+        s_vk.holdPendingCpuW = static_cast<int>(cw);
+        s_vk.holdPendingCpuH = static_cast<int>(ch);
+        s_vk.holdCaptureFromCpuPending = true;
+    }
+}
+
+void ps2xLevelHoldVkNoteClassicPresent() // FEAT-T108
+{
+    rdgfx_vk::s_vk.lastPresentWasVk = false;
+}
+
+bool ps2xLevelHoldVkHasCopyOrPending() // FEAT-T108
+{
+    if (!rdgfx_vk::active())
+        return false;
+    using namespace rdgfx_vk;
+    return s_vk.holdCopyValid || s_vk.holdCaptureFromVkPending || s_vk.holdCaptureFromCpuPending;
+}
+
+// FEAT-FSR1
+bool ps2xEnhanceFgImages(RdEnhanceFgImages &out)
+{
+    out = RdEnhanceFgImages{};
+    return rdgfx_vk::active() && rdgfx_vk::enhanceFgImages(out);
+}
+
+void ps2xRdSunSampleRect(float x0, float y0, float x1, float y1, float fbW, float fbH) // FIX-SUN1
+{
+    if (rdgfx_vk::active())
+        rdgfx_vk::sunSampleRect(x0, y0, x1, y1, fbW, fbH);
+}
+
+void ps2xRdSunApplyAlpha() // FIX-SUN1
+{
+    if (rdgfx_vk::active())
+        rdgfx_vk::sunApplyAlpha(false);
+}
+
+void ps2xRdSunApplyAlphaForce() // PROBE-SUN
+{
+    if (rdgfx_vk::active())
+        rdgfx_vk::sunApplyAlpha(true);
+}
+
+bool ps2xRdSunLastDir(float outDir[3], float outCam[3]) // FEAT-LIGHT1
+{
+    if (!rdgfx_vk::active())
+        return false;
+    return rdgfx_vk::sunGetLastDir(outDir, outCam);
+}
+
+bool ps2xPerfHudEnabled() // FEAT-PERFHUD
+{
+    return rdgfx_vk::s_perf.enabled.load(std::memory_order_relaxed);
+}
+
+void ps2xPerfHudToggle() // FEAT-PERFHUD
+{
+    const bool next = !rdgfx_vk::s_perf.enabled.load(std::memory_order_relaxed);
+    rdgfx_vk::s_perf.enabled.store(next, std::memory_order_relaxed);
+    ps2xSafeLog("[perfhud] %s\n", next ? "on" : "off");
+}
+
+void ps2xPerfHudGet(RdPerfHudData &out) // FEAT-PERFHUD
+{
+    std::lock_guard<std::mutex> lock(rdgfx_vk::s_perf.mtx);
+    out = rdgfx_vk::s_perf.published;
+    out.enabled = rdgfx_vk::s_perf.enabled.load(std::memory_order_relaxed);
+}
+
+void ps2xPerfHudSetGrassBlades(int n) // FEAT-GRASS
+{
+    rdgfx_vk::s_perf.lastGrassBlades = n;
+}
+
+// FEAT-T10 FEAT-T11 FEAT-T12 FEAT-T14 FEAT-T16: expose ToD, Weather, and Gloss symbols at global scope
+void ps2xTodOnStageChanged(const char *stage) { rdgfx_vk::ps2xTodOnStageChanged(stage); }
+float ps2xTodCurrentHour() { return rdgfx_vk::ps2xTodCurrentHour(); }
+void ps2xTodSetCurrentHour(float hour) { rdgfx_vk::ps2xTodSetCurrentHour(hour); }
+void ps2xWeatherOnStageChanged(const char *stage) { rdgfx_vk::ps2xWeatherOnStageChanged(stage); }
+int ps2xWeatherEffectiveType(bool zoneAllow) { return rdgfx_vk::ps2xWeatherEffectiveType(zoneAllow); }
+float ps2xWeatherEffectiveIntensity(bool zoneAllow) { return rdgfx_vk::ps2xWeatherEffectiveIntensity(zoneAllow); }
+RdGlossBrush ps2xGlossBrushGet() { return rdgfx_vk::ps2xGlossBrushGet(); }
+void ps2xGlossBrushSet(const RdGlossBrush &b) { rdgfx_vk::ps2xGlossBrushSet(b); }
+void ps2xGlossFill(uint8_t value) { rdgfx_vk::ps2xGlossFill(value); }
+void ps2xGlossPresetWetShore() { rdgfx_vk::ps2xGlossPresetWetShore(); }
+bool ps2xGlossSave() { return rdgfx_vk::ps2xGlossSave(); }
+bool ps2xGlossUnsaved() { return rdgfx_vk::ps2xGlossUnsaved(); }
+
+// FEAT-T30 FEAT-T31: expose water obstacle & projection symbols once at global scope
+std::vector<WaterObstacleShape> ps2xWaterObstaclesGet() { return rdgfx_vk::waterObstaclesGet(); }
+void ps2xWaterObstaclesSet(const std::vector<WaterObstacleShape> &shapes) { rdgfx_vk::waterObstaclesSet(shapes); }
+bool ps2xWaterObstaclesSaveForZone() { return rdgfx_vk::waterObstaclesSaveForZone(); }
+bool ps2xWaterObstaclesLoadForZone() { return rdgfx_vk::waterObstaclesLoadForZone(); }
+bool ps2xWaterUnprojectToPlane(float normX, float normY, float outXz[2]) { return rdgfx_vk::waterUnprojectToPlane(normX, normY, outXz); }
+bool ps2xWaterProjectWorld(const float worldXyz[3], float outNormXy[2]) { return rdgfx_vk::waterProjectWorld(worldXyz, outNormXy); }
+float ps2xWaterGetBaseY() { return rdgfx_vk::waterGetBaseY(); }
+
+// FEAT-T39: runtime-only water layer debug mask & show mode
+namespace rdgfx_vk
+{
+    static std::atomic<uint32_t> s_waterDbgMask{0x1FFFFu};
+    static std::atomic<int> s_waterDbgShow{0};
+}
+uint32_t ps2xWaterDebugMask() { return rdgfx_vk::s_waterDbgMask.load(std::memory_order_relaxed); }
+void ps2xWaterDebugSetMask(uint32_t mask) { rdgfx_vk::s_waterDbgMask.store(mask & 0x1FFFFu, std::memory_order_relaxed); }
+int ps2xWaterDebugShowMode() { return rdgfx_vk::s_waterDbgShow.load(std::memory_order_relaxed); }
+void ps2xWaterDebugSetShowMode(int mode) { rdgfx_vk::s_waterDbgShow.store(std::clamp(mode, 0, 11), std::memory_order_relaxed); } // FEAT-T43 FEAT-T44 FEAT-T45 FEAT-T49
+const char *ps2xWaterFoamStatsText() { return rdgfx_vk::s_waterFoamStatsBuf; } // FEAT-T52 FEAT-T53
+
+// PROBE-T63: 3D draw order dump & draw limit probe
+void ps2xProbeRequestDrawOrderDump() { rdgfx_vk::s_probeDumpReq.store(true, std::memory_order_relaxed); }
+int ps2xProbeGetDrawLimit() { return rdgfx_vk::s_probeDrawLimit.load(std::memory_order_relaxed); }
+void ps2xProbeSetDrawLimit(int limit) { rdgfx_vk::s_probeDrawLimit.store(std::clamp(limit, 0, 4000), std::memory_order_relaxed); }
+uint32_t ps2xProbeGetLast3dDrawCount() { return rdgfx_vk::s_probeLast3dCount.load(std::memory_order_relaxed); }
+
+// FEAT-T65: runtime-only cutout depth threshold (0..96, default 8, 0 = off)
+int ps2xWaterCutoutDepthThreshold() { return rdgfx_vk::s_cutoutDepthThresh.load(std::memory_order_relaxed); }
+void ps2xWaterSetCutoutDepthThreshold(int v) { rdgfx_vk::s_cutoutDepthThresh.store(std::clamp(v, 0, 96), std::memory_order_relaxed); }
+
+void ps2xRdVkLogMemStats() { rdgfx_vk::logVkMemStatsInternal(); } // PROBE-T93
+
+// FEAT-T112: Emitter pick runtime-only state
+bool ps2xEmitPickGet() { return rdgfx_vk::s_emitPickOn.load(std::memory_order_relaxed); }
+void ps2xEmitPickSet(bool on)
+{
+    const bool prev = rdgfx_vk::s_emitPickOn.exchange(on, std::memory_order_relaxed);
+    if (on && !prev)
+        rdgfx_vk::s_emitPickGen.fetch_add(1u, std::memory_order_relaxed);
+    if (!on)
+        rdgfx_vk::s_emitClickPending.store(false, std::memory_order_relaxed);
+}
+void ps2xEmitPickClick(float normX, float normY)
+{
+    if (!rdgfx_vk::s_emitPickOn.load(std::memory_order_relaxed))
+        return;
+    std::lock_guard<std::mutex> lk(rdgfx_vk::s_emitMutex);
+    rdgfx_vk::s_emitClickNormX = normX;
+    rdgfx_vk::s_emitClickNormY = normY;
+    rdgfx_vk::s_emitClickPending.store(true, std::memory_order_release);
+}
+std::string ps2xEmitPickLastText()
+{
+    std::lock_guard<std::mutex> lk(rdgfx_vk::s_emitMutex);
+    return rdgfx_vk::s_emitLastText;
+}
+RdEmitClickInfo ps2xEmitPickLastClick() // FEAT-T115
+{
+    std::lock_guard<std::mutex> lk(rdgfx_vk::s_emitMutex);
+    return rdgfx_vk::s_emitClickInfo;
+}
+void ps2xEmitLightsStats(int &outActive, int &outCandidates) // FEAT-T115
+{
+    outActive = rdgfx_vk::s_emitActiveCount.load(std::memory_order_relaxed);
+    outCandidates = rdgfx_vk::s_emitCandidateCount.load(std::memory_order_relaxed);
+}
+
+#else
+void ps2xRdVkLogMemStats() {} // PROBE-T93
+void ps2xLevelHoldQueryWaterDiag(uint64_t &outHoldAppliedGen, bool &outHasSeabedView) { outHoldAppliedGen = 0; outHasSeabedView = false; } // FEAT-T108
+void ps2xLevelHoldVkCheckCapture() {} // FEAT-T108
+void ps2xLevelHoldVkNoteClassicPresent() {} // FEAT-T108
+bool ps2xLevelHoldVkHasCopyOrPending() { return false; } // FEAT-T108
+bool ps2xEmitPickGet() { return false; } // FEAT-T112
+void ps2xEmitPickSet(bool) {} // FEAT-T112
+void ps2xEmitPickClick(float, float) {} // FEAT-T112
+std::string ps2xEmitPickLastText() { return {}; } // FEAT-T112
+RdEmitClickInfo ps2xEmitPickLastClick() { return {}; } // FEAT-T115
+void ps2xEmitLightsStats(int &outActive, int &outCandidates) { outActive = 0; outCandidates = 0; } // FEAT-T115
 #endif // PS2X_HAS_SDL3

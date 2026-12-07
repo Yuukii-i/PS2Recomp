@@ -49,6 +49,8 @@ struct RdBatch // FEAT-RD2 // FEAT-RD14
     float vpO[2]; // FEAT-RD21
     uint32_t camHash; // PROBE-RD26
     uint32_t fogcol; // FIX-E1c
+    uint32_t caster; // FEAT-SCN7
+    float casterBbox; // FIX-SCN19
 };
 extern bool ps2xRdViewOn(); // FEAT-RD1
 extern bool ps2xRdActive(); // FEAT-RD49
@@ -56,6 +58,12 @@ extern float g_rdAspectK; // FIX-WS1
 extern int g_ps2xWsMode; // FIX-WS2
 extern void ps2xRdPublish(const RdVert *v, size_t n, const RdBatch *b, size_t nb, uint32_t skippedDraws, uint32_t maskedDraws, float vpScaleZ, float vpOffsetZ); // FEAT-RD2 // FEAT-RD11
 extern void ps2xRdPublishLean(std::vector<RdVert> &verts, std::vector<uint32_t> &indices, std::vector<RdBatch> &batches, uint32_t skippedDraws, uint32_t maskedDraws, float vpScaleZ, float vpOffsetZ); // FEAT-RD14
+extern void ps2xRdPublishCamera(const float *camera); // FEAT-ENH2
+#include "../render/rd_scenery.h" // FEAT-SCN10
+extern bool ps2xEnhanceOn(); // FEAT-ENH2
+extern size_t ps2xSceneryActorBubbles(float (*xyzr)[4], size_t max); // FEAT-SCN9
+extern void ps2xSceneryNoteFilter(uint32_t rejected, double ms); // FEAT-SCN9
+extern bool ps2xEnhanceFgInputsOn(); // FEAT-FSR1
 extern std::atomic<uint32_t> g_rdKickSerial; // FEAT-RD5
 extern std::atomic<uint32_t> g_rdMergedSpan; // FEAT-RD17
 extern uint64_t ps2xRdLookupContentId(uint32_t serial); // FEAT-RD5
@@ -997,9 +1005,31 @@ struct SceneFrame
     uint32_t bestVpVerts = 0;         // FEAT-RD14
     float vpScaleZ = 0.0f;            // FEAT-RD14
     float vpOffsetZ = 0.0f;           // FEAT-RD14
+    float camera[16] = {};            // FEAT-ENH2: quads 998..1001 of the draw that gave vpScaleZ
+    bool cameraValid = false;         // FEAT-ENH2
+    std::vector<uint64_t> camHashes;  // FEAT-ENH2: distinct cameras (PS2X_ENH_DEBUG only)
     float curVpS[2] = {0.0f, 0.0f};   // FEAT-RD21
     float curVpO[2] = {0.0f, 0.0f};   // FEAT-RD21
     uint32_t curCamHash = 0u;         // PROBE-RD26
+    bool casterBubblesFetched = false; // FEAT-SCN9
+    float casterBubbles[256][4]{};     // FEAT-SCN9
+    size_t casterBubbleCount = 0u;     // FEAT-SCN9
+    float casterMaxBubbleR = 0.0f;     // FIX-SCN12
+    size_t casterLastBubble = 0u;      // FIX-SCN12
+    struct InvCamEntry { uint32_t hash = 0u; float inv[4][4]{}; }; // FIX-SCN14
+    InvCamEntry casterInvCache[8]{};   // FIX-SCN14
+    size_t casterInvCacheCount = 0u;   // FIX-SCN14
+    size_t casterInvCacheNext = 0u;    // FIX-SCN14
+    float casterAllMin[3]{};           // FIX-SCN14
+    float casterAllMax[3]{};           // FIX-SCN14
+    uint32_t casterBatchIdx = 0u;      // FIX-SCN14
+    uint32_t casterInvCount = 0u;      // FIX-SCN14
+    bool leanCamRegValid = false;      // FIX-SCN13
+    uint32_t leanCamRegHash = 0u;      // FIX-SCN13
+    uint32_t casterRejected = 0u;      // FEAT-SCN9
+    uint64_t casterFilterNs = 0ull;    // FEAT-SCN9
+    bool casterSpatialFetched = false; // FEAT-SCN10
+    std::shared_ptr<const RdScenerySpatialHash> casterSpatial; // FEAT-SCN10
     size_t hwVerts = 0, hwIdx = 0, hwBatches = 0; // FEAT-RD32: high-water marks so capacity survives swaps with the publish ring
     void clear()
     {
@@ -1022,6 +1052,22 @@ struct SceneFrame
         bestVpVerts = 0;   // FEAT-RD14
         vpScaleZ = 0.0f;   // FEAT-RD14
         vpOffsetZ = 0.0f;  // FEAT-RD14
+        cameraValid = false; // FEAT-ENH2
+        camHashes.clear();   // FEAT-ENH2
+        casterBubblesFetched = false; // FEAT-SCN9
+        casterBubbleCount = 0u;       // FEAT-SCN9
+        casterMaxBubbleR = 0.0f;      // FIX-SCN12
+        casterLastBubble = 0u;        // FIX-SCN12
+        casterInvCacheCount = 0u;     // FIX-SCN14
+        casterInvCacheNext = 0u;      // FIX-SCN14
+        casterBatchIdx = 0u;          // FIX-SCN14
+        casterInvCount = 0u;          // FIX-SCN14
+        leanCamRegValid = false;      // FIX-SCN13
+        leanCamRegHash = 0u;          // FIX-SCN13
+        casterRejected = 0u;          // FEAT-SCN9
+        casterFilterNs = 0ull;        // FEAT-SCN9
+        casterSpatialFetched = false; // FEAT-SCN10
+        casterSpatial.reset();        // FEAT-SCN10
     }
 };
 
@@ -2424,6 +2470,39 @@ inline void dumpSceneFrame(const SceneFrame &f)
     }
 }
 
+inline bool enhDebugEnv() // FEAT-ENH2
+{
+    static const bool s_on = []{ const char *e = std::getenv("PS2X_ENH_DEBUG"); return e && *e; }();
+    return s_on;
+}
+
+// FEAT-ENH2: once per published frame, log once per second how many cameras the frames use.
+inline void enhCameraStats(const SceneFrame &f)
+{
+    static thread_local float s_prev[16] = {};
+    static thread_local bool s_havePrev = false;
+    static thread_local uint32_t s_frames = 0u, s_maxDistinct = 0u, s_changed = 0u;
+    static thread_local std::chrono::steady_clock::time_point s_last = std::chrono::steady_clock::now();
+    ++s_frames;
+    s_maxDistinct = std::max(s_maxDistinct, static_cast<uint32_t>(f.camHashes.size()));
+    if (f.cameraValid)
+    {
+        if (s_havePrev && std::memcmp(s_prev, f.camera, sizeof(s_prev)) != 0)
+            ++s_changed;
+        std::memcpy(s_prev, f.camera, sizeof(s_prev));
+        s_havePrev = true;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (now - s_last >= std::chrono::seconds(1))
+    {
+        ::ps2xSafeLog("[enh] cam frames=%u maxDistinctPerFrame=%u changed=%u\n", s_frames, s_maxDistinct, s_changed);
+        s_frames = 0u;
+        s_maxDistinct = 0u;
+        s_changed = 0u;
+        s_last = now;
+    }
+}
+
 inline void onFlush()
 {
     // PERF-SA: advance the double buffer only when a new frame was presented, not on every VIF1 drain
@@ -2449,6 +2528,11 @@ inline void onFlush()
         const size_t profVerts = cur.rdVerts.size();
         {
             RecScope rs(kRpPublish); // FEAT-RD32
+            if (enhDebugEnv()) // FEAT-ENH2
+                enhCameraStats(cur);
+            ::ps2xRdPublishCamera(cur.cameraValid ? cur.camera : nullptr); // FEAT-ENH2
+            if (::ps2xEnhanceOn()) // FEAT-SCN9 FIX-SCN14
+                ::ps2xSceneryNoteFilter(cur.casterRejected, static_cast<double>(cur.casterFilterNs) * 1e-6, cur.casterInvCount);
             ::ps2xRdPublishLean(cur.rdVerts, cur.rdIndices, cur.rdBatches, 0u, cur.maskedDraws, cur.vpScaleZ, cur.vpOffsetZ);
         }
         if (recProfOn())
@@ -2740,7 +2824,8 @@ inline ::RdVert makeRdVert(__m128 pos, __m128 stq, __m128i rgba, float fog = 1.0
 inline bool beginLeanDraw(const uint8_t *vu, SceneFrame &f, uint32_t vertCount, __m128 c1v, __m128 c2v) // FEAT-RD14
 {
     static const bool s_camLog = []{ const char *e = std::getenv("PS2X_RD_CAMLOG"); return e && e[0] == '1'; }(); // PROBE-RD26
-    if (s_camLog) // PROBE-RD26: FNV-1a of camera quads 998..1001
+    const bool enhOrFg = ::ps2xEnhanceOn() || ::ps2xEnhanceFgInputsOn(); // FIX-SCN13
+    if (s_camLog || enhOrFg) // PROBE-RD26 FEAT-SCN7 FIX-SCN13
     {
         uint32_t h = 2166136261u; // PROBE-RD26
         for (uint32_t q = 998u; q <= 1001u; ++q) // PROBE-RD26
@@ -2749,6 +2834,22 @@ inline bool beginLeanDraw(const uint8_t *vu, SceneFrame &f, uint32_t vertCount, 
             for (uint32_t i = 0; i < 16u; ++i) { h ^= cp[i]; h *= 16777619u; } // PROBE-RD26
         }
         f.curCamHash = h; // PROBE-RD26
+        if (enhOrFg && (!f.leanCamRegValid || f.leanCamRegHash != h)) // FIX-SCN13
+        {
+            f.leanCamRegValid = true;
+            f.leanCamRegHash = h;
+            float camF[16];
+            std::memcpy(camF, vu + (998u << 4), sizeof(camF));
+            ::ps2xSceneryRegisterLeanCamera(h, camF);
+        }
+    }
+    if (enhDebugEnv()) // FEAT-ENH2
+    {
+        uint64_t h = 1469598103934665603ull;
+        const uint8_t *cp = vu + (998u << 4);
+        for (uint32_t i = 0; i < 64u; ++i) { h ^= cp[i]; h *= 1099511628211ull; }
+        if (std::find(f.camHashes.begin(), f.camHashes.end(), h) == f.camHashes.end())
+            f.camHashes.push_back(h);
     }
     RecScope rs(kRpBegin); // FEAT-RD32
     ++f.leanDraws;
@@ -2763,6 +2864,11 @@ inline bool beginLeanDraw(const uint8_t *vu, SceneFrame &f, uint32_t vertCount, 
         f.bestVpVerts = vertCount;
         f.vpScaleZ = vps[2];
         f.vpOffsetZ = vpo[2];
+        if (enhDebugEnv() || ::ps2xEnhanceOn() || ::ps2xEnhanceFgInputsOn()) // FEAT-ENH2 FEAT-FSR1
+        {
+            std::memcpy(f.camera, vu + (998u << 4), sizeof(f.camera));
+            f.cameraValid = true;
+        }
     }
     const uint32_t ctxt = static_cast<uint32_t>((t_scene.gs.prim >> 9) & 1ull);
     if (static_cast<uint32_t>(t_scene.gs.frame[ctxt] >> 32) == 0xFFFFFFFFu)
@@ -2779,7 +2885,7 @@ template <class V> inline void reserveGrow(V &v, size_t need) // FEAT-RD32: geom
         v.reserve(std::max(need, v.capacity() * 2u));
 }
 
-inline void pushLeanBatch(SceneFrame &f, uint32_t firstIndex, uint32_t indexCount) // FEAT-RD14
+inline void pushLeanBatch(SceneFrame &f, uint32_t firstIndex, uint32_t indexCount, uint32_t caster = 0u, float casterBbox = 0.0f) // FEAT-RD14 FEAT-SCN7 FIX-SCN19
 {
     RecScope rs(kRpPush); // FEAT-RD32
     if (indexCount == 0u)
@@ -2803,16 +2909,18 @@ inline void pushLeanBatch(SceneFrame &f, uint32_t firstIndex, uint32_t indexCoun
             last.alpha == alpha && last.test == test && last.frame == frame && last.zbuf == zbuf &&
             last.prim == prim && last.tex0 == tex0 && last.clamp == clamp && last.tex1 == tex1 && last.texa == texa &&
             last.fogcol == fogcol && // FIX-E1c
+            last.caster == caster && // FEAT-SCN7
             last.vpS[0] == f.curVpS[0] && last.vpS[1] == f.curVpS[1] && last.vpO[0] == f.curVpO[0] && last.vpO[1] == f.curVpO[1] && last.camHash == f.curCamHash) // FEAT-RD17 // FEAT-RD21 // PROBE-RD26
         {
             if (last.kickSerial != kickSerial) // FEAT-RD17
                 ::g_rdMergedSpan.fetch_add(1u, std::memory_order_relaxed);
             last.count += indexCount;
+            if (casterBbox > last.casterBbox) last.casterBbox = casterBbox; // FIX-SCN19
             return;
         }
     }
     f.rdBatches.push_back(::RdBatch{firstIndex, indexCount, 0u, alpha, test, frame, zbuf, prim, tex0, clamp, tex1, texa, kickSerial,
-                                    {f.curVpS[0], f.curVpS[1]}, {f.curVpO[0], f.curVpO[1]}, f.curCamHash, fogcol}); // FEAT-RD21 // PROBE-RD26 // FIX-E1c
+                                    {f.curVpS[0], f.curVpS[1]}, {f.curVpO[0], f.curVpO[1]}, f.curCamHash, fogcol, caster, casterBbox}); // FEAT-RD21 // PROBE-RD26 // FIX-E1c // FEAT-SCN7 FIX-SCN19
 }
 
 inline void recordClipPolygon(const uint8_t *vu, int32_t polyCount, bool copyS, __m128 c1v, __m128 c2v, uint32_t gifOff, uint32_t gifLen, std::vector<uint8_t> &gif)
@@ -2830,8 +2938,8 @@ inline void recordClipPolygon(const uint8_t *vu, int32_t polyCount, bool copyS, 
         for (int32_t k = 0; k < polyCount; ++k)
         {
             const uint32_t qOut = 877u + 4u * static_cast<uint32_t>(k);
-            const uint32_t w3 = ldw(vu, (qOut + 3u) & 0x3FFu, 3u); // FIX-E1b
-            const float fog = static_cast<float>((w3 >> 4) & 0xFFu) / 255.0f; // FIX-E1b
+            const uint32_t w3 = ldw(vu, qOut & 0x3FFu, 3u); // FIX-TR12 FOG qword
+            const float fog = static_cast<float>((w3 >> 4) & 0xFFu) / 255.0f;
             f.rdVerts[v0 + static_cast<size_t>(k)] = makeRdVert(
                 ldq(vu, 918u + 3u * static_cast<uint32_t>(k)),
                 ldq(vu, qOut + 1u),
@@ -2892,8 +3000,8 @@ inline void recordRigid(const uint8_t *vu, int32_t N, bool copyS, __m128 c1v, __
         for (int32_t j = 0; j < N; ++j)
         {
             const uint32_t qOut = (e7 + 1u + 4u * static_cast<uint32_t>(j)) & 0x3FFu;
-            const uint32_t w3 = ldw(vu, (qOut + 3u) & 0x3FFu, 3u); // FIX-E1b
-            const float fog = static_cast<float>((w3 >> 4) & 0xFFu) / 255.0f; // FIX-E1b
+            const uint32_t w3 = ldw(vu, qOut & 0x3FFu, 3u); // FIX-TR12 FOG qword
+            const float fog = static_cast<float>((w3 >> 4) & 0xFFu) / 255.0f;
             f.rdVerts[v0 + static_cast<size_t>(j)] = makeRdVert(
                 Ps[j],
                 ldq(vu, (qOut + 1u) & 0x3FFu),
@@ -2901,7 +3009,7 @@ inline void recordRigid(const uint8_t *vu, int32_t N, bool copyS, __m128 c1v, __
                 fog); // FIX-E1b
             if (j >= 2)
             {
-                const uint32_t adc = w3; // FIX-E1b
+                const uint32_t adc = ldw(vu, (qOut + 3u) & 0x3FFu, 3u); // FIX-E1b
                 if (!(adc & 0x8000u))
                 {
                     f.rdIndices.push_back(base + static_cast<uint32_t>(j - 2));
@@ -2974,8 +3082,8 @@ inline void recordSkinned(const uint8_t *vu, int32_t N, bool vi10, __m128 c1v, _
         {
             const uint32_t qOut = ubase + 1u + 4u * static_cast<uint32_t>(v);
             const int32_t idx = static_cast<int16_t>(ilw(vu, (i4base + static_cast<uint32_t>(v)) & 0x3FFu, 0u));
-            const uint32_t w3 = ldw(vu, (qOut + 3u) & 0x3FFu, 3u); // FIX-E1b
-            const float fog = static_cast<float>((w3 >> 4) & 0xFFu) / 255.0f; // FIX-E1b
+            const uint32_t w3 = ldw(vu, qOut & 0x3FFu, 3u); // FIX-TR12 FOG qword
+            const float fog = static_cast<float>((w3 >> 4) & 0xFFu) / 255.0f;
             f.rdVerts[v0 + static_cast<size_t>(v)] = makeRdVert(
                 ldq(vu, (636u + static_cast<uint32_t>(idx)) & 0x3FFu),
                 ldq(vu, qOut + 1u),
@@ -2983,7 +3091,7 @@ inline void recordSkinned(const uint8_t *vu, int32_t N, bool vi10, __m128 c1v, _
                 fog); // FIX-E1b
             if (v >= 2)
             {
-                const uint32_t adc = w3; // FEAT-RD27 // FIX-E1b
+                const uint32_t adc = ldw(vu, (qOut + 3u) & 0x3FFu, 3u); // FEAT-RD27 // FIX-E1b
                 if (!(adc & 0x8000u))
                 {
                     f.rdIndices.push_back(base + static_cast<uint32_t>(v - 2));
@@ -3820,7 +3928,204 @@ static bool handler1EE0(Regs &R, uint8_t *vu, uint16_t &vi13, uint16_t top, bool
                                    f.rdVerts.data() + v0, N >= 3 ? f.rdIndices.data() + i0 : nullptr, static_cast<uint32_t>(v0), ic);
                 vertsT = hp ? (__rdtsc() - tv0) : 0ull; // PROBE-RD41
                 f.rdIndices.resize(i0 + ic);
-                scene::pushLeanBatch(f, static_cast<uint32_t>(i0), ic);
+                uint32_t caster = 0u; // FEAT-SCN9
+                float casterBbox = 0.0f; // FIX-SCN19
+                if (::ps2xEnhanceOn() && N > 0)
+                {
+                    if (!f.casterBubblesFetched)
+                    {
+                        f.casterBubblesFetched = true;
+                        f.casterBubbleCount = ::ps2xSceneryActorBubbles(f.casterBubbles, 256u);
+                        float maxR = 0.0f; // FIX-SCN12
+                        float bMin[3] = {1e30f, 1e30f, 1e30f};
+                        float bMax[3] = {-1e30f, -1e30f, -1e30f};
+                        for (size_t b = 0; b < f.casterBubbleCount; ++b)
+                        {
+                            const float r = f.casterBubbles[b][3];
+                            if (r > maxR) maxR = r;
+                            for (int k = 0; k < 3; ++k)
+                            {
+                                if (f.casterBubbles[b][k] - r < bMin[k]) bMin[k] = f.casterBubbles[b][k] - r;
+                                if (f.casterBubbles[b][k] + r > bMax[k]) bMax[k] = f.casterBubbles[b][k] + r;
+                            }
+                        }
+                        f.casterMaxBubbleR = maxR;
+                        f.casterLastBubble = 0u;
+                        for (int k = 0; k < 3; ++k)
+                        {
+                            f.casterAllMin[k] = bMin[k];
+                            f.casterAllMax[k] = bMax[k];
+                        }
+                    }
+                    if (f.casterBubbleCount > 0u)
+                    {
+                        const bool timeSample = ((f.casterBatchIdx++ & 15u) == 0u); // FIX-SCN14
+                        const auto tf0 = timeSample ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                        const float (*invPtr)[4] = nullptr;
+                        for (size_t ci = 0; ci < f.casterInvCacheCount; ++ci)
+                        {
+                            if (f.casterInvCache[ci].hash == f.curCamHash)
+                            {
+                                invPtr = f.casterInvCache[ci].inv;
+                                break;
+                            }
+                        }
+                        if (!invPtr)
+                        {
+                            float camF[16];
+                            std::memcpy(camF, vu + (998u << 4), sizeof(camF));
+                            double a[4][8]{};
+                            for (int r = 0; r < 4; ++r)
+                            {
+                                for (int c = 0; c < 4; ++c)
+                                    a[r][c] = static_cast<double>(camF[c * 4 + r]);
+                                a[r][4 + r] = 1.0;
+                            }
+                            bool invOk = true;
+                            for (int col = 0; col < 4; ++col)
+                            {
+                                int piv = col;
+                                double best = std::fabs(a[col][col]);
+                                for (int r = col + 1; r < 4; ++r)
+                                {
+                                    const double v = std::fabs(a[r][col]);
+                                    if (v > best) { best = v; piv = r; }
+                                }
+                                if (!(best > 1e-12)) { invOk = false; break; }
+                                if (piv != col)
+                                    for (int k = 0; k < 8; ++k) std::swap(a[col][k], a[piv][k]);
+                                const double s = 1.0 / a[col][col];
+                                for (int k = 0; k < 8; ++k) a[col][k] *= s;
+                                for (int r = 0; r < 4; ++r)
+                                {
+                                    if (r == col) continue;
+                                    const double factor = a[r][col];
+                                    for (int k = 0; k < 8; ++k) a[r][k] -= factor * a[col][k];
+                                }
+                            }
+                            if (invOk)
+                            {
+                                auto &slot = f.casterInvCache[f.casterInvCacheNext % 8u];
+                                slot.hash = f.curCamHash;
+                                for (int r = 0; r < 4; ++r)
+                                    for (int c = 0; c < 4; ++c)
+                                        slot.inv[r][c] = static_cast<float>(a[r][4 + c]);
+                                if (f.casterInvCacheCount < 8u) f.casterInvCacheCount++;
+                                f.casterInvCacheNext++;
+                                f.casterInvCount++;
+                                invPtr = slot.inv;
+                                ::ps2xSceneryRegisterCamera(f.curCamHash, &slot.inv[0][0]); // FIX-SCN12
+                            }
+                        }
+                        if (invPtr)
+                        {
+                            bool allInside = true;
+                            const auto &invM = invPtr;
+                            const int32_t kSamples = std::min<int32_t>(N, 8); // FIX-SCN12: test at most 8 spread vertices
+                            float sampleWorld[8][3]{};
+                            float minX = 1e30f, minY = 1e30f, minZ = 1e30f;
+                            float maxX = -1e30f, maxY = -1e30f, maxZ = -1e30f;
+                            for (int32_t s = 0; s < kSamples; ++s)
+                            {
+                                const int32_t idx = (N <= 8) ? s : (s * (N - 1)) / (kSamples - 1);
+                                const float *p = f.rdVerts[v0 + static_cast<size_t>(idx)].pos;
+                                const float ww = invM[3][0] * p[0] + invM[3][1] * p[1] + invM[3][2] * p[2] + invM[3][3] * p[3];
+                                const float invW = (std::fabs(ww) > 1e-6f) ? (1.0f / ww) : 1.0f;
+                                const float wx = (invM[0][0] * p[0] + invM[0][1] * p[1] + invM[0][2] * p[2] + invM[0][3] * p[3]) * invW;
+                                const float wy = (invM[1][0] * p[0] + invM[1][1] * p[1] + invM[1][2] * p[2] + invM[1][3] * p[3]) * invW;
+                                const float wz = (invM[2][0] * p[0] + invM[2][1] * p[1] + invM[2][2] * p[2] + invM[2][3] * p[3]) * invW;
+
+                                // Enclosing AABB check before looping bubbles. // FIX-SCN14
+                                if (wx < f.casterAllMin[0] || wx > f.casterAllMax[0] ||
+                                    wy < f.casterAllMin[1] || wy > f.casterAllMax[1] ||
+                                    wz < f.casterAllMin[2] || wz > f.casterAllMax[2])
+                                {
+                                    allInside = false;
+                                    break;
+                                }
+
+                                sampleWorld[s][0] = wx;
+                                sampleWorld[s][1] = wy;
+                                sampleWorld[s][2] = wz;
+                                if (wx < minX) minX = wx; if (wx > maxX) maxX = wx;
+                                if (wy < minY) minY = wy; if (wy > maxY) maxY = wy;
+                                if (wz < minZ) minZ = wz; if (wz > maxZ) maxZ = wz;
+
+                                bool inAny = false;
+                                if (f.casterLastBubble < f.casterBubbleCount)
+                                {
+                                    const float *lb = f.casterBubbles[f.casterLastBubble];
+                                    const float dx = wx - lb[0], dy = wy - lb[1], dz = wz - lb[2];
+                                    if (dx * dx + dy * dy + dz * dz <= lb[3] * lb[3])
+                                        inAny = true;
+                                }
+                                if (!inAny)
+                                {
+                                    for (size_t b = 0; b < f.casterBubbleCount; ++b)
+                                    {
+                                        const float dx = wx - f.casterBubbles[b][0];
+                                        const float dy = wy - f.casterBubbles[b][1];
+                                        const float dz = wz - f.casterBubbles[b][2];
+                                        const float r = f.casterBubbles[b][3];
+                                        if (dx * dx + dy * dy + dz * dz <= r * r)
+                                        {
+                                            f.casterLastBubble = b;
+                                            inAny = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if (!inAny)
+                                {
+                                    allInside = false;
+                                    break;
+                                }
+                            }
+                            if (allInside)
+                            {
+                                const float maxSpan = std::max({maxX - minX, maxY - minY, maxZ - minZ});
+                                if (maxSpan > 2.0f * f.casterMaxBubbleR)
+                                    allInside = false;
+                            }
+                            if (allInside) // FEAT-SCN10: reject furniture matching static scenery on same samples
+                            {
+                                if (!f.casterSpatialFetched)
+                                {
+                                    f.casterSpatialFetched = true;
+                                    f.casterSpatial = ::ps2xScenerySpatialHash();
+                                }
+                                if (f.casterSpatial && !f.casterSpatial->coords.empty())
+                                {
+                                    bool allStatic = true;
+                                    for (int32_t s = 0; s < kSamples; ++s)
+                                    {
+                                        if (!f.casterSpatial->containsNear(sampleWorld[s][0], sampleWorld[s][1], sampleWorld[s][2]))
+                                        {
+                                            allStatic = false;
+                                            break;
+                                        }
+                                    }
+                                    if (allStatic)
+                                        allInside = false;
+                                }
+                            }
+                            if (allInside)
+                            {
+                                caster = 1u;
+                                if (kSamples > 0)
+                                    casterBbox = std::max({maxX - minX, maxY - minY, maxZ - minZ}); // FIX-SCN19
+                            }
+                            else
+                                f.casterRejected++;
+                        }
+                        if (timeSample)
+                        {
+                            f.casterFilterNs += static_cast<uint64_t>(
+                                std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - tf0).count()) * 16ull;
+                        }
+                    }
+                }
+                scene::pushLeanBatch(f, static_cast<uint32_t>(i0), ic, caster, caster == 1u ? casterBbox : 0.0f); // FEAT-SCN7 FEAT-SCN9 FIX-SCN19
             }
         }
         const uint64_t t3 = hp ? __rdtsc() : 0ull; // PROBE-RD41

@@ -5,6 +5,12 @@ extern bool g_ps2Ft2On; extern "C" void ps2_ft2_ev(uint32_t type, uint64_t arg);
 #ifdef _WIN32
 #include <io.h>
 #endif
+#include "render/rd_enhance.h" // FEAT-ENH3
+#include "render/rd_scenery.h" // FEAT-SCN1
+#include "render/rd_bounce.h" // FEAT-BOUNCE
+#include "render/rd_emitters.h" // FEAT-T115b
+#include "dev/free_cam.h" // FEAT-FREECAM
+#include "platform/ps2x_discord.h" // FEAT-DRP
 #include "ps2_runtime.h"
 void ps2xAn1DumpAll(); // PROBE-AN1c
 extern void ps2xEeGfxDecompInstall(PS2Runtime &); // DECOMP-BM
@@ -28,9 +34,11 @@ extern std::atomic<bool> g_rdFrameIsClassic; // FEAT-RD18
 extern std::atomic<bool> g_rdFrameIsFx; // FXC1
 extern bool ps2xRdGetPrevFrame(uint32_t &texId, int &w, int &h); // FXC1
 extern void ps2xPadMarker(); // PROBE-MK
+extern bool ps2xIpuIdecJob(uint8_t *rdram, uint32_t jobAddr);
 extern std::atomic<int> g_mcPendingChoice; // FEAT-DE
 void ps2xDevToggleMcChoice(); // FIX-DK
 extern void ps2xMcInit(); // FEAT-DE
+extern float ps2xLevelHoldOverlayAlpha(); // FEAT-T108
 extern "C" bool ps2_gt_enabled(); // PROBE-GT
 extern "C" void ps2_gt_count(int what, uint64_t n); // PROBE-GT
 extern "C" void ps2_gt_take_counts(uint64_t *out); // PROBE-GT
@@ -298,6 +306,9 @@ static int64_t s_sdlPeriodTicks = 0;
 static int64_t s_sdlMinAdvanceTicks = 0;
 static bool s_sdlSkipPace = false;
 static bool s_sdlHasNewFrame = false;
+static int64_t s_sdlLateReqWaitTicks = 0; // PROBE-T91
+static int64_t s_sdlLateActWaitTicks = 0; // PROBE-T91
+static std::atomic<uint64_t> s_lateGameFrames{0}; // PROBE-T91
 
 static inline void paceBeforeSwapSdl(bool hasNewFrame, int64_t presT0Qpc)
 {
@@ -317,6 +328,8 @@ static inline void paceBeforeSwapSdl(bool hasNewFrame, int64_t presT0Qpc)
     int64_t prevNextSwapQpc = 0;
     bool resyncedThisFrame = false;
     double waitMsThisFrame = 0.0;
+    s_sdlLateReqWaitTicks = 0; // PROBE-T91
+    s_sdlLateActWaitTicks = 0; // PROBE-T91
 
     if (paceOn && !skipPace && hasNewFrame)
     {
@@ -341,6 +354,7 @@ static inline void paceBeforeSwapSdl(bool hasNewFrame, int64_t presT0Qpc)
             if (!paceNowait)
             {
                 didWait = true;
+                s_sdlLateReqWaitTicks = s_sdlNextSwapQpc - nowQpc; // PROBE-T91
                 const int64_t waitStartQpc = nowQpc;
                 const int64_t coarseMarginTicks = qpcFreq / 1000;
                 const int64_t coarseTargetQpc = s_sdlNextSwapQpc - coarseMarginTicks;
@@ -380,7 +394,9 @@ static inline void paceBeforeSwapSdl(bool hasNewFrame, int64_t presT0Qpc)
                     std::this_thread::yield();
 #endif
                 }
-                waitMsThisFrame = static_cast<double>(paceQpcNow() - waitStartQpc) * 1000.0 / static_cast<double>(qpcFreq);
+                const int64_t waitEndQpc = paceQpcNow(); // PROBE-T91
+                s_sdlLateActWaitTicks = waitEndQpc - waitStartQpc; // PROBE-T91
+                waitMsThisFrame = static_cast<double>(waitEndQpc - waitStartQpc) * 1000.0 / static_cast<double>(qpcFreq);
             }
         }
         if (paceYield && !didWait)
@@ -565,6 +581,457 @@ static inline void paceAfterSwapSdl()
             s_sdlNextSwapQpc = 0;
         }
     }
+}
+
+#if defined(PS2X_HAS_SDL3) // PROBE-T91
+extern "C" void ps2xSdlLateProbeTake(int64_t *out5);
+static int64_t s_latePrevSwapQpc = 0;
+static int64_t s_lateFirstSwapQpc = 0;
+static int64_t s_lateWinStartQpc = 0;
+static uint32_t s_lateWinCount = 0u;
+static uint64_t s_latePrevGameFrames = 0ull;
+
+static inline void lateProbeOnSdlSwap(int64_t curSwapQpc, int64_t drawTicks, const int64_t rdB6[6],
+                                        int64_t &idleTicks, int64_t &latchTicks, int64_t &uiTicks)
+{
+    int64_t sdl5[5] = {};
+    ps2xSdlLateProbeTake(sdl5);
+    const uint64_t curGf = s_lateGameFrames.load(std::memory_order_relaxed);
+    if (s_lateFirstSwapQpc == 0)
+        s_lateFirstSwapQpc = curSwapQpc;
+    if (s_latePrevSwapQpc != 0)
+    {
+        const int64_t qpcFreq = paceQpcFreq();
+        const double toMs = (qpcFreq > 0) ? (1000.0 / static_cast<double>(qpcFreq)) : 0.0;
+        const double intervalMs = static_cast<double>(curSwapQpc - s_latePrevSwapQpc) * toMs;
+        if (intervalMs > 22.0 && intervalMs < 150.0)
+        {
+            if (s_lateWinStartQpc == 0 || (curSwapQpc - s_lateWinStartQpc) >= qpcFreq)
+            {
+                s_lateWinStartQpc = curSwapQpc;
+                s_lateWinCount = 0u;
+            }
+            if (s_lateWinCount < 10u)
+            {
+                ++s_lateWinCount;
+                const double tSec = static_cast<double>(curSwapQpc - s_lateFirstSwapQpc) * 0.001 * toMs;
+                const double idleMs = static_cast<double>(idleTicks) * toMs;
+                const double pollMs = static_cast<double>(sdl5[0]) * toMs;
+                const double latchMs = static_cast<double>(latchTicks) * toMs;
+                const double fenceMs = static_cast<double>(sdl5[1]) * toMs;
+                const double acqMs = static_cast<double>(sdl5[2]) * toMs;
+                const double drawMs = static_cast<double>(drawTicks) * toMs;
+                const double uiMs = static_cast<double>(uiTicks) * toMs;
+                const double paceMs = static_cast<double>(s_sdlLateActWaitTicks) * toMs;
+                const double reqMs = static_cast<double>(s_sdlLateReqWaitTicks) * toMs;
+                const double subMs = static_cast<double>(sdl5[3]) * toMs;
+                const double presMs = static_cast<double>(sdl5[4]) * toMs;
+                const double accounted = idleMs + pollMs + latchMs + fenceMs + acqMs + drawMs + uiMs + paceMs + subMs + presMs;
+                const double otherMs = intervalMs - accounted;
+                const uint32_t gfDelta = static_cast<uint32_t>(curGf - s_latePrevGameFrames);
+                ps2xSafeLog("[late] t=%.3f interval=%.2f gf=%u | idle=%.2f poll=%.2f latch=%.2f fence=%.2f acq=%.2f draw=%.2f(B=%.2f/%.2f/%.2f/%.2f/%.2f/%.2f) ui=%.2f pace=%.2f(req=%.2f) sub=%.2f pres=%.2f other=%.2f\n",
+                            tSec, intervalMs, gfDelta,
+                            idleMs, pollMs, latchMs, fenceMs, acqMs,
+                            drawMs,
+                            static_cast<double>(rdB6[0]) * toMs,
+                            static_cast<double>(rdB6[1]) * toMs,
+                            static_cast<double>(rdB6[2]) * toMs,
+                            static_cast<double>(rdB6[3]) * toMs,
+                            static_cast<double>(rdB6[4]) * toMs,
+                            static_cast<double>(rdB6[5]) * toMs,
+                            uiMs, paceMs, reqMs, subMs, presMs, otherMs);
+            }
+        }
+    }
+    s_latePrevSwapQpc = curSwapQpc;
+    s_latePrevGameFrames = curGf;
+    idleTicks = 0;
+    latchTicks = 0;
+    uiTicks = 0;
+    s_sdlLateReqWaitTicks = 0;
+    s_sdlLateActWaitTicks = 0;
+}
+#endif
+
+// PROBE-T85: frame cadence probe (always on when PS2X_PERFHUD=1, PS2X_CADENCE=1, or PS2X_CADENCE_CSV is set)
+static inline bool ps2xCadenceEnabled() // PROBE-T85
+{
+    static const bool s_on = []() {
+        const char *ph = std::getenv("PS2X_PERFHUD");
+        if (ph && (ph[0] == '1' || std::strcmp(ph, "true") == 0))
+            return true;
+        const char *cad = std::getenv("PS2X_CADENCE");
+        if (cad && (cad[0] == '1' || std::strcmp(cad, "true") == 0))
+            return true;
+        const char *csv = std::getenv("PS2X_CADENCE_CSV");
+        if (csv && csv[0] != '\0')
+            return true;
+        return false;
+    }();
+    return s_on;
+}
+
+bool ps2xCadenceActive() { return ps2xCadenceEnabled(); } // PROBE-T85
+double ps2xGetPacerHz() { return isPaceEnabled() ? getPaceHz() : 0.0; } // PROBE-T85
+
+namespace // PROBE-T85
+{
+    struct CadenceState
+    {
+        std::mutex mtx;
+        bool hasT0 = false;
+        std::chrono::steady_clock::time_point t0{};
+        std::chrono::steady_clock::time_point lastLogTp{};
+
+        // Game-frame (0x51E198) state
+        bool havePrevCall = false;
+        uint64_t prevVblTick = 0;
+        std::chrono::steady_clock::time_point prevCallTp{};
+        uint32_t gameFramesSincePresent = 0;
+        uint32_t lastVblDelta = 0;
+        bool lastHalfActive = false;
+
+        uint32_t secGameCalls = 0;
+        uint32_t secVbl[5] = {};
+        uint32_t secHalfCalls = 0;
+        std::vector<float> secGms;
+
+        // Present state
+        bool havePrevPresent = false;
+        std::chrono::steady_clock::time_point prevPresentTp{};
+        uint32_t secPresent = 0;
+        uint32_t secRep = 0;
+        uint32_t secOne = 0;
+        uint32_t secSkip = 0;
+        std::vector<float> secPms;
+
+        // Last-second published HUD values
+        uint32_t hudGame = 0;
+        uint32_t hudSlow = 0;
+        uint32_t hudHalf = 0;
+        uint32_t hudRep = 0;
+        uint32_t hudSkip = 0;
+
+        // FIX-T88: renderer picture order probe
+        uint32_t secPicStep[4] = {}; // 0=back, 1=0(rep), 2=1, 3=2+(skip)
+        uint32_t secPicWhy[5] = {};  // 0=new, 1=prev, 2=partial, 3=keep, 4=empty
+        uint32_t hudPicRep = 0;
+        uint32_t hudPicSkip = 0;
+        bool csvHasPendingRow = false;
+        double csvPendingTMs = 0.0;
+        float csvPendingPms = 0.0f;
+        uint32_t csvPendingGf = 0;
+        uint32_t csvPendingVblDelta = 0;
+        uint8_t csvPendingHalf = 0;
+
+        // Mark & CSV
+        uint32_t markSeq = 0;
+        uint32_t csvPendingMark = 0;
+        bool csvInitDone = false;
+        FILE *csvFp = nullptr;
+        std::string csvBuf;
+    } s_cad;
+
+    static void cadCalcPercentiles(std::vector<float> &v, float &p50, float &p99, float &mx)
+    {
+        if (v.empty())
+        {
+            p50 = p99 = mx = 0.0f;
+            return;
+        }
+        std::sort(v.begin(), v.end());
+        const size_t n = v.size();
+        p50 = v[std::min<size_t>(n - 1, static_cast<size_t>(0.50 * static_cast<double>(n)))];
+        p99 = v[std::min<size_t>(n - 1, static_cast<size_t>(0.99 * static_cast<double>(n)))];
+        mx = v.back();
+    }
+
+    static void cadEnsureCsvOpenLocked()
+    {
+        if (s_cad.csvInitDone)
+            return;
+        s_cad.csvInitDone = true;
+        const char *csvPath = std::getenv("PS2X_CADENCE_CSV");
+        if (!csvPath || csvPath[0] == '\0')
+            return;
+        std::error_code ec;
+        std::filesystem::path p(csvPath);
+        if (!p.parent_path().empty())
+            std::filesystem::create_directories(p.parent_path(), ec);
+        s_cad.csvFp = std::fopen(csvPath, "w");
+        if (s_cad.csvFp)
+        {
+            s_cad.csvBuf.reserve(8192);
+            s_cad.csvBuf += "t_ms,present_ms,game_frames_since_last,last_vbl_delta,half,mark,pic_seq,pic_step\n"; // FIX-T88
+        }
+        else
+        {
+            ps2xSafeLog("[cad] failed to open CSV '%s'\n", csvPath);
+        }
+    }
+
+    static void cadAppendCsvRowLocked(double tMs, float pms, uint32_t gf, uint32_t vblDelta, uint8_t half, uint32_t mark, uint64_t picSeq, int64_t picStep) // FIX-T88
+    {
+        if (!s_cad.csvFp)
+            return;
+        char row[200];
+        const int n = std::snprintf(row, sizeof(row), "%.3f,%.3f,%u,%u,%u,%u,%llu,%lld\n",
+                                    tMs, static_cast<double>(pms), gf, vblDelta,
+                                    static_cast<unsigned>(half), mark,
+                                    static_cast<unsigned long long>(picSeq),
+                                    static_cast<long long>(picStep));
+        if (n > 0)
+            s_cad.csvBuf.append(row, static_cast<size_t>(n));
+    }
+
+    static void cadFlushCsvLocked()
+    {
+        if (s_cad.csvFp && !s_cad.csvBuf.empty())
+        {
+            std::fwrite(s_cad.csvBuf.data(), 1, s_cad.csvBuf.size(), s_cad.csvFp);
+            std::fflush(s_cad.csvFp);
+            s_cad.csvBuf.clear();
+        }
+    }
+
+    static void cadOnGameFrame(uint64_t vblTick, uint8_t halfActive)
+    {
+        s_lateGameFrames.fetch_add(1, std::memory_order_relaxed); // PROBE-T91
+        if (!ps2xCadenceEnabled())
+            return;
+        const auto now = std::chrono::steady_clock::now();
+        std::lock_guard<std::mutex> lock(s_cad.mtx);
+        if (!s_cad.hasT0)
+        {
+            s_cad.t0 = now;
+            s_cad.lastLogTp = now;
+            s_cad.hasT0 = true;
+        }
+        ++s_cad.gameFramesSincePresent;
+        ++s_cad.secGameCalls;
+        if (s_cad.havePrevCall)
+        {
+            const uint64_t vd = (vblTick >= s_cad.prevVblTick) ? (vblTick - s_cad.prevVblTick) : 0ull;
+            const size_t bucket = (vd >= 4ull) ? 4u : static_cast<size_t>(vd);
+            ++s_cad.secVbl[bucket];
+            s_cad.lastVblDelta = static_cast<uint32_t>(vd);
+            const float gms = std::chrono::duration<float, std::milli>(now - s_cad.prevCallTp).count();
+            s_cad.secGms.push_back(gms);
+        }
+        s_cad.lastHalfActive = (halfActive != 0);
+        if (halfActive != 0)
+            ++s_cad.secHalfCalls;
+        s_cad.prevVblTick = vblTick;
+        s_cad.prevCallTp = now;
+        s_cad.havePrevCall = true;
+    }
+
+    static void cadOnPresent(std::chrono::steady_clock::time_point now)
+    {
+        if (!ps2xCadenceEnabled())
+            return;
+        std::lock_guard<std::mutex> lock(s_cad.mtx);
+        if (!s_cad.hasT0)
+        {
+            s_cad.t0 = now;
+            s_cad.lastLogTp = now;
+            s_cad.hasT0 = true;
+        }
+        const uint32_t gf = s_cad.gameFramesSincePresent;
+        s_cad.gameFramesSincePresent = 0;
+        ++s_cad.secPresent;
+        if (gf == 0u)
+            ++s_cad.secRep;
+        else if (gf == 1u)
+            ++s_cad.secOne;
+        else
+            ++s_cad.secSkip;
+
+        float pms = 0.0f;
+        if (s_cad.havePrevPresent)
+        {
+            pms = std::chrono::duration<float, std::milli>(now - s_cad.prevPresentTp).count();
+            s_cad.secPms.push_back(pms);
+        }
+        s_cad.prevPresentTp = now;
+        s_cad.havePrevPresent = true;
+
+        cadEnsureCsvOpenLocked();
+        if (s_cad.csvFp)
+        {
+            if (s_cad.csvHasPendingRow) // FIX-T88: flush previous present if ps2xRdDraw did not run (e.g. classic frame)
+            {
+                cadAppendCsvRowLocked(s_cad.csvPendingTMs, s_cad.csvPendingPms, s_cad.csvPendingGf,
+                                      s_cad.csvPendingVblDelta, s_cad.csvPendingHalf, s_cad.csvPendingMark, 0ull, 0ll);
+                s_cad.csvPendingMark = 0;
+                s_cad.csvHasPendingRow = false;
+            }
+            const double tMs = std::chrono::duration<double, std::milli>(now - s_cad.t0).count();
+            s_cad.csvPendingTMs = tMs; // FIX-T88: completed when ps2xCadenceRecordPic runs
+            s_cad.csvPendingPms = pms;
+            s_cad.csvPendingGf = gf;
+            s_cad.csvPendingVblDelta = s_cad.lastVblDelta;
+            s_cad.csvPendingHalf = s_cad.lastHalfActive ? 1u : 0u;
+            s_cad.csvHasPendingRow = true;
+        }
+    }
+
+    static void cadTick1s(std::chrono::steady_clock::time_point now)
+    {
+        if (!ps2xCadenceEnabled())
+            return;
+        bool doLog = false;
+        double tSec = 0.0;
+        uint32_t game = 0, vbl[5]{}, half = 0, present = 0, rep = 0, one = 0, skip = 0;
+        uint32_t picStep[4]{}, picWhy[5]{}; // FIX-T88
+        float g50 = 0.0f, g99 = 0.0f, gMax = 0.0f;
+        float p50 = 0.0f, p99 = 0.0f, pMax = 0.0f;
+        {
+            std::lock_guard<std::mutex> lock(s_cad.mtx);
+            if (!s_cad.hasT0)
+            {
+                s_cad.t0 = now;
+                s_cad.lastLogTp = now;
+                s_cad.hasT0 = true;
+                return;
+            }
+            if (std::chrono::duration_cast<std::chrono::milliseconds>(now - s_cad.lastLogTp).count() < 1000)
+                return;
+
+            doLog = true;
+            tSec = std::chrono::duration<double>(now - s_cad.t0).count();
+            game = s_cad.secGameCalls;
+            for (int i = 0; i < 5; ++i)
+                vbl[i] = s_cad.secVbl[i];
+            half = s_cad.secHalfCalls;
+            present = s_cad.secPresent;
+            rep = s_cad.secRep;
+            one = s_cad.secOne;
+            skip = s_cad.secSkip;
+
+            cadCalcPercentiles(s_cad.secGms, g50, g99, gMax);
+            cadCalcPercentiles(s_cad.secPms, p50, p99, pMax);
+
+            s_cad.hudGame = game;
+            s_cad.hudSlow = vbl[2] + vbl[3] + vbl[4];
+            s_cad.hudHalf = half;
+            s_cad.hudRep = rep;
+            s_cad.hudSkip = skip;
+            for (int i = 0; i < 4; ++i) // FIX-T88
+            {
+                picStep[i] = s_cad.secPicStep[i];
+                s_cad.secPicStep[i] = 0;
+            }
+            for (int i = 0; i < 5; ++i) // FIX-T88
+            {
+                picWhy[i] = s_cad.secPicWhy[i];
+                s_cad.secPicWhy[i] = 0;
+            }
+            s_cad.hudPicRep = picStep[1]; // FIX-T88
+            s_cad.hudPicSkip = picStep[3]; // FIX-T88
+
+            s_cad.secGameCalls = 0;
+            for (int i = 0; i < 5; ++i)
+                s_cad.secVbl[i] = 0;
+            s_cad.secHalfCalls = 0;
+            s_cad.secGms.clear();
+            s_cad.secPresent = 0;
+            s_cad.secRep = 0;
+            s_cad.secOne = 0;
+            s_cad.secSkip = 0;
+            s_cad.secPms.clear();
+            s_cad.lastLogTp = now;
+
+            cadFlushCsvLocked();
+        }
+        if (doLog)
+        {
+            ps2xSafeLog("[cad] t=%.1f game=%u vbl %u/%u/%u/%u/%u half=%u gms %.2f/%.2f/%.2f | present=%u rep=%u one=%u skip=%u pms %.2f/%.2f/%.2f | pic step b/0/1/2+=%u/%u/%u/%u why new/prev/partial/keep/empty=%u/%u/%u/%u/%u\n",
+                        tSec, game, vbl[0], vbl[1], vbl[2], vbl[3], vbl[4], half,
+                        g50, g99, gMax, present, rep, one, skip, p50, p99, pMax,
+                        picStep[0], picStep[1], picStep[2], picStep[3],
+                        picWhy[0], picWhy[1], picWhy[2], picWhy[3], picWhy[4]); // FIX-T88
+        }
+    }
+
+    static void cadShutdown()
+    {
+        if (!ps2xCadenceEnabled())
+            return;
+        std::lock_guard<std::mutex> lock(s_cad.mtx);
+        if (s_cad.csvFp && s_cad.csvHasPendingRow) // FIX-T88
+        {
+            cadAppendCsvRowLocked(s_cad.csvPendingTMs, s_cad.csvPendingPms, s_cad.csvPendingGf,
+                                  s_cad.csvPendingVblDelta, s_cad.csvPendingHalf, s_cad.csvPendingMark, 0ull, 0ll);
+            s_cad.csvPendingMark = 0;
+            s_cad.csvHasPendingRow = false;
+        }
+        cadFlushCsvLocked();
+        if (s_cad.csvFp)
+        {
+            std::fclose(s_cad.csvFp);
+            s_cad.csvFp = nullptr;
+        }
+    }
+} // namespace
+
+void ps2xCadenceMark() // PROBE-T85
+{
+    if (!ps2xCadenceEnabled())
+        return;
+    const auto now = std::chrono::steady_clock::now();
+    uint32_t seq = 0;
+    double tSec = 0.0;
+    {
+        std::lock_guard<std::mutex> lock(s_cad.mtx);
+        if (!s_cad.hasT0)
+        {
+            s_cad.t0 = now;
+            s_cad.lastLogTp = now;
+            s_cad.hasT0 = true;
+        }
+        seq = ++s_cad.markSeq;
+        s_cad.csvPendingMark = seq;
+        tSec = std::chrono::duration<double>(now - s_cad.t0).count();
+    }
+    ps2xSafeLog("[cad] MARK %u t=%.2f\n", seq, tSec);
+}
+
+void ps2xCadenceHudGet(uint32_t &game, uint32_t &slow, uint32_t &half, uint32_t &rep, uint32_t &skip) // PROBE-T85
+{
+    std::lock_guard<std::mutex> lock(s_cad.mtx);
+    game = s_cad.hudGame;
+    slow = s_cad.hudSlow;
+    half = s_cad.hudHalf;
+    rep = s_cad.hudRep;
+    skip = s_cad.hudSkip;
+}
+
+void ps2xCadenceRecordPic(uint64_t seq, uint64_t seq3d, uint64_t seq2d, int64_t step, int stepBucket, int why) // FIX-T88
+{
+    (void)seq3d;
+    (void)seq2d;
+    if (!ps2xCadenceEnabled())
+        return;
+    std::lock_guard<std::mutex> lock(s_cad.mtx);
+    const int sb = (stepBucket < 0) ? 0 : ((stepBucket > 3) ? 3 : stepBucket);
+    const int wb = (why < 0) ? 4 : ((why > 4) ? 4 : why);
+    ++s_cad.secPicStep[sb];
+    ++s_cad.secPicWhy[wb];
+    if (s_cad.csvFp && s_cad.csvHasPendingRow)
+    {
+        cadAppendCsvRowLocked(s_cad.csvPendingTMs, s_cad.csvPendingPms, s_cad.csvPendingGf,
+                              s_cad.csvPendingVblDelta, s_cad.csvPendingHalf, s_cad.csvPendingMark, seq, step);
+        s_cad.csvPendingMark = 0;
+        s_cad.csvHasPendingRow = false;
+    }
+}
+
+void ps2xCadencePicHudGet(uint32_t &picRep, uint32_t &picSkip) // FIX-T88
+{
+    std::lock_guard<std::mutex> lock(s_cad.mtx);
+    picRep = s_cad.hudPicRep;
+    picSkip = s_cad.hudPicSkip;
 }
 
 
@@ -1989,7 +2456,9 @@ PS2Runtime::~PS2Runtime()
     s_activeRuntime.store(nullptr, std::memory_order_release); // PROBE-E8a
     try
     {
-        requestStop();
+        extern void ps2xLevelHoldShutdown(); // FEAT-T104
+    ps2xLevelHoldShutdown(); // FEAT-T104
+    requestStop();
         m_iopSubsystem.reset();
         m_iopHost.reset();
 #if defined(PLATFORM_VITA)
@@ -2023,6 +2492,7 @@ PS2Runtime::~PS2Runtime()
         }
 
         m_loadedModules.clear();
+        ps2xDiscordStop(); // FEAT-DRP
     }
     catch (const std::exception &e)
     {
@@ -2922,6 +3392,45 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
     }
 
     ps2xEeGfxDecompInstall(*this); // DECOMP-BM
+    ps2xFreeCamInstall(*this); // FEAT-FREECAM
+
+    // FEAT-SCN5: skip game's drawn shadow overlays while our scenery shadows are active
+    {
+        static RecompiledFunction s_modelDrawOrig = nullptr;
+        s_modelDrawOrig = lookupFunction(0x003B45E8u);
+        if (s_modelDrawOrig)
+        {
+            registerFunction(0x003B45E8u, [](uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime) {
+                if (ctx->pc == 0x003B45E8u && ps2xSceneryIsShadowModel(GPR_U32(ctx, 5)))
+                {
+                    if (ps2xEnhanceOn() && !ps2xSceneryKeepGameShadows())
+                    {
+                        const RdEnhanceSettings enh = ps2xEnhanceSettings();
+                        const float sunLen2 = enh.sunDir[0] * enh.sunDir[0] +
+                                              enh.sunDir[1] * enh.sunDir[1] +
+                                              enh.sunDir[2] * enh.sunDir[2];
+                        if (enh.shadows.on && enh.shadows.strength > 0.0f && sunLen2 > 1e-8f)
+                        {
+                            static std::atomic<uint32_t> s_skipCount{0};
+                            static std::atomic<int64_t> s_lastLogMs{0};
+                            const uint32_t n = s_skipCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
+                            const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                      std::chrono::steady_clock::now().time_since_epoch())
+                                                      .count();
+                            int64_t prevMs = s_lastLogMs.load(std::memory_order_relaxed);
+                            if (nowMs - prevMs >= 1000 && s_lastLogMs.compare_exchange_strong(prevMs, nowMs))
+                            {
+                                ps2xSafeLog("[scenery] overlay skipped n=%u\n", n);
+                            }
+                            ctx->pc = GPR_U32(ctx, 31);
+                            return;
+                        }
+                    }
+                }
+                s_modelDrawOrig(rdram, ctx, runtime);
+            });
+        }
+    }
 
     // FIX-UI5: tag game UI quads with their layer in PRIM's unused upper bits
     if (const char *uiEnv = std::getenv("PS2X_UI_TAG"); !(uiEnv && uiEnv[0] == '0'))
@@ -3426,25 +3935,16 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
     }
 
     // C332: IPU job queue (0x100E64 starts a toIPU/fromIPU DMA + IDEC job; the DMA-end interrupt 0x100F7C retires it).
-    // There is no IPU emulation, so the interrupt never fired and the main thread waited on the job forever
-    // (white screen after picking a level). Retire the job at once; the decoded picture is not produced.
-    // Hack Ledger: PS2X_IPU_HLE=0 disables.
+    // The IDEC picture job is now decoded via ps2xIpuIdecJob; then 0x100F7C is dispatched to retire the job.
+    // Hack Ledger: PS2X_IPU_HLE=0 disables the whole override, PS2X_IPU_DECODE=0 only the decoding.
     if (0x00100E64u >= g_ps2RecompiledFunctionTableBase && 0x00100E64u < g_ps2RecompiledFunctionTableEnd)
     {
         const char *ipuHle = std::getenv("PS2X_IPU_HLE");
         if (!(ipuHle && ipuHle[0] == '0'))
         {
             replaceFunction(0x00100E64u, [](uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime) {
-                static int s_n = 0;
-                if (s_n < 8)
-                {
-                    ++s_n;
-                    const uint32_t job = getRegU32(ctx, 4);
-                    ps2xSafeLog("[ipu] job=0x%08x cmdb=0x%02x ctlb=0x%02x inQw=0x%x outQw=0x%x src=0x%08x dst=0x%08x (retired without decode)%s",
-                                job, rdram[job + 2], rdram[job + 3], *reinterpret_cast<const uint16_t *>(rdram + job + 4),
-                                *reinterpret_cast<const uint16_t *>(rdram + job + 6), *reinterpret_cast<const uint32_t *>(rdram + job + 8),
-                                *reinterpret_cast<const uint32_t *>(rdram + job + 12), "\n");
-                }
+                const uint32_t job = getRegU32(ctx, 4);
+                ps2xIpuIdecJob(rdram, job);
                 const uint32_t ra = getRegU32(ctx, 31);
                 (void)runtime->dispatchGuestBranch(rdram, ctx, 0x100F7Cu, 0x100E64u, ra, PS2Runtime::GuestBranchKind::DirectCall, "JAL");
             });
@@ -3472,6 +3972,138 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
                 s_origSub15993c(rdram, ctx, runtime);
             }
         });
+    }
+
+    // FIX-BLUR1 (Hack Ledger): PS2X_DROPBLUR=1 and PS2X_DROPGUARD=0 restore the game's behaviour.
+    if (0x0051E198u >= g_ps2RecompiledFunctionTableBase && 0x0051E198u < g_ps2RecompiledFunctionTableEnd)
+    {
+        const uint32_t slot51e198 = (0x0051E198u - g_ps2RecompiledFunctionTableBase) >> 2;
+        static RecompiledFunction s_orig51e198 = g_ps2RecompiledFunctionTable[slot51e198];
+        static const bool s_dropBlurOriginal = []() { const char *e = std::getenv("PS2X_DROPBLUR"); return e && std::strcmp(e, "1") == 0; }();
+        static const bool s_dropGuard = []() { const char *e = std::getenv("PS2X_DROPGUARD"); return !(e && std::strcmp(e, "0") == 0); }();
+        if (s_orig51e198)
+        {
+            replaceFunction(0x0051E198u, [](uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime) {
+                cadOnGameFrame(runtime->eeScheduler().currentVSyncTick(), rdram[0x00784A70u]); // PROBE-T85
+                static bool s_slowRing[20] = {};
+                static uint32_t s_ringPos = 0;
+                static uint32_t s_slowCount = 0;
+                static uint64_t s_prevTick = 0;
+                static bool s_havePrevTick = false;
+                static bool s_forced = false;
+                static uint32_t s_savedWord = 0;
+                static uint32_t s_calls = 0;
+                static uint32_t s_forcedCalls = 0;
+                static uint32_t s_sustainedCalls = 0;
+                static uint32_t s_returnedCalls = 0;
+
+                uint8_t *const halfRateByte = rdram + 0x00649DD8u;
+                const auto readWord = [rdram]() {
+                    uint32_t v;
+                    std::memcpy(&v, rdram + 0x00649DD0u, sizeof(v));
+                    return v;
+                };
+                const auto restoreForced = [&]() {
+                    if (*halfRateByte == 0 && readWord() == s_savedWord)
+                    {
+                        *halfRateByte = 1;
+                        s_forced = false;
+                    }
+                };
+
+                ++s_calls;
+                if (!s_dropBlurOriginal)
+                {
+                    const uint32_t zero = 0;
+                    std::memcpy(rdram + 0x0072D498u, &zero, sizeof(zero));
+                }
+
+                if (s_dropGuard)
+                {
+                    const uint64_t tick = runtime->eeScheduler().currentVSyncTick();
+                    if (s_havePrevTick)
+                    {
+                        const bool slow = (tick - s_prevTick) >= 2;
+                        s_slowCount -= s_slowRing[s_ringPos] ? 1u : 0u;
+                        s_slowRing[s_ringPos] = slow;
+                        s_slowCount += slow ? 1u : 0u;
+                        s_ringPos = (s_ringPos + 1) % 20;
+                    }
+                    s_prevTick = tick;
+                    s_havePrevTick = true;
+
+                    const bool sustained = s_slowCount >= 10;
+                    if (sustained)
+                        ++s_sustainedCalls;
+
+                    if (s_forced)
+                        restoreForced();
+                    if (!sustained && *halfRateByte == 1)
+                    {
+                        s_savedWord = readWord();
+                        *halfRateByte = 0;
+                        s_forced = true;
+                        ++s_forcedCalls;
+                    }
+                }
+
+                // Logged at entry: the code after the original call is often not reached.
+                if (s_calls % 600 == 0)
+                    ps2xSafeLog("[dropblur] calls=%u forced=%u sustained=%u returned=%u\n", s_calls, s_forcedCalls, s_sustainedCalls, s_returnedCalls);
+
+                const uint32_t ra = getRegU32(ctx, 31);
+                s_orig51e198(rdram, ctx, runtime);
+
+                // Only restore once the routine has actually returned to its caller.
+                if (ctx->pc == ra)
+                {
+                    ++s_returnedCalls;
+                    if (s_forced)
+                        restoreForced();
+                }
+            });
+            ps2xSafeLog("[dropblur] override on blur=%d guard=%d\n", s_dropBlurOriginal ? 1 : 0, s_dropGuard ? 1 : 0);
+        }
+    }
+
+    // FIX-EYES1: correct palette-blend function at guest 0x00100400.
+    if (0x00100400u >= g_ps2RecompiledFunctionTableBase && 0x00100400u < g_ps2RecompiledFunctionTableEnd)
+    {
+        const uint32_t slot100400 = (0x00100400u - g_ps2RecompiledFunctionTableBase) >> 2;
+        static RecompiledFunction s_orig100400 = g_ps2RecompiledFunctionTable[slot100400];
+        static const bool s_clutBlendFix = []() { const char *e = std::getenv("PS2X_CLUTBLEND_FIX"); return !(e && std::strcmp(e, "0") == 0); }();
+        if (s_clutBlendFix)
+        {
+            replaceFunction(0x00100400u, [](uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime) {
+                const uint32_t dst = getRegU32(ctx, 4);
+                const uint32_t src1 = getRegU32(ctx, 5);
+                const uint32_t src2 = getRegU32(ctx, 6);
+                const uint32_t byteCount = getRegU32(ctx, 7);
+                const uint32_t weights = getRegU32(ctx, 8);
+                const int16_t f = static_cast<int16_t>(weights & 0xFFFFu);
+                const int16_t g = static_cast<int16_t>((weights >> 16) & 0xFFFFu);
+
+                uint32_t offset = 0;
+                do
+                {
+                    uint8_t s1[16];
+                    uint8_t s2[16];
+                    for (uint32_t j = 0; j < 16; ++j)
+                    {
+                        s1[j] = runtime->Load8(rdram, ctx, src1 + offset + j);
+                        s2[j] = runtime->Load8(rdram, ctx, src2 + offset + j);
+                    }
+                    for (uint32_t j = 0; j < 16; ++j)
+                    {
+                        const uint8_t blended = static_cast<uint8_t>(((static_cast<int>(s1[j]) * f + static_cast<int>(s2[j]) * g) >> 8));
+                        runtime->Store8(rdram, ctx, dst + offset + j, blended);
+                    }
+                    offset += 16;
+                } while (offset < byteCount);
+
+                ctx->pc = getRegU32(ctx, 31);
+            });
+        }
     }
 
     // Syscall wrappers called via jump (J) instructions not emitted into recompiled table:
@@ -3966,6 +4598,7 @@ namespace
     {
         std::string name;
         void (*handler)(uint8_t*, R5900Context*, PS2Runtime*);
+        bool traceNewline = false;
     };
 
     static std::unordered_map<uint32_t, BoundConfigStub> s_boundConfigStubs;
@@ -3993,47 +4626,17 @@ namespace
         auto it = s_boundConfigStubs.find(pc);
         if (it != s_boundConfigStubs.end())
         {
-            static int s_tracePrintf = -1;
-            if (s_tracePrintf == -1)
-            {
+            static const bool s_tracePrintf = []() {
                 const char *env = std::getenv("PS2X_TRACE_PRINTF");
-                s_tracePrintf = (env && (std::strcmp(env, "1") == 0 || std::strcmp(env, "true") == 0)) ? 1 : 0;
-            }
+                return env && (std::strcmp(env, "1") == 0 || std::strcmp(env, "true") == 0);
+            }();
 
-            if (s_tracePrintf == 0 && (it->second.name == "vfprintf" || it->second.name == "_vfprintf_r"))
+            it->second.handler(rdram, ctx, runtime);
+            if (s_tracePrintf && it->second.traceNewline) [[unlikely]]
             {
-#ifdef _WIN32
-                static int s_nullFd = -1;
-                if (s_nullFd == -1) {
-                    s_nullFd = _open("NUL", 0x0002 /* _O_RDWR */);
-                }
+                std::lock_guard<std::mutex> lock(s_logMutex);
+                std::fputc('\n', stderr);
                 std::fflush(stderr);
-                int saved_stderr = _dup(2);
-                if (s_nullFd >= 0) {
-                    _dup2(s_nullFd, 2);
-                }
-                it->second.handler(rdram, ctx, runtime);
-                std::fflush(stderr);
-                if (saved_stderr >= 0) {
-                    _dup2(saved_stderr, 2);
-                    _close(saved_stderr);
-                }
-#else
-                it->second.handler(rdram, ctx, runtime);
-#endif
-            }
-            else
-            {
-                it->second.handler(rdram, ctx, runtime);
-                if (s_tracePrintf == 1 &&
-                    (it->second.name == "vfprintf" || it->second.name == "_vfprintf_r" ||
-                     it->second.name == "sprintf" || it->second.name == "_sprintf_r" ||
-                     it->second.name == "printf" || it->second.name == "_printf_r"))
-                {
-                    std::lock_guard<std::mutex> lock(s_logMutex);
-                    std::fputc('\n', stderr);
-                    std::fflush(stderr);
-                }
             }
         }
         else
@@ -4146,7 +4749,10 @@ static void registerConfigStubs(PS2Runtime &runtime, const std::string &configPa
         auto it = available.find(name);
         if (it != available.end())
         {
-            s_boundConfigStubs[addr] = {name, it->second};
+            const bool traceNewline = (name == "vfprintf" || name == "_vfprintf_r" ||
+                                       name == "sprintf" || name == "_sprintf_r" ||
+                                       name == "printf" || name == "_printf_r");
+            s_boundConfigStubs[addr] = {name, it->second, traceNewline};
             runtime.replaceFunction(addr, genericConfigStubThunk);
             ++matchedCount;
         }
@@ -4402,7 +5008,9 @@ void PS2Runtime::reportMissingFunction(uint8_t *rdram,
 
     if (policy == MissingFunctionPolicy::Stop)
     {
-        requestStop();
+        extern void ps2xLevelHoldShutdown(); // FEAT-T104
+    ps2xLevelHoldShutdown(); // FEAT-T104
+    requestStop();
     }
 }
 
@@ -8291,6 +8899,7 @@ void PS2Runtime::run()
         std::quick_exit(0);
     } // PROBE-FR1
     m_stopRequested.store(false, std::memory_order_relaxed);
+    ps2xDiscordStart(); // FEAT-DRP
     ps2_stubs::resetSifState();
     resetIop();
     ps2_stubs::resetAudioStubState();
@@ -8813,13 +9422,32 @@ void PS2Runtime::run()
         constexpr int64_t kIdleRepresentMs = 250; // PERF-IR2: re-present an unchanged frame only every 250 ms (was 33 ms: ~25 redundant sync+de-swizzle presents/s at the title, kd)
         const bool hasNewFrame = vblankLatchOn ? (currentPresentSeq != s_lastPresentedSeq) : (currentGsKicks != s_lastPresentedGsKicks); // FIX-PACE1
         const int64_t tSeen = paceQpcNow(); // PROBE-V3I
-        const bool shouldPresent = pauseToggled || hasNewFrame || (timeSinceLastPresent >= kIdleRepresentMs); // FEAT-PA1 // FIX-PACE1
+        extern bool ps2xLevelHoldActive(); // FEAT-T104
+        extern float ps2xLevelHoldOverlayAlpha(); // FEAT-T108
+        extern void ps2xLevelHoldTick(bool hasNewGuestFrame, bool enhanceOn); // FEAT-T104
+        const bool levelHoldNow = ps2xLevelHoldActive(); // FEAT-T104
+        const float holdAlphaNow = ps2xLevelHoldOverlayAlpha(); // FEAT-T108
+        const bool shouldPresent = pauseToggled || hasNewFrame || levelHoldNow || (holdAlphaNow > 0.001f && holdAlphaNow < 0.999f) || (timeSinceLastPresent >= kIdleRepresentMs); // FEAT-PA1 // FIX-PACE1 // FEAT-T104 // FEAT-T108
+        static int64_t s_lateIdleTicks = 0; // PROBE-T91
+        static int64_t s_lateLatchTicks = 0; // PROBE-T91
+        static int64_t s_lateUiTicks = 0; // PROBE-T91
 
         if (shouldPresent)
         {
+            if (ps2xEnhanceOn() || ps2xFramegenWanted()) // FEAT-ENH3 FEAT-FSR2
+            {
+                ps2xEnhanceProfileTick(m_memory.getRDRAM()); // FEAT-ENH3
+                ps2xSceneryTick(m_memory.getRDRAM()); // FEAT-SCN1
+            }
+            ps2xLevelHoldTick(hasNewFrame, ps2xEnhanceOn()); // FEAT-T104
+#if defined(PS2X_HAS_SDL3)
+            extern void ps2xLevelHoldVkCheckCapture(); // FEAT-T108
+            ps2xLevelHoldVkCheckCapture();
+#endif
             // PERF-MB: delivered-frame cadence ([ft] line every 5 s). A locked 60 means p99 well under 16.7 ms and no interval over 20 ms.
             if (currentPresentSeq != s_lastPresentedSeq)
             {
+                cadOnPresent(now); // PROBE-T85
                 if (ps2_gt_enabled() && s_lastPresentedSeq != std::numeric_limits<uint64_t>::max() && currentPresentSeq > s_lastPresentedSeq + 1u) // PROBE-GT
                     ps2_gt_count(3, currentPresentSeq - s_lastPresentedSeq - 1u);
                 static std::vector<float> s_ft;
@@ -8874,6 +9502,7 @@ void PS2Runtime::run()
                     const uint64_t curTick = eeScheduler().currentVSyncTick();
                     if (curTick != s_takeoverLastTick)
                     {
+                        Pace2Scope lateLatchScope(s_lateLatchTicks, pace2On && ps2xSdlActive()); // PROBE-T91
                         gs().latchHostPresentationFrame();
                         s_takeoverLastTick = curTick;
                     }
@@ -9158,7 +9787,9 @@ void PS2Runtime::run()
                             std::this_thread::yield();
 #endif
                         }
-                        waitMsThisFrame = static_cast<double>(paceQpcNow() - waitStartQpc) * 1000.0 / static_cast<double>(qpcFreq);
+                        const int64_t waitEndQpc = paceQpcNow(); // PROBE-T91
+                s_sdlLateActWaitTicks = waitEndQpc - waitStartQpc; // PROBE-T91
+                waitMsThisFrame = static_cast<double>(waitEndQpc - waitStartQpc) * 1000.0 / static_cast<double>(qpcFreq);
                     }
                 }
                 if (paceYield && !didWait) // PROBE-PACE5
@@ -9363,7 +9994,9 @@ void PS2Runtime::run()
                     const float dstX = (screenWidth - dstWidth) * 0.5f; // RDG3
                     const float dstY = (screenHeight - dstHeight) * 0.5f; // RDG3
                     const int64_t fg4RealDrawT0 = ps2xRdInterpActive() ? paceQpcNow() : 0; // FIX-FG4c
+                    const int64_t lateDrawT0 = pace2On ? paceQpcNow() : 0; // PROBE-T91
                     (void)ps2xRdDraw(dstX, dstY, dstWidth, dstHeight); // RDG3
+                    const int64_t lateDrawT1 = pace2On ? paceQpcNow() : 0; // PROBE-T91
                     const int64_t fg4RealDrawT1 = ps2xRdInterpActive() ? paceQpcNow() : 0; // FIX-FG4c
                     extern void ps2xRdGetDrawSeqs(uint64_t *seq3d, uint64_t *seq2d, uint32_t *flags); // PROBE-V3N
                     uint64_t pub3d = 0, pub2d = 0; // PROBE-V3N
@@ -9382,10 +10015,18 @@ void PS2Runtime::run()
                     const float beginMs = (qpcFreqDraw > 0.0) ? static_cast<float>((tBegin1 - tDraw0) * 1000.0 / qpcFreqDraw) : 0.0f; // PROBE-V3L
                     float b1Ms = 0.0f, b2Ms = 0.0f, b3Ms = 0.0f, b4Ms = 0.0f, b5Ms = 0.0f; // PROBE-V3K
                     float totalMs = 0.0f; // PROBE-V3L
+                    int64_t lateRdB6[6] = {}; // PROBE-T91
                     if (isPace2Enabled()) // PROBE-V3K
                     {
                         int64_t b[6] = {};
                         ps2xRdPace2Take(b);
+                        const int64_t bSum = b[1] + b[2] + b[3] + b[4] + b[5]; // PROBE-T91
+                        lateRdB6[0] = b[1];
+                        lateRdB6[1] = b[2];
+                        lateRdB6[2] = b[3];
+                        lateRdB6[3] = b[4];
+                        lateRdB6[4] = b[5];
+                        lateRdB6[5] = (b[0] > bSum) ? (b[0] - bSum) : 0;
                         if (qpcFreqDraw > 0.0)
                         {
                             const double toMs = 1000.0 / qpcFreqDraw;
@@ -9398,7 +10039,10 @@ void PS2Runtime::run()
                         }
                     }
                     if (m_debugUiInitialized && m_debugUiDrawCallback) // DBG1
+                    {
+                        Pace2Scope lateUiScope(s_lateUiTicks, pace2On); // PROBE-T91
                         m_debugUiDrawCallback(*this, m_debugUiUserData); // DBG1
+                    }
                     // FIX-FG4b: check FG4 enablement before real-present pacing so real presents do not block until the next 60 Hz boundary
                     static bool s_fg4Checked = false; // FIX-FG4b
                     static bool s_fg4Enabled = false; // FIX-FG4b
@@ -9427,6 +10071,8 @@ void PS2Runtime::run()
                     paceBeforeSwapSdl(hasNewFrame && !fg4BypassPace, presT0Qpc); // FIX-V3F // FIX-FG4b
                     const int64_t tWaitEnd = paceQpcNow(); // PROBE-V3I
                     rdgfx_vk::endFrame(); // RDG3
+                    if (pace2On) // PROBE-T91
+                        lateProbeOnSdlSwap(paceQpcNow(), lateDrawT1 - lateDrawT0, lateRdB6, s_lateIdleTicks, s_lateLatchTicks, s_lateUiTicks);
                     ps2xSdlForcePoll(); // FIX-RDG4Q
                     const int64_t tPresEnd = paceQpcNow(); // PROBE-V3I
                     paceAfterSwapSdl(); // FIX-V3F
@@ -9567,13 +10213,28 @@ void PS2Runtime::run()
                                         const int64_t extraDrawT0 = paceQpcNow(); // FIX-FG4c
                                         (void)ps2xRdDraw(dstX, dstY, dstWidth, dstHeight);
                                         const int64_t extraDrawT1 = paceQpcNow(); // FIX-FG4c
+                                        int64_t extraRdB6[6] = {}; // PROBE-T91
+                                        if (pace2On)
+                                        {
+                                            int64_t eb[6] = {};
+                                            ps2xRdPace2Take(eb);
+                                            const int64_t ebSum = eb[1] + eb[2] + eb[3] + eb[4] + eb[5];
+                                            extraRdB6[0] = eb[1]; extraRdB6[1] = eb[2]; extraRdB6[2] = eb[3];
+                                            extraRdB6[3] = eb[4]; extraRdB6[4] = eb[5];
+                                            extraRdB6[5] = (eb[0] > ebSum) ? (eb[0] - ebSum) : 0;
+                                        }
                                         s_fg4ExtraDrawMsSum += static_cast<double>(extraDrawT1 - extraDrawT0) * 1000.0 / static_cast<double>(qpcFreqFg4); // FIX-FG4c
                                         ++s_fg4ExtraDrawCount; // FIX-FG4c
                                         if (m_debugUiInitialized && m_debugUiDrawCallback)
+                                        {
+                                            Pace2Scope lateUiScope(s_lateUiTicks, pace2On); // PROBE-T91
                                             m_debugUiDrawCallback(*this, m_debugUiUserData);
+                                        }
                                         const int64_t extraSwapT0 = paceQpcNow(); // FIX-FG4c
                                         paceBeforeSwapSdl(false, extraT0Qpc);
                                         rdgfx_vk::endFrame();
+                                        if (pace2On) // PROBE-T91
+                                            lateProbeOnSdlSwap(paceQpcNow(), extraDrawT1 - extraDrawT0, extraRdB6, s_lateIdleTicks, s_lateLatchTicks, s_lateUiTicks);
                                         ps2xSdlForcePoll();
                                         paceAfterSwapSdl();
                                         const int64_t extraSwapT1 = paceQpcNow(); // FIX-FG4c
@@ -9676,13 +10337,20 @@ void PS2Runtime::run()
 
                         rdgfx_vk::drawClassicAdditive(fxRgba, static_cast<int>(fxW), static_cast<int>(fxH), static_cast<int>(fxStride)); // FXC1
                         if (m_debugUiInitialized && m_debugUiDrawCallback) // DBG1
+                        {
+                            Pace2Scope lateUiScope(s_lateUiTicks, pace2On); // PROBE-T91
                             m_debugUiDrawCallback(*this, m_debugUiUserData); // DBG1
-
+                        }
                         const int64_t tWorkEnd = paceQpcNow(); // PROBE-V3I
                         paceBeforeSwapSdl(hasNewFrame, presT0Qpc); // FIX-V3F
                         const int64_t tWaitEnd = paceQpcNow(); // PROBE-V3I
                         const auto t_f0 = std::chrono::steady_clock::now(); // PROBE-V3B
                         rdgfx_vk::endFrame(); // FXC1
+                        if (pace2On) // PROBE-T91
+                        {
+                            const int64_t zeroB6[6] = {};
+                            lateProbeOnSdlSwap(paceQpcNow(), 0, zeroB6, s_lateIdleTicks, s_lateLatchTicks, s_lateUiTicks);
+                        }
                         ps2xSdlForcePoll(); // FXC1
                         const int64_t tPresEnd = paceQpcNow(); // PROBE-V3I
                         const auto t_f1 = std::chrono::steady_clock::now(); // PROBE-V3B
@@ -9703,18 +10371,56 @@ void PS2Runtime::run()
                     }
                     else
                     {
-                        if (m_debugUiInitialized && m_debugUiDrawCallback) // DBG1
-                            m_debugUiDrawCallback(*this, m_debugUiUserData); // DBG1
-                        const int64_t tWorkEnd = paceQpcNow(); // PROBE-V3I
-                        paceBeforeSwapSdl(hasNewFrame, presT0Qpc); // FIX-V3F
-                        const int64_t tWaitEnd = paceQpcNow(); // PROBE-V3I
-                        ps2xSdlSetPresentRegion(presentWidth, presentHeight); // FIX-R5
-                        ps2xSdlPresent();
-                        ps2xSdlForcePoll(); // FIX-RDG4Q
-                        const int64_t tPresEnd = paceQpcNow(); // PROBE-V3I
-                        paceAfterSwapSdl(); // FIX-V3F
-                        const auto st = calcFt3Stages(tSeen, tWorkEnd, tWaitEnd, tPresEnd); // PROBE-V3I
-                        ft3Record(ft3Tag, currentPresentSeq, currentGsKicks, st.seenGap, st.work, st.wait, st.pres); // PROBE-V3I
+                        extern bool ps2xLevelHoldVkHasCopyOrPending(); // FEAT-T108
+                        extern void ps2xLevelHoldVkNoteClassicPresent(); // FEAT-T108
+                        if (rdgfx_vk::active() && ::ps2xLevelHoldOverlayAlpha() > 0.001f && ps2xLevelHoldVkHasCopyOrPending()) // FEAT-T108
+                        {
+                            rdgfx_vk::beginFrame();
+                            rdgfx::clearScreenBuffers(0.0f, 0.0f, 0.0f, 1.0f);
+                            if (m_debugUiInitialized && m_debugUiDrawCallback)
+                            {
+                                Pace2Scope lateUiScope(s_lateUiTicks, pace2On);
+                                m_debugUiDrawCallback(*this, m_debugUiUserData);
+                            }
+                            const int64_t tWorkEnd = paceQpcNow();
+                            paceBeforeSwapSdl(hasNewFrame, presT0Qpc);
+                            const int64_t tWaitEnd = paceQpcNow();
+                            rdgfx_vk::endFrame();
+                            if (pace2On)
+                            {
+                                const int64_t zeroB6[6] = {};
+                                lateProbeOnSdlSwap(paceQpcNow(), 0, zeroB6, s_lateIdleTicks, s_lateLatchTicks, s_lateUiTicks);
+                            }
+                            ps2xSdlForcePoll();
+                            const int64_t tPresEnd = paceQpcNow();
+                            paceAfterSwapSdl();
+                            const auto st = calcFt3Stages(tSeen, tWorkEnd, tWaitEnd, tPresEnd);
+                            ft3Record(ft3Tag, currentPresentSeq, currentGsKicks, st.seenGap, st.work, st.wait, st.pres);
+                        }
+                        else
+                        {
+                            if (m_debugUiInitialized && m_debugUiDrawCallback) // DBG1
+                            {
+                                Pace2Scope lateUiScope(s_lateUiTicks, pace2On); // PROBE-T91
+                                m_debugUiDrawCallback(*this, m_debugUiUserData); // DBG1
+                            }
+                            const int64_t tWorkEnd = paceQpcNow(); // PROBE-V3I
+                            paceBeforeSwapSdl(hasNewFrame, presT0Qpc); // FIX-V3F
+                            const int64_t tWaitEnd = paceQpcNow(); // PROBE-V3I
+                            ps2xSdlSetPresentRegion(presentWidth, presentHeight); // FIX-R5
+                            ps2xSdlPresent();
+                            ps2xLevelHoldVkNoteClassicPresent(); // FEAT-T108
+                            if (pace2On) // PROBE-T91
+                            {
+                                const int64_t zeroB6[6] = {};
+                                lateProbeOnSdlSwap(paceQpcNow(), 0, zeroB6, s_lateIdleTicks, s_lateLatchTicks, s_lateUiTicks);
+                            }
+                            ps2xSdlForcePoll(); // FIX-RDG4Q
+                            const int64_t tPresEnd = paceQpcNow(); // PROBE-V3I
+                            paceAfterSwapSdl(); // FIX-V3F
+                            const auto st = calcFt3Stages(tSeen, tWorkEnd, tWaitEnd, tPresEnd); // PROBE-V3I
+                            ft3Record(ft3Tag, currentPresentSeq, currentGsKicks, st.seenGap, st.work, st.wait, st.pres); // PROBE-V3I
+                        }
                     }
                     const auto fxcNow = std::chrono::steady_clock::now(); // PROBE-FXC2
                     if (std::chrono::duration_cast<std::chrono::milliseconds>(fxcNow - s_fxcLastLog).count() >= 1000) // PROBE-FXC2
@@ -9763,24 +10469,28 @@ void PS2Runtime::run()
                 s_lastPoll = std::chrono::steady_clock::now();
             }
             auto tYield0 = std::chrono::steady_clock::now();
-            // PERF-KN: this loop used to spin PollInputEvents()+yield() at full speed whenever there was no new frame to present, burning a whole
-            // logical core (uProf: ~35% of the process's cycles; it competes with the EE thread for SMT/power budget). Sleep ~1 ms instead
-            // (input is still polled at ~1 kHz; a new frame waits <=1 ms). PS2X_IDLE_SPIN=1 restores the busy loop.
-            static const bool s_idleSpin = []() { const char *e = std::getenv("PS2X_IDLE_SPIN"); return e && e[0] == '1'; }();
-            if (s_idleSpin)
-                std::this_thread::yield();
-            else
             {
+                Pace2Scope lateIdleScope(s_lateIdleTicks, isPace2Enabled() && ps2xSdlActive()); // PROBE-T91
+                // PERF-KN: this loop used to spin PollInputEvents()+yield() at full speed whenever there was no new frame to present, burning a whole
+                // logical core (uProf: ~35% of the process's cycles; it competes with the EE thread for SMT/power budget). Sleep ~1 ms instead
+                // (input is still polled at ~1 kHz; a new frame waits <=1 ms). PS2X_IDLE_SPIN=1 restores the busy loop.
+                static const bool s_idleSpin = []() { const char *e = std::getenv("PS2X_IDLE_SPIN"); return e && e[0] == '1'; }();
+                if (s_idleSpin)
+                    std::this_thread::yield();
+                else
+                {
 #if defined(_WIN32)
-                static const bool s_timerRes = []() { timeBeginPeriod(1); return true; }();
-                (void)s_timerRes;
+                    static const bool s_timerRes = []() { timeBeginPeriod(1); return true; }();
+                    (void)s_timerRes;
 #endif
-                std::this_thread::sleep_for(std::chrono::microseconds(900));
+                    std::this_thread::sleep_for(std::chrono::microseconds(900));
+                }
             }
             auto tYield1 = std::chrono::steady_clock::now();
             probe_ae::onBhSleepSiteHit(0, std::chrono::duration_cast<std::chrono::microseconds>(tYield1 - tYield0).count());
         }
 
+        cadTick1s(now); // PROBE-T85
         const auto timeSinceLastFpsLog = std::chrono::duration_cast<std::chrono::milliseconds>(now - s_lastFpsLogTime).count();
         if (timeSinceLastFpsLog >= 1000)
         {
@@ -9953,7 +10663,9 @@ void PS2Runtime::run()
         if (ps2xSdlActive() ? ps2xSdlShouldClose() : WindowShouldClose()) // SDL-FE
         {
             RUNTIME_LOG("[run] window close requested, breaking out of loop");
-            requestStop();
+            extern void ps2xLevelHoldShutdown(); // FEAT-T104
+    ps2xLevelHoldShutdown(); // FEAT-T104
+    requestStop();
             break;
         }
     }
@@ -9969,6 +10681,8 @@ void PS2Runtime::run()
             ft3Thread.join();
     }
 
+    extern void ps2xLevelHoldShutdown(); // FEAT-T104
+    ps2xLevelHoldShutdown(); // FEAT-T104
     requestStop();
     if (gameThread.joinable())
     {
@@ -9990,6 +10704,11 @@ void PS2Runtime::run()
         CloseWindow();
     }
 
+    ps2xSceneryShutdown(); // FEAT-SCN1
+    ps2xBounceShutdown(); // FEAT-BOUNCE
+    ps2xEmittersShutdown(); // FEAT-T115b
+    ps2xDiscordStop(); // FEAT-DRP
+    cadShutdown(); // PROBE-T85
     RUNTIME_LOG("[run] exiting loop");
 }
 

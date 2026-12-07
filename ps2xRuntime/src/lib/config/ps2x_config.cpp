@@ -72,7 +72,11 @@ const char *kDefaultIni =
     "\n"
     "[debug]\n"
     "# background_window: 1 keeps the window behind others\n"
-    "background_window = 0\n";
+    "background_window = 0\n"
+    "\n"
+    "[input]\n"
+    "# pad_device: auto, none, or a specific gamepad id\n"
+    "pad_device = auto\n";
 } // namespace
 
 void ps2xLoadConfig()
@@ -209,10 +213,41 @@ void ps2xLoadConfig()
     if (!rscale.empty())
         setEnvDefault("PS2X_RENDER_SCALE", rscale);
 
+    // FEAT-ENH1: enhanced graphics config key
+    std::string enhanced = get("graphics.enhanced");
+    if (!enhanced.empty())
+        setEnvDefault("PS2X_ENHANCED", enhanced);
+
+    // FEAT-FSR2: frame generation config key
+    std::string framegen = lower(get("graphics.framegen"));
+    if (!framegen.empty())
+        setEnvDefault("PS2X_FRAMEGEN", framegen);
+
     // FIX-R8: hud_anchor config key
     std::string hudAnchor = lower(get("graphics.hud_anchor"));
     if (!hudAnchor.empty())
         setEnvDefault("PS2X_HUD_ANCHOR", hudAnchor);
+
+    // FEAT-T11: global time-of-day cycle config keys
+    if (std::string tm = get("graphics.tod_mode"); !tm.empty())
+        setEnvDefault("PS2X_TOD_MODE", tm);
+    if (std::string tc = get("graphics.tod_cyclemin"); !tc.empty())
+        setEnvDefault("PS2X_TOD_CYCLEMIN", tc);
+    if (std::string tr = get("graphics.tod_randday"); !tr.empty())
+        setEnvDefault("PS2X_TOD_RANDDAY", tr);
+    if (std::string th = get("graphics.tod_clockhour"); !th.empty())
+        setEnvDefault("PS2X_TOD_CLOCKHOUR", th);
+
+    // FEAT-T12: global weather config keys
+    if (std::string wm = get("graphics.weather_mode"); !wm.empty())
+        setEnvDefault("PS2X_WEATHER_MODE", wm);
+    if (std::string wt = get("graphics.weather_type"); !wt.empty())
+        setEnvDefault("PS2X_WEATHER_TYPE", wt);
+    if (std::string wi = get("graphics.weather_intensity"); !wi.empty())
+        setEnvDefault("PS2X_WEATHER_INTENSITY", wi);
+
+    if (std::string padDev = get("input.pad_device"); !padDev.empty())
+        setEnvDefault("PS2X_PAD_DEVICE", padDev);
 
     auto eff = [](const char *n) {
         const char *v = std::getenv(n);
@@ -226,7 +261,8 @@ void ps2xLoadConfig()
               << " fullscreen=" << eff("PS2X_FULLSCREEN") // FIX-R1
               << " vsync=" << eff("PS2X_VK_PRESENT") // FIX-R1
               << " render_scale=" << eff("PS2X_RENDER_SCALE") // FIX-R2
-              << " hud_anchor=" << eff("PS2X_HUD_ANCHOR") << std::endl; // FIX-R8
+              << " hud_anchor=" << eff("PS2X_HUD_ANCHOR") // FIX-R8
+              << " enhanced=" << eff("PS2X_ENHANCED") << std::endl; // FEAT-ENH1
     }); // FIX-CFG1
 }
 
@@ -236,6 +272,20 @@ namespace
 std::atomic<int> s_gfxAspectMode{0}; // FIX-P1
 std::atomic<float> s_gfxAspectMax{21.0f / 9.0f}; // FIX-P1
 std::atomic<float> s_gfxHudSafeAspect{0.0f}; // FIX-P1
+std::atomic<bool> s_gfxEnhanced{false}; // FEAT-ENH1
+std::atomic<int> s_gfxEnhanceDebug{0}; // FEAT-ENH2
+std::atomic<bool> s_gfxFgInputs{false}; // FEAT-FSR1
+std::atomic<int> s_gfxFramegen{0}; // FEAT-FSR2: selected (saved) value
+bool s_gfxFramegenStartup = false; // FEAT-FSR2: written once in ps2xGfxInitLazy
+std::mutex s_gfxFramegenMutex; // FEAT-FSR2
+std::string s_gfxFramegenStatus = "off"; // FEAT-FSR2
+std::atomic<int> s_todMode{0}; // FEAT-T11: 0=fixed, 1=cycle, 2=random, 3=global clock
+std::atomic<float> s_todCycleMin{24.0f}; // FEAT-T11
+std::atomic<float> s_todRandDay{0.6f}; // FEAT-T11
+std::atomic<float> s_todClockHour{12.0f}; // FEAT-T11
+std::atomic<int> s_weatherMode{0}; // FEAT-T12: 0=off, 1=fixed, 2=random on level entry
+std::atomic<int> s_weatherType{0}; // FEAT-T12: 0=sunny, 1=cloudy, 2=rain, 3=windy, 4=storm
+std::atomic<float> s_weatherIntensity{0.7f}; // FEAT-T12
 std::once_flag s_gfxInitOnce; // FIX-P1
 
 void ps2xGfxInitLazy() // FIX-P1
@@ -344,6 +394,64 @@ void ps2xGfxInitLazy() // FIX-P1
                     s_gfxHudSafeAspect.store(0.0f);
             }
         }
+
+        const char *enh = std::getenv("PS2X_ENHANCED"); // FEAT-ENH1
+        if (enh && *enh) // FEAT-ENH1
+        {
+            s_gfxEnhanced.store(std::strcmp(enh, "1") == 0 || std::strcmp(enh, "true") == 0 || std::strcmp(enh, "on") == 0); // FEAT-ENH1
+        }
+        else // FEAT-ENH1
+        {
+            s_gfxEnhanced.store(false); // FEAT-ENH1
+        }
+
+        auto readEnvInt = [](const char *n, int defV, int lo, int hi) { // FEAT-T11
+            const char *v = std::getenv(n);
+            if (!v || !*v) return defV;
+            char *end = nullptr;
+            long x = std::strtol(v, &end, 10);
+            if (end == v) return defV;
+            if (x < lo) x = lo;
+            if (x > hi) x = hi;
+            return static_cast<int>(x);
+        };
+        auto readEnvFloat = [](const char *n, float defV, float lo, float hi) { // FEAT-T11
+            const char *v = std::getenv(n);
+            if (!v || !*v) return defV;
+            char *end = nullptr;
+            float x = std::strtof(v, &end);
+            if (end == v || !std::isfinite(x)) return defV;
+            if (x < lo) x = lo;
+            if (x > hi) x = hi;
+            return x;
+        };
+        s_todMode.store(readEnvInt("PS2X_TOD_MODE", 0, 0, 3));
+        s_todCycleMin.store(readEnvFloat("PS2X_TOD_CYCLEMIN", 24.0f, 0.1f, 1440.0f));
+        s_todRandDay.store(readEnvFloat("PS2X_TOD_RANDDAY", 0.6f, 0.0f, 1.0f));
+        s_todClockHour.store(readEnvFloat("PS2X_TOD_CLOCKHOUR", 12.0f, 0.0f, 24.0f));
+        s_weatherMode.store(readEnvInt("PS2X_WEATHER_MODE", 0, 0, 2)); // FEAT-T12
+        s_weatherType.store(readEnvInt("PS2X_WEATHER_TYPE", 0, 0, 4));
+        s_weatherIntensity.store(readEnvFloat("PS2X_WEATHER_INTENSITY", 0.7f, 0.0f, 1.0f));
+
+        const char *dbg = std::getenv("PS2X_ENH_DEBUG"); // FEAT-ENH2
+        if (dbg && !std::strcmp(dbg, "depth")) s_gfxEnhanceDebug.store(1); // FEAT-ENH2
+        else if (dbg && !std::strcmp(dbg, "grid")) s_gfxEnhanceDebug.store(2); // FEAT-ENH2
+        else if (dbg && !std::strcmp(dbg, "motion")) s_gfxEnhanceDebug.store(3); // FEAT-FSR1
+        else if (dbg && !std::strcmp(dbg, "scenery")) s_gfxEnhanceDebug.store(4); // FIX-SCN2
+        else if (dbg && !std::strcmp(dbg, "characters")) s_gfxEnhanceDebug.store(5); // FEAT-SCN7
+        else if (dbg && !std::strcmp(dbg, "shadows")) s_gfxEnhanceDebug.store(6); // FIX-SCN16
+        else if (dbg && !std::strcmp(dbg, "bounce")) s_gfxEnhanceDebug.store(7); // FEAT-BOUNCE
+        else if (dbg && !std::strcmp(dbg, "relief")) s_gfxEnhanceDebug.store(8); // FEAT-RELIEF
+        else if (dbg && !std::strcmp(dbg, "focus")) s_gfxEnhanceDebug.store(9); // FEAT-DOF1
+        else if (dbg && !std::strcmp(dbg, "water")) s_gfxEnhanceDebug.store(10); // FEAT-WATER1
+        else if (dbg && !std::strcmp(dbg, "shore")) s_gfxEnhanceDebug.store(11); // FEAT-WATER3c
+
+        const char *fgIn = std::getenv("PS2X_FG_INPUTS"); // FEAT-FSR1
+        s_gfxFgInputs.store(fgIn && std::strcmp(fgIn, "1") == 0); // FEAT-FSR1
+
+        const char *fg = std::getenv("PS2X_FRAMEGEN"); // FEAT-FSR2
+        s_gfxFramegenStartup = fg && lower(fg) == "fsr"; // FEAT-FSR2
+        s_gfxFramegen.store(s_gfxFramegenStartup ? 1 : 0); // FEAT-FSR2
     });
 }
 } // namespace
@@ -382,6 +490,254 @@ void ps2xGfxSetHudSafeAspect(float a) // FIX-P1
 {
     ps2xGfxInitLazy();
     s_gfxHudSafeAspect.store(a);
+}
+
+bool ps2xEnhanceOn() // FEAT-ENH1
+{
+    ps2xGfxInitLazy();
+    return s_gfxEnhanced.load();
+}
+
+void ps2xEnhanceSetOn(bool on) // FEAT-ENH1
+{
+    ps2xGfxInitLazy();
+    s_gfxEnhanced.store(on);
+}
+
+int ps2xEnhanceDebugView() // FEAT-ENH2
+{
+    ps2xGfxInitLazy();
+    return s_gfxEnhanceDebug.load();
+}
+
+void ps2xEnhanceSetDebugView(int view) // FEAT-ENH2
+{
+    ps2xGfxInitLazy();
+    s_gfxEnhanceDebug.store((view >= 1 && view <= 13) ? view : 0); // FEAT-FSR1 FEAT-SCN2 FEAT-SCN7 FIX-SCN16 FEAT-BOUNCE FEAT-RELIEF FEAT-DOF1 FEAT-WATER1 FEAT-WATER3c FEAT-T14 FEAT-T21
+}
+
+bool ps2xEnhanceFgInputsOn() // FEAT-FSR1
+{
+    ps2xGfxInitLazy();
+    return s_gfxFgInputs.load();
+}
+
+void ps2xEnhanceSetFgInputs(bool on) // FEAT-FSR1
+{
+    ps2xGfxInitLazy();
+    s_gfxFgInputs.store(on);
+}
+
+int ps2xFramegenSetting() // FEAT-FSR2
+{
+    ps2xGfxInitLazy();
+    return s_gfxFramegen.load();
+}
+
+void ps2xFramegenSetSetting(int mode) // FEAT-FSR2
+{
+    ps2xGfxInitLazy();
+    s_gfxFramegen.store(mode == 1 ? 1 : 0);
+}
+
+bool ps2xFramegenWanted() // FEAT-FSR2
+{
+    ps2xGfxInitLazy();
+    return s_gfxFramegenStartup;
+}
+
+void ps2xFramegenSetStatus(const char *status) // FEAT-FSR2
+{
+    std::lock_guard<std::mutex> lock(s_gfxFramegenMutex);
+    s_gfxFramegenStatus = status ? status : "";
+}
+
+std::string ps2xFramegenStatus() // FEAT-FSR2
+{
+    std::lock_guard<std::mutex> lock(s_gfxFramegenMutex);
+    return s_gfxFramegenStatus;
+}
+
+bool writeGraphicsKeysToIni(const std::vector<std::pair<std::string, std::string>> &targetKeys) // FEAT-T11: shared INI updater
+{
+    std::map<std::string, bool> keyReplaced;
+    for (const auto &kv : targetKeys)
+        keyReplaced[kv.first] = false;
+
+    std::vector<std::string> lines;
+    {
+        std::ifstream in("ps2x.ini");
+        if (in)
+        {
+            std::string l;
+            while (std::getline(in, l))
+            {
+                if (!l.empty() && l.back() == '\r')
+                    l.pop_back();
+                lines.push_back(l);
+            }
+            in.close();
+        }
+    }
+
+    std::vector<std::string> outLines;
+    bool inGraphics = false;
+    bool graphicsFound = false;
+    bool missingKeysAppended = false;
+
+    auto appendMissingKeys = [&]() {
+        if (missingKeysAppended) return;
+        missingKeysAppended = true;
+        for (const auto &kv : targetKeys)
+        {
+            if (!keyReplaced[kv.first])
+            {
+                outLines.push_back(kv.first + " = " + kv.second);
+            }
+        }
+    };
+
+    for (size_t i = 0; i < lines.size(); ++i)
+    {
+        std::string line = lines[i];
+        std::string trimmed = trim(line);
+
+        if (!trimmed.empty() && trimmed[0] == '[')
+        {
+            size_t close = trimmed.find(']');
+            std::string sec = (close != std::string::npos) ? lower(trim(trimmed.substr(1, close - 1))) : "";
+            if (sec == "graphics")
+            {
+                inGraphics = true;
+                graphicsFound = true;
+                outLines.push_back(line);
+                continue;
+            }
+            else if (inGraphics)
+            {
+                std::vector<std::string> trailingEmpty;
+                while (!outLines.empty() && trim(outLines.back()).empty())
+                {
+                    trailingEmpty.push_back(outLines.back());
+                    outLines.pop_back();
+                }
+                appendMissingKeys();
+                while (!trailingEmpty.empty())
+                {
+                    outLines.push_back(trailingEmpty.back());
+                    trailingEmpty.pop_back();
+                }
+                inGraphics = false;
+                outLines.push_back(line);
+                continue;
+            }
+        }
+
+        if (inGraphics && !trimmed.empty() && trimmed[0] != '#' && trimmed[0] != ';')
+        {
+            size_t eq = trimmed.find('=');
+            if (eq != std::string::npos)
+            {
+                std::string k = lower(trim(trimmed.substr(0, eq)));
+                for (const auto &kv : targetKeys)
+                {
+                    if (kv.first == k)
+                    {
+                        line = kv.first + " = " + kv.second;
+                        keyReplaced[kv.first] = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        outLines.push_back(line);
+    }
+
+    if (inGraphics && !missingKeysAppended)
+    {
+        std::vector<std::string> trailingEmpty;
+        while (!outLines.empty() && trim(outLines.back()).empty())
+        {
+            trailingEmpty.push_back(outLines.back());
+            outLines.pop_back();
+        }
+        appendMissingKeys();
+        while (!trailingEmpty.empty())
+        {
+            outLines.push_back(trailingEmpty.back());
+            trailingEmpty.pop_back();
+        }
+    }
+    else if (!graphicsFound)
+    {
+        if (!outLines.empty() && !outLines.back().empty())
+            outLines.push_back("");
+        outLines.push_back("[graphics]");
+        appendMissingKeys();
+    }
+
+    std::ofstream out("ps2x.ini");
+    if (!out)
+    {
+        std::cerr << "[cfg] ini save failed" << std::endl;
+        return false;
+    }
+    for (const auto &l : outLines)
+    {
+        out << l << "\n";
+    }
+    out.close();
+    if (!out)
+    {
+        std::cerr << "[cfg] ini save failed" << std::endl;
+        return false;
+    }
+    return true;
+}
+
+int ps2xTodMode() { ps2xGfxInitLazy(); return s_todMode.load(std::memory_order_relaxed); } // FEAT-T11
+void ps2xTodSetMode(int mode) { ps2xGfxInitLazy(); s_todMode.store(mode < 0 ? 0 : (mode > 3 ? 3 : mode), std::memory_order_relaxed); }
+float ps2xTodCycleMin() { ps2xGfxInitLazy(); return s_todCycleMin.load(std::memory_order_relaxed); }
+void ps2xTodSetCycleMin(float mins) { ps2xGfxInitLazy(); s_todCycleMin.store(mins < 0.1f ? 0.1f : (mins > 1440.0f ? 1440.0f : mins), std::memory_order_relaxed); }
+float ps2xTodRandDay() { ps2xGfxInitLazy(); return s_todRandDay.load(std::memory_order_relaxed); }
+void ps2xTodSetRandDay(float frac) { ps2xGfxInitLazy(); s_todRandDay.store(frac < 0.0f ? 0.0f : (frac > 1.0f ? 1.0f : frac), std::memory_order_relaxed); }
+float ps2xTodClockHour() { ps2xGfxInitLazy(); return s_todClockHour.load(std::memory_order_relaxed); }
+void ps2xTodSetClockHour(float hour) {
+    ps2xGfxInitLazy();
+    float h = std::fmod(hour, 24.0f);
+    if (h < 0.0f) h += 24.0f;
+    s_todClockHour.store(h, std::memory_order_relaxed);
+}
+bool ps2xTodSaveConfig() { // FEAT-T11
+    ps2xGfxInitLazy();
+    char bCyc[32], bRnd[32], bClk[32];
+    std::snprintf(bCyc, sizeof(bCyc), "%.3f", s_todCycleMin.load(std::memory_order_relaxed));
+    std::snprintf(bRnd, sizeof(bRnd), "%.3f", s_todRandDay.load(std::memory_order_relaxed));
+    std::snprintf(bClk, sizeof(bClk), "%.4f", s_todClockHour.load(std::memory_order_relaxed));
+    const std::vector<std::pair<std::string, std::string>> todKeys = {
+        {"tod_mode", std::to_string(s_todMode.load(std::memory_order_relaxed))},
+        {"tod_cyclemin", bCyc},
+        {"tod_randday", bRnd},
+        {"tod_clockhour", bClk}};
+    return writeGraphicsKeysToIni(todKeys);
+}
+
+int ps2xWeatherMode() { ps2xGfxInitLazy(); return s_weatherMode.load(std::memory_order_relaxed); } // FEAT-T12
+void ps2xWeatherSetMode(int mode) { ps2xGfxInitLazy(); s_weatherMode.store(mode < 0 ? 0 : (mode > 2 ? 2 : mode), std::memory_order_relaxed); }
+int ps2xWeatherType() { ps2xGfxInitLazy(); return s_weatherType.load(std::memory_order_relaxed); }
+void ps2xWeatherSetType(int type) { ps2xGfxInitLazy(); s_weatherType.store(type < 0 ? 0 : (type > 4 ? 4 : type), std::memory_order_relaxed); }
+float ps2xWeatherIntensity() { ps2xGfxInitLazy(); return s_weatherIntensity.load(std::memory_order_relaxed); }
+void ps2xWeatherSetIntensity(float intensity) { ps2xGfxInitLazy(); s_weatherIntensity.store(intensity < 0.0f ? 0.0f : (intensity > 1.0f ? 1.0f : intensity), std::memory_order_relaxed); }
+bool ps2xWeatherSaveConfig() { // FEAT-T12
+    ps2xGfxInitLazy();
+    char bInt[32];
+    std::snprintf(bInt, sizeof(bInt), "%.3f", s_weatherIntensity.load(std::memory_order_relaxed));
+    const std::vector<std::pair<std::string, std::string>> wKeys = {
+        {"weather_mode", std::to_string(s_weatherMode.load(std::memory_order_relaxed))},
+        {"weather_type", std::to_string(s_weatherType.load(std::memory_order_relaxed))},
+        {"weather_intensity", bInt}};
+    return writeGraphicsKeysToIni(wKeys);
 }
 
 bool ps2xGfxSaveIni(int renderScalePct, int vsyncMode, int fullscreen) // FIX-P1
@@ -461,13 +817,27 @@ bool ps2xGfxSaveIni(int renderScalePct, int vsyncMode, int fullscreen) // FIX-P1
         default: vsyncStr = "on"; break;
     }
 
+    char bCyc[32], bRnd[32], bClk[32], bWInt[32];
+    std::snprintf(bCyc, sizeof(bCyc), "%.3f", s_todCycleMin.load(std::memory_order_relaxed));
+    std::snprintf(bRnd, sizeof(bRnd), "%.3f", s_todRandDay.load(std::memory_order_relaxed));
+    std::snprintf(bClk, sizeof(bClk), "%.4f", s_todClockHour.load(std::memory_order_relaxed));
+    std::snprintf(bWInt, sizeof(bWInt), "%.3f", s_weatherIntensity.load(std::memory_order_relaxed));
     const std::vector<std::pair<std::string, std::string>> targetKeys = {
         {"aspect", aspectStr},
         {"aspect_max", aspectMaxStr},
         {"hud_anchor", hudAnchorStr},
         {"render_scale", std::to_string(renderScalePct)},
+        {"enhanced", ps2xEnhanceOn() ? "1" : "0"}, // FEAT-ENH1
+        {"framegen", ps2xFramegenSetting() == 1 ? "fsr" : "off"}, // FEAT-FSR2
         {"vsync", vsyncStr},
-        {"fullscreen", (fullscreen != 0) ? "1" : "0"}
+        {"fullscreen", (fullscreen != 0) ? "1" : "0"},
+        {"tod_mode", std::to_string(s_todMode.load(std::memory_order_relaxed))}, // FEAT-T11
+        {"tod_cyclemin", bCyc}, // FEAT-T11
+        {"tod_randday", bRnd}, // FEAT-T11
+        {"tod_clockhour", bClk}, // FEAT-T11
+        {"weather_mode", std::to_string(s_weatherMode.load(std::memory_order_relaxed))}, // FEAT-T12
+        {"weather_type", std::to_string(s_weatherType.load(std::memory_order_relaxed))}, // FEAT-T12
+        {"weather_intensity", bWInt} // FEAT-T12
     };
 
     std::map<std::string, bool> keyReplaced;
@@ -606,4 +976,191 @@ bool ps2xGfxSaveIni(int renderScalePct, int vsyncMode, int fullscreen) // FIX-P1
     }
     std::cerr << "[cfg] ini saved" << std::endl;
     return true;
+}
+
+namespace
+{
+std::mutex s_padDeviceMutex;
+std::once_flag s_padDeviceOnce;
+std::string s_padDevice = "auto";
+
+std::string readIniKeyDirect(const char *sectionName, const char *keyName)
+{
+    std::ifstream in("ps2x.ini");
+    if (!in)
+        return {};
+    std::string line, sec;
+    const std::string targetSec = lower(sectionName);
+    const std::string targetKey = lower(keyName);
+    while (std::getline(in, line))
+    {
+        std::string t = trim(line);
+        if (t.empty() || t[0] == '#' || t[0] == ';')
+            continue;
+        if (t[0] == '[')
+        {
+            size_t e = t.find(']');
+            sec = lower(trim(t.substr(1, e == std::string::npos ? std::string::npos : e - 1)));
+            continue;
+        }
+        if (sec != targetSec)
+            continue;
+        size_t eq = t.find('=');
+        if (eq == std::string::npos)
+            continue;
+        if (lower(trim(t.substr(0, eq))) == targetKey)
+            return trim(t.substr(eq + 1));
+    }
+    return {};
+}
+
+bool writeIniKey(const char *sectionName, const char *keyName, const std::string &value)
+{
+    const std::string targetSec = lower(sectionName);
+    const std::string targetKey = lower(keyName);
+    std::vector<std::string> lines;
+    {
+        std::ifstream in("ps2x.ini");
+        if (in)
+        {
+            std::string l;
+            while (std::getline(in, l))
+            {
+                if (!l.empty() && l.back() == '\r')
+                    l.pop_back();
+                lines.push_back(l);
+            }
+        }
+    }
+
+    std::vector<std::string> outLines;
+    bool inSection = false;
+    bool sectionFound = false;
+    bool keyReplaced = false;
+
+    for (const std::string &origLine : lines)
+    {
+        std::string line = origLine;
+        std::string trimmed = trim(line);
+
+        if (!trimmed.empty() && trimmed[0] == '[')
+        {
+            size_t close = trimmed.find(']');
+            std::string sec = (close != std::string::npos) ? lower(trim(trimmed.substr(1, close - 1))) : "";
+            if (sec == targetSec)
+            {
+                inSection = true;
+                sectionFound = true;
+                outLines.push_back(line);
+                continue;
+            }
+            else if (inSection)
+            {
+                if (!keyReplaced)
+                {
+                    std::vector<std::string> trailingEmpty;
+                    while (!outLines.empty() && trim(outLines.back()).empty())
+                    {
+                        trailingEmpty.push_back(outLines.back());
+                        outLines.pop_back();
+                    }
+                    outLines.push_back(std::string(keyName) + " = " + value);
+                    keyReplaced = true;
+                    while (!trailingEmpty.empty())
+                    {
+                        outLines.push_back(trailingEmpty.back());
+                        trailingEmpty.pop_back();
+                    }
+                }
+                inSection = false;
+                outLines.push_back(line);
+                continue;
+            }
+        }
+
+        if (inSection && !trimmed.empty() && trimmed[0] != '#' && trimmed[0] != ';')
+        {
+            size_t eq = trimmed.find('=');
+            if (eq != std::string::npos && lower(trim(trimmed.substr(0, eq))) == targetKey)
+            {
+                line = std::string(keyName) + " = " + value;
+                keyReplaced = true;
+            }
+        }
+
+        outLines.push_back(line);
+    }
+
+    if (inSection && !keyReplaced)
+    {
+        std::vector<std::string> trailingEmpty;
+        while (!outLines.empty() && trim(outLines.back()).empty())
+        {
+            trailingEmpty.push_back(outLines.back());
+            outLines.pop_back();
+        }
+        outLines.push_back(std::string(keyName) + " = " + value);
+        keyReplaced = true;
+        while (!trailingEmpty.empty())
+        {
+            outLines.push_back(trailingEmpty.back());
+            trailingEmpty.pop_back();
+        }
+    }
+    else if (!sectionFound)
+    {
+        if (!outLines.empty() && !outLines.back().empty())
+            outLines.push_back("");
+        outLines.push_back(std::string("[") + sectionName + "]");
+        outLines.push_back(std::string(keyName) + " = " + value);
+    }
+
+    std::ofstream out("ps2x.ini");
+    if (!out)
+        return false;
+    for (const auto &l : outLines)
+        out << l << "\n";
+    out.close();
+    return static_cast<bool>(out);
+}
+
+void ps2xPadDeviceInitLazy()
+{
+    std::call_once(s_padDeviceOnce, []() {
+        ps2xLoadConfig();
+        std::string val;
+        if (const char *env = std::getenv("PS2X_PAD_DEVICE"); env && env[0])
+        {
+            val = trim(env);
+        }
+        else
+        {
+            val = readIniKeyDirect("input", "pad_device");
+            if (val.empty())
+                val = readIniKeyDirect("graphics", "pad_device");
+        }
+        if (val.empty())
+            val = "auto";
+        std::lock_guard<std::mutex> lock(s_padDeviceMutex);
+        s_padDevice = val;
+    });
+}
+} // namespace
+
+std::string ps2xPadDevice()
+{
+    ps2xPadDeviceInitLazy();
+    std::lock_guard<std::mutex> lock(s_padDeviceMutex);
+    return s_padDevice;
+}
+
+bool ps2xPadSetDevice(const std::string &device)
+{
+    ps2xPadDeviceInitLazy();
+    const std::string clean = device.empty() ? std::string("auto") : device;
+    {
+        std::lock_guard<std::mutex> lock(s_padDeviceMutex);
+        s_padDevice = clean;
+    }
+    return writeIniKey("input", "pad_device", clean);
 }

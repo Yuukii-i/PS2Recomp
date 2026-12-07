@@ -3,6 +3,8 @@
 #include <cstring>
 #include "raylib.h"
 #include "rd_gfx.h" // RDG1
+#include "rd_enhance.h" // FEAT-ENH1
+#include "rd_scenery.h" // FEAT-SCN7
 #ifdef _WIN32
 extern "C" __declspec(dllimport) int __stdcall QueryPerformanceCounter(long long *lpPerformanceCount); // FIX-RD90
 extern "C" __declspec(dllimport) int __stdcall QueryPerformanceFrequency(long long *lpFrequency); // FIX-RD90
@@ -20,10 +22,12 @@ static bool g_rdAlwaysFunc = false; // FEAT-RD20
 #include <tuple> // PROBE-RD29
 #include <algorithm> // PROBE-RD26
 #include <cmath> // FIX-P1
+#include <deque> // FIX-T88
 #include <mutex>
 #include <vector>
 
 extern void ps2xSafeLog(const char *fmt, ...); // FEAT-RD1
+extern void ps2xCadenceRecordPic(uint64_t seq, uint64_t seq3d, uint64_t seq2d, int64_t step, int stepBucket, int why); // FIX-T88
 extern unsigned int ps2xRdGetTextureForBatch(uint32_t serial, uint64_t tex0, uint64_t texa); // FEAT-RD5
 #if defined(PS2X_HAS_SDL3)
 namespace rdgfx_vk
@@ -31,6 +35,11 @@ namespace rdgfx_vk
 bool active();
 void setFog(float, float, float, float);
 }
+#else
+// FEAT-ENH1: no-op fallback for non-Vulkan builds
+void ps2xEnhanceApply(const RdEnhanceFrame &frame) { (void)frame; }
+bool ps2xEnhanceFgImages(RdEnhanceFgImages &out) { out = RdEnhanceFgImages{}; return false; } // FEAT-FSR1
+bool ps2xRdSunLastDir(float outDir[3], float outCam[3]) { (void)outDir; (void)outCam; return false; } // FEAT-LIGHT1
 #endif
 
 // PROBE-PACE2
@@ -314,6 +323,9 @@ extern bool ps2xRdLookupXyoff(uint32_t serial, uint64_t &xyoff); // FEAT-RD21
 extern bool ps2xRdLookupScissor(uint32_t serial, uint64_t &scis); // FEAT-RD22
 extern bool ps2xRdIsMainPass(uint32_t fbp, uint64_t xyoffset); // FEAT-RD23
 extern uint64_t ps2xRdMainXyoff(); // FEAT-RD23
+extern void ps2xRdSunSampleRect(float x0, float y0, float x1, float y1, float fbW, float fbH); // FIX-SUN1
+extern void ps2xRdSunApplyAlpha(); // FIX-SUN1
+extern void ps2xRdSunApplyAlphaForce(); // PROBE-SUN
 extern bool ps2xRdIsFbFeedback(uint32_t serial); // FEAT-RD28b
 extern uint32_t ps2xRdFbPageRanges(uint32_t *first, uint32_t *last); // FIX-RD79
 extern bool ps2xRdGetClutRgba256(uint64_t tex0, uint64_t texa, uint32_t out[256]); // FIX-RD82B
@@ -338,6 +350,9 @@ static uint32_t s_fbTexCopies = 0u; // FIX-RD79
 static uint32_t s_fbTexFrozen = 0u; // FIX-RD86
 static uint32_t s_fbCopySkip = 0u; // FIX-RD87
 static unsigned int s_prevTexId = 0u; // FIX-RD79
+static unsigned int s_sceneTexId = 0u, s_sceneFbo = 0u; // FIX-PA5
+static int s_sceneW = 0, s_sceneH = 0; // FIX-PA5
+static bool s_sceneFilled = false; // FIX-PA5
 static int s_prevW = 0, s_prevH = 0; // FXC1
 static bool s_prevFilled = false; // FXC1
 static uint64_t s_prevFlipSeq = 0ull; // PROBE-E7b
@@ -612,6 +627,8 @@ struct RdBatch // FEAT-RD2 // FEAT-RD14
     float vpO[2]; // FEAT-RD21
     uint32_t camHash; // PROBE-RD26
     uint32_t fogcol; // FIX-E1c
+    uint32_t caster; // FEAT-SCN7
+    float casterBbox; // FIX-SCN19
 };
 
 struct Rd2DBatch // FEAT-RD8
@@ -642,6 +659,8 @@ struct Rd3DFrame // FEAT-RD13 // FEAT-RD14
     uint32_t masked = 0;
     float vpScaleZ = 0.0f;
     float vpOffsetZ = 0.0f;
+    float camera[16] = {};    // FEAT-ENH2
+    bool cameraValid = false; // FEAT-ENH2
     uint32_t sMin = 0;
     uint32_t sMax = 0;
 };
@@ -651,6 +670,7 @@ struct RdSerialRange // FEAT-RD33
     uint32_t first = 0;
     uint32_t last = 0;
 };
+static bool rdRingCoversRanges(uint32_t ringMin, uint32_t ringMax, const std::vector<RdSerialRange> &ranges); // FIX-T91
 
 struct Rd2DFrame // FEAT-RD13
 {
@@ -662,6 +682,7 @@ struct Rd2DFrame // FEAT-RD13
     uint32_t pointLineSkipped = 0;
     uint32_t gMin = 0;
     uint32_t gMax = 0;
+    uint64_t seq = 0; // FIX-T88: monotonically increasing game-frame publish seq
     bool valid = false;
 };
 
@@ -679,10 +700,62 @@ size_t g_rd3dCount = 0; // FEAT-RD13
 uint64_t g_rd3dSeq = 0; // FEAT-RD13
 float g_rdLastVpScaleZ = 0.0f;  // FEAT-RD11
 float g_rdLastVpOffsetZ = 0.0f; // FEAT-RD11
+float g_rdPendingCamera[16] = {};    // FEAT-ENH2
+bool g_rdPendingCameraValid = false; // FEAT-ENH2
+float g_rdLastCamera[16] = {};       // FEAT-ENH2
+bool g_rdLastCameraValid = false;    // FEAT-ENH2
 bool g_rdEverPublished = false;
 
 Rd2DFrame g_rd2dFrames[2]; // FEAT-RD13: [0]=newest, [1]=previous
 uint64_t g_rd2dSeq = 0; // FEAT-RD13
+std::deque<Rd2DFrame> g_rdOrderQueue; // FIX-T88: strict in-order complete composition queue
+std::deque<Rd2DFrame> g_rdOrderPendingQueue; // FIX-T91: pending 2D publishes waiting for 3D serials (never overwrite uncovered first)
+uint64_t g_rdOrderLastQueuedSeq = 0;  // FIX-T88
+void drainRdOrderPendingLocked() // FIX-T91
+{
+    if (g_rdOrderPendingQueue.empty())
+        return;
+    uint32_t pRingMin = 0u, pRingMax = 0u;
+    for (size_t idx = 0; idx < kRdSlotCount; ++idx)
+    {
+        const Rd3DFrame &rf = g_rd3dRing[idx];
+        if (rf.seq == 0u || rf.sMin == 0u)
+            continue;
+        if (pRingMin == 0u || rf.sMin < pRingMin)
+            pRingMin = rf.sMin;
+        if (rf.sMax > pRingMax)
+            pRingMax = rf.sMax;
+    }
+    while (!g_rdOrderPendingQueue.empty())
+    {
+        Rd2DFrame &front = g_rdOrderPendingQueue.front();
+        if (front.seq <= g_rdOrderLastQueuedSeq)
+        {
+            g_rdOrderPendingQueue.pop_front();
+            continue;
+        }
+        if (rdRingCoversRanges(pRingMin, pRingMax, front.mainRanges))
+        {
+            g_rdOrderLastQueuedSeq = front.seq;
+            g_rdOrderQueue.push_back(std::move(front));
+            g_rdOrderPendingQueue.pop_front();
+            while (g_rdOrderQueue.size() > 3u)
+                g_rdOrderQueue.pop_front();
+            continue;
+        }
+        if (pRingMin != 0u && !front.mainRanges.empty() && front.mainRanges.front().first < pRingMin)
+        {
+            g_rdOrderPendingQueue.pop_front();
+            continue;
+        }
+        break;
+    }
+}
+std::atomic<bool> g_rdOrderMode{[]() { // FIX-T88: default ON, PS2X_RD_ORDER=0 = old behaviour
+    const char *e = std::getenv("PS2X_RD_ORDER");
+    return !(e && e[0] == '0' && e[1] == '\0');
+}()};
+std::atomic<bool> g_rdOrderResetPending{false}; // FIX-T88
 std::atomic<uint32_t> g_rdPresentW{640u}; // FEAT-RD8
 std::atomic<uint32_t> g_rdPresentH{448u}; // FEAT-RD8
 
@@ -700,6 +773,8 @@ struct RdGpuSlot // FEAT-RD14
     uint32_t masked = 0;
     float vpScaleZ = 0.0f;
     float vpOffsetZ = 0.0f;
+    float camera[16] = {};    // FEAT-ENH2
+    bool cameraValid = false; // FEAT-ENH2
     uint32_t sMin = 0;
     uint32_t sMax = 0;
     uint32_t curBaseVertex = 0;
@@ -778,6 +853,8 @@ struct RdGpuState
     uint64_t totalPointLineSkipped = 0; // FEAT-RD8
     float vpScaleZ = 0.0f;  // FEAT-RD11
     float vpOffsetZ = 0.0f; // FEAT-RD11
+    float camera[16] = {};    // FEAT-ENH2
+    bool cameraValid = false; // FEAT-ENH2
     double totalUploadMs = 0.0; // FIX-RD90
     std::chrono::steady_clock::time_point lastLog = std::chrono::steady_clock::now();
 };
@@ -1127,11 +1204,11 @@ static inline bool rdFogEnvEnabled() // FIX-E1c
     return s_fogEnabled;
 }
 
-static inline bool rdFogZeroEnvEnabled() // FIX-E1d
+static inline bool rdFogZeroEnvEnabled() // FIX-E1d // FIX-TR12
 {
     static const bool s_fogZero = []{
         const char *e = std::getenv("PS2X_RD_FOG_ZERO");
-        return e && e[0] == '1';
+        return !(e && e[0] == '0'); // FIX-TR12
     }();
     return s_fogZero;
 }
@@ -1926,6 +2003,15 @@ void ps2xRdSpikeNoteVu1Bad(uint32_t kickSerial, uint32_t nVerts) // PROBE-M7
         s_spikeVu1Bad.push_back(SpikeVu1BadEntry{kickSerial & 0x3FFFFFFFu, nVerts});
 }
 
+// FEAT-ENH2: camera of the frame the next ps2xRdPublishLean call publishes
+void ps2xRdPublishCamera(const float *camera)
+{
+    std::lock_guard<std::mutex> lock(g_rdMutex);
+    g_rdPendingCameraValid = camera != nullptr;
+    if (camera)
+        std::memcpy(g_rdPendingCamera, camera, sizeof(g_rdPendingCamera));
+}
+
 void ps2xRdPublishLean(std::vector<RdVert> &verts, std::vector<uint32_t> &indices, std::vector<RdBatch> &batches, uint32_t skippedDraws, uint32_t maskedDraws, float vpScaleZ, float vpOffsetZ) // FEAT-RD14
 {
     uint32_t sMin = 0u; // FEAT-RD13
@@ -1961,6 +2047,11 @@ void ps2xRdPublishLean(std::vector<RdVert> &verts, std::vector<uint32_t> &indice
     {
         g_rdLastVpScaleZ = vpScaleZ;
         g_rdLastVpOffsetZ = vpOffsetZ;
+    }
+    if (g_rdPendingCameraValid) // FEAT-ENH2
+    {
+        std::memcpy(g_rdLastCamera, g_rdPendingCamera, sizeof(g_rdLastCamera));
+        g_rdLastCameraValid = true;
     }
     size_t chosen = kRdSlotCount; // FEAT-RD34: never overwrite a pinned slot
     for (size_t step = 0; step < kRdSlotCount; ++step)
@@ -2324,6 +2415,8 @@ void ps2xRdPublishLean(std::vector<RdVert> &verts, std::vector<uint32_t> &indice
     slot.masked = maskedDraws;
     slot.vpScaleZ = g_rdLastVpScaleZ;
     slot.vpOffsetZ = g_rdLastVpOffsetZ;
+    std::memcpy(slot.camera, g_rdLastCamera, sizeof(slot.camera)); // FEAT-ENH2
+    slot.cameraValid = g_rdLastCameraValid; // FEAT-ENH2
     slot.sMin = sMin;
     slot.sMax = sMax;
     slot.seq = ++g_rd3dSeq;
@@ -2332,6 +2425,7 @@ void ps2xRdPublishLean(std::vector<RdVert> &verts, std::vector<uint32_t> &indice
         ++g_rd3dCount;
     g_rdEverPublished = true;
     ++s_publishedSinceFill; // PROBE-E7b
+    drainRdOrderPendingLocked(); // FIX-T91
 }
 
 void ps2xRdPublish(const RdVert *v, size_t n, const RdBatch *b, size_t nb, uint32_t skippedDraws, uint32_t maskedDraws, float vpScaleZ, float vpOffsetZ) // FEAT-RD2 // FEAT-RD11
@@ -2441,10 +2535,15 @@ void ps2xRdPublish2D(const RdVert *v, size_t n, const Rd2DBatch *b, size_t nb, u
     g_rd2dFrames[0].pointLineSkipped = pointLineSkipped;
     g_rd2dFrames[0].gMin = gMin;
     g_rd2dFrames[0].gMax = gMax;
+    g_rd2dFrames[0].seq = ++g_rd2dSeq; // FIX-T88
     g_rd2dFrames[0].valid = true;
-    ++g_rd2dSeq;
     g_rdEverPublished = true;
     ++s_publishedSinceFill; // PROBE-E7b
+    // FIX-T88 / FIX-T91: enqueue complete publish for strict in-order mode without overwriting uncovered pending publishes
+    g_rdOrderPendingQueue.push_back(g_rd2dFrames[0]);
+    while (g_rdOrderPendingQueue.size() > 6u)
+        g_rdOrderPendingQueue.pop_front();
+    drainRdOrderPendingLocked();
 }
 
 void ps2xRdSetPresentSize(uint32_t w, uint32_t h) // FEAT-RD8
@@ -2542,6 +2641,8 @@ static inline void rdDrawElems(uint32_t first, uint32_t count) // FIX-RD90
 {
     rdgfx::drawIndexed(rdgfx::PrimitiveTopology::Triangles, first, count, rdIdx32On()); // RDG1
 }
+static const float g_rdZBias = []{ const char *e = std::getenv("PS2X_RD_ZBIAS"); return (e && *e) ? static_cast<float>(std::atof(e)) : 0.0f; }(); // PROBE-RD59
+
 static const bool g_rd2dReasonOn = []{ const char *e = std::getenv("PS2X_RD_2DREASON"); return e && e[0] == '1'; }(); // PROBE-RD62
 static const bool g_rd2dReasonBig = []{ const char *e = std::getenv("PS2X_RD_2DREASON_BIG"); return e && e[0] == '1'; }(); // PROBE-RD62B
 static const int g_rd2dMax = []{ const char *e = std::getenv("PS2X_RD_2DMAX"); return (e && *e) ? std::atoi(e) : 0; }(); // PROBE-RD83
@@ -2553,7 +2654,6 @@ static inline bool g_rd2dLateOn() // FIX-CFG2
 }
 static const bool g_rdDimLateOn = []{ const char *e = std::getenv("PS2X_RD_DIMLATE"); return !(e && e[0] == '0'); }(); // FIX-RD66
 static const bool g_rdNoZTest = []{ const char *e = std::getenv("PS2X_RD_NOZTEST"); return e && e[0] == '1'; }(); // PROBE-RD59
-static const float g_rdZBias = []{ const char *e = std::getenv("PS2X_RD_ZBIAS"); return (e && *e) ? static_cast<float>(std::atof(e)) : 0.0f; }(); // PROBE-RD59
 // PROBE-E3a: ABE debug filter configuration and counters
 struct AbeFilterConfig
 {
@@ -3104,8 +3204,60 @@ static void t1LogCompAndHold(uint32_t present, bool new3d, bool new2d, int chose
     }
 }
 
+bool ps2xRdOrderGet() // FIX-T88
+{
+    return g_rdOrderMode.load(std::memory_order_acquire);
+}
+
+void ps2xRdOrderToggle() // FIX-T88
+{
+    const bool next = !g_rdOrderMode.load(std::memory_order_acquire);
+    g_rdOrderMode.store(next, std::memory_order_release);
+    g_rdOrderResetPending.store(true, std::memory_order_release);
+    ps2xSafeLog("[rdorder] %s\n", next ? "on" : "off");
+}
+
 bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
 {
+    const bool orderOn = ps2xRdOrderGet(); // FIX-T88
+    enum { kPicWhyNew = 0, kPicWhyPrev = 1, kPicWhyPartial = 2, kPicWhyKeep = 3, kPicWhyEmpty = 4 }; // FIX-T88
+    static uint64_t s_drawn2dSeq = 0; // FIX-T88
+    static uint64_t s_drawn3dSeq = 0; // FIX-T88
+    static uint64_t s_prevReportedPicSeq = 0; // FIX-T88
+    static bool s_hasReportedPicSeq = false; // FIX-T88
+    static uint32_t s_orderRepeatPresents = 0u; // FIX-T90
+    int picWhy = g_rdGpu.hasCompleteComposition ? kPicWhyKeep : kPicWhyEmpty; // FIX-T88
+    uint64_t pic3dSeq = s_drawn3dSeq; // FIX-T88
+    uint64_t pic2dSeq = s_drawn2dSeq; // FIX-T88
+    auto recordPicOrder = [&](uint64_t seq, uint64_t seq3d, uint64_t seq2d, int why) { // FIX-T88
+        int64_t picStep = 0;
+        int stepBucket = 1; // 0=back, 1=0(rep), 2=1, 3=2+(skip)
+        if (seq > 0)
+        {
+            if (!s_hasReportedPicSeq)
+            {
+                s_hasReportedPicSeq = true;
+                s_prevReportedPicSeq = seq;
+                picStep = 1;
+                stepBucket = 2;
+            }
+            else
+            {
+                picStep = static_cast<int64_t>(seq) - static_cast<int64_t>(s_prevReportedPicSeq);
+                s_prevReportedPicSeq = seq;
+                if (picStep < 0) stepBucket = 0;
+                else if (picStep == 0) stepBucket = 1;
+                else if (picStep == 1) stepBucket = 2;
+                else stepBucket = 3;
+            }
+        }
+        else if (s_hasReportedPicSeq)
+        {
+            picStep = -static_cast<int64_t>(s_prevReportedPicSeq);
+            stepBucket = 0;
+        }
+        ps2xCadenceRecordPic(seq, seq3d, seq2d, picStep, stepBucket, why);
+    };
     const bool fg10ExtraReq = s_rdInterpOn && s_fg10InterpTSet; // FEAT-FG10
     s_fg10InterpTSet = false; // FEAT-FG10
     const bool drawProfOn = fg5DrawProfEnabled(); // PROBE-FG5
@@ -3129,6 +3281,7 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
     uint32_t evictedMaxSnap = 0u; // FEAT-RD34
     bool v3nNew3d = false; // PROBE-V3N
     bool v3nNew2d = false; // PROBE-V3N
+    bool selfHeal = false; // FIX-T90
     static uint32_t s_t1Present = 0u; // PROBE-T1
     const uint32_t t1Present = ++s_t1Present; // PROBE-T1
     static uint64_t s_t1LastG2dSeq = 0ull; // PROBE-T1
@@ -3138,6 +3291,12 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
     {
         Pace2Scope pace2B1Scope(g_pace2Rd.b1, pace2On); // PROBE-PACE2
         std::lock_guard<std::mutex> lock(g_rdMutex);
+        if (g_rdOrderResetPending.exchange(false, std::memory_order_acq_rel)) // FIX-T88
+        {
+            g_rdOrderQueue.clear();
+            g_rdOrderPendingQueue.clear(); // FIX-T91
+            s_orderRepeatPresents = 0u; // FIX-T90
+        }
         if (g_rd2dSeq != s_t1LastG2dSeq) // PROBE-T1
         {
             s_t1LastG2dSeq = g_rd2dSeq;
@@ -3154,12 +3313,13 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
             s_v3oLastCoverFail = 0;             // PROBE-V3O
             if (t1TransLogOn()) // PROBE-T1
                 t1LogCompAndHold(t1Present, false, false, -1, 0u, false, g_rd2dSeq, g_rdGpu.last2dSeq, 0u, 0u, 0u, 0u);
+            recordPicOrder(0, 0, 0, kPicWhyEmpty); // FIX-T88
             if (ps2xRdTakeoverOn()) // FEAT-RD12: clear to black instead of drawing stale GS texture
                 return true;
             return false;
         }
         evictedMaxSnap = g_rd3dEvictedMaxSerial;
-        if ((!fg10ExtraReq || !g_rdGpu.hasCompleteComposition) && (g_rd3dSeq != g_rdGpu.last3dSeq || g_rd2dSeq != g_rdGpu.last2dSeq)) // FEAT-RD13 // FEAT-RD33 // FIX-FG10b
+        if ((!fg10ExtraReq || !g_rdGpu.hasCompleteComposition) && (orderOn || g_rd3dSeq != g_rdGpu.last3dSeq || g_rd2dSeq != g_rdGpu.last2dSeq)) // FEAT-RD13 // FEAT-RD33 // FIX-FG10b // FIX-T90
         {
             uint32_t ringMin = 0u;
             uint32_t ringMax = 0u;
@@ -3178,77 +3338,123 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                 if (sMax > ringMax)
                     ringMax = sMax;
             }
-            const int firstTry = s_pairLag ? 1 : 0;   // FIX-V3S
-            const int secondTry = s_pairLag ? 0 : 1;  // FIX-V3S
-            if (g_rd2dFrames[firstTry].valid && rdRingCoversRanges(ringMin, ringMax, g_rd2dFrames[firstTry].mainRanges)) // FIX-V3S
-                chosen2dIdx = firstTry; // FIX-V3S
-            else if (g_rd2dFrames[secondTry].valid && rdRingCoversRanges(ringMin, ringMax, g_rd2dFrames[secondTry].mainRanges)) // FIX-V3S
-                chosen2dIdx = secondTry; // FIX-V3S
-            else if (g_rd2dFrames[0].valid || g_rd2dFrames[1].valid) // PROBE-V3O
-            {
-                coverFail = 1; // PROBE-V3O
-                if (s_coverLog && s_coverLogLines < 400u) // PROBE-V3Q
+            auto pickOldMode = [&]() { // FIX-T90
+                const int firstTry = s_pairLag ? 1 : 0;   // FIX-V3S
+                const int secondTry = s_pairLag ? 0 : 1;  // FIX-V3S
+                if (g_rd2dFrames[firstTry].valid && rdRingCoversRanges(ringMin, ringMax, g_rd2dFrames[firstTry].mainRanges)) // FIX-V3S
+                    chosen2dIdx = firstTry; // FIX-V3S
+                else if (g_rd2dFrames[secondTry].valid && rdRingCoversRanges(ringMin, ringMax, g_rd2dFrames[secondTry].mainRanges)) // FIX-V3S
+                    chosen2dIdx = secondTry; // FIX-V3S
+                else if (g_rd2dFrames[0].valid || g_rd2dFrames[1].valid) // PROBE-V3O
                 {
-                    const uint32_t counter = s_coverFailCount++; // PROBE-V3Q
-                    if (counter < 40u || (counter % 5u) == 0u) // PROBE-V3Q
+                    coverFail = 1; // PROBE-V3O
+                    if (s_coverLog && s_coverLogLines < 400u) // PROBE-V3Q
                     {
-                        ++s_coverLogLines; // PROBE-V3Q
-                        std::string slotsStr = "["; // PROBE-V3Q
-                        bool firstSlot = true; // PROBE-V3Q
-                        for (size_t idx = 0; idx < kRdSlotCount; ++idx) // PROBE-V3Q
+                        const uint32_t counter = s_coverFailCount++; // PROBE-V3Q
+                        if (counter < 40u || (counter % 5u) == 0u) // PROBE-V3Q
                         {
-                            const Rd3DFrame &rf = g_rd3dRing[idx]; // PROBE-V3Q
-                            const RdGpuSlot &gs = g_rdGpu.slots[idx]; // PROBE-V3Q
-                            const uint64_t seq = (rf.seq != 0u) ? rf.seq : gs.seq; // PROBE-V3Q
-                            if (seq == 0u) // PROBE-V3Q
-                                continue; // PROBE-V3Q
-                            const uint32_t sMin = (rf.seq != 0u) ? rf.sMin : gs.sMin; // PROBE-V3Q
-                            const uint32_t sMax = (rf.seq != 0u) ? rf.sMax : gs.sMax; // PROBE-V3Q
-                            if (!firstSlot) // PROBE-V3Q
-                                slotsStr += ","; // PROBE-V3Q
-                            char sbuf[64]; // PROBE-V3Q
-                            std::snprintf(sbuf, sizeof(sbuf), "%llu:%u-%u", // PROBE-V3Q
-                                          static_cast<unsigned long long>(seq), sMin, sMax); // PROBE-V3Q
-                            slotsStr += sbuf; // PROBE-V3Q
-                            firstSlot = false; // PROBE-V3Q
-                        }
-                        slotsStr += "]"; // PROBE-V3Q
-                        const uint32_t f0First = g_rd2dFrames[0].mainRanges.empty() ? 0u : g_rd2dFrames[0].mainRanges.front().first; // PROBE-V3Q
-                        const uint32_t f0Last = g_rd2dFrames[0].mainRanges.empty() ? 0u : g_rd2dFrames[0].mainRanges.back().last; // PROBE-V3Q
-                        const uint32_t f1First = g_rd2dFrames[1].mainRanges.empty() ? 0u : g_rd2dFrames[1].mainRanges.front().first; // PROBE-V3Q
-                        const uint32_t f1Last = g_rd2dFrames[1].mainRanges.empty() ? 0u : g_rd2dFrames[1].mainRanges.back().last; // PROBE-V3Q
-                        uint32_t missing0 = 0u; // PROBE-V3Q
-                        for (const RdSerialRange &r : g_rd2dFrames[0].mainRanges) // PROBE-V3Q
-                        {
-                            if (r.last >= r.first) // PROBE-V3Q
+                            ++s_coverLogLines; // PROBE-V3Q
+                            std::string slotsStr = "["; // PROBE-V3Q
+                            bool firstSlot = true; // PROBE-V3Q
+                            for (size_t idx = 0; idx < kRdSlotCount; ++idx) // PROBE-V3Q
                             {
-                                const uint32_t total = r.last - r.first + 1u; // PROBE-V3Q
-                                if (ringMin != 0u && ringMin <= ringMax) // PROBE-V3Q
+                                const Rd3DFrame &rf = g_rd3dRing[idx]; // PROBE-V3Q
+                                const RdGpuSlot &gs = g_rdGpu.slots[idx]; // PROBE-V3Q
+                                const uint64_t seq = (rf.seq != 0u) ? rf.seq : gs.seq; // PROBE-V3Q
+                                if (seq == 0u) // PROBE-V3Q
+                                    continue; // PROBE-V3Q
+                                const uint32_t sMin = (rf.seq != 0u) ? rf.sMin : gs.sMin; // PROBE-V3Q
+                                const uint32_t sMax = (rf.seq != 0u) ? rf.sMax : gs.sMax; // PROBE-V3Q
+                                if (!firstSlot) // PROBE-V3Q
+                                    slotsStr += ","; // PROBE-V3Q
+                                char sbuf[64]; // PROBE-V3Q
+                                std::snprintf(sbuf, sizeof(sbuf), "%llu:%u-%u", // PROBE-V3Q
+                                              static_cast<unsigned long long>(seq), sMin, sMax); // PROBE-V3Q
+                                slotsStr += sbuf; // PROBE-V3Q
+                                firstSlot = false; // PROBE-V3Q
+                            }
+                            slotsStr += "]"; // PROBE-V3Q
+                            const uint32_t f0First = g_rd2dFrames[0].mainRanges.empty() ? 0u : g_rd2dFrames[0].mainRanges.front().first; // PROBE-V3Q
+                            const uint32_t f0Last = g_rd2dFrames[0].mainRanges.empty() ? 0u : g_rd2dFrames[0].mainRanges.back().last; // PROBE-V3Q
+                            const uint32_t f1First = g_rd2dFrames[1].mainRanges.empty() ? 0u : g_rd2dFrames[1].mainRanges.front().first; // PROBE-V3Q
+                            const uint32_t f1Last = g_rd2dFrames[1].mainRanges.empty() ? 0u : g_rd2dFrames[1].mainRanges.back().last; // PROBE-V3Q
+                            uint32_t missing0 = 0u; // PROBE-V3Q
+                            for (const RdSerialRange &r : g_rd2dFrames[0].mainRanges) // PROBE-V3Q
+                            {
+                                if (r.last >= r.first) // PROBE-V3Q
                                 {
-                                    const uint32_t ovFirst = std::max(r.first, ringMin); // PROBE-V3Q
-                                    const uint32_t ovLast = std::min(r.last, ringMax); // PROBE-V3Q
-                                    const uint32_t inside = (ovFirst <= ovLast) ? (ovLast - ovFirst + 1u) : 0u; // PROBE-V3Q
-                                    missing0 += (total - inside); // PROBE-V3Q
-                                }
-                                else // PROBE-V3Q
-                                {
-                                    missing0 += total; // PROBE-V3Q
+                                    const uint32_t total = r.last - r.first + 1u; // PROBE-V3Q
+                                    if (ringMin != 0u && ringMin <= ringMax) // PROBE-V3Q
+                                    {
+                                        const uint32_t ovFirst = std::max(r.first, ringMin); // PROBE-V3Q
+                                        const uint32_t ovLast = std::min(r.last, ringMax); // PROBE-V3Q
+                                        const uint32_t inside = (ovFirst <= ovLast) ? (ovLast - ovFirst + 1u) : 0u; // PROBE-V3Q
+                                        missing0 += (total - inside); // PROBE-V3Q
+                                    }
+                                    else // PROBE-V3Q
+                                    {
+                                        missing0 += total; // PROBE-V3Q
+                                    }
                                 }
                             }
+                            ps2xSafeLog("[cover] g3=%llu g2=%llu ringMin=%u ringMax=%u slots=%s f0.valid=%d f0.ranges=%zu f0.first=%u f0.last=%u f0.n=%u f1.valid=%d f1.ranges=%zu f1.first=%u f1.last=%u f1.n=%u missing0=%u\n", // PROBE-V3Q
+                                        static_cast<unsigned long long>(g_rd3dSeq), // PROBE-V3Q
+                                        static_cast<unsigned long long>(g_rd2dSeq), // PROBE-V3Q
+                                        ringMin, ringMax, slotsStr.c_str(), // PROBE-V3Q
+                                        g_rd2dFrames[0].valid ? 1 : 0, // PROBE-V3Q
+                                        g_rd2dFrames[0].mainRanges.size(), // PROBE-V3Q
+                                        f0First, f0Last, g_rd2dFrames[0].mainSerialCount, // PROBE-V3Q
+                                        g_rd2dFrames[1].valid ? 1 : 0, // PROBE-V3Q
+                                        g_rd2dFrames[1].mainRanges.size(), // PROBE-V3Q
+                                        f1First, f1Last, g_rd2dFrames[1].mainSerialCount, // PROBE-V3Q
+                                        missing0); // PROBE-V3Q
                         }
-                        ps2xSafeLog("[cover] g3=%llu g2=%llu ringMin=%u ringMax=%u slots=%s f0.valid=%d f0.ranges=%zu f0.first=%u f0.last=%u f0.n=%u f1.valid=%d f1.ranges=%zu f1.first=%u f1.last=%u f1.n=%u missing0=%u\n", // PROBE-V3Q
-                                    static_cast<unsigned long long>(g_rd3dSeq), // PROBE-V3Q
-                                    static_cast<unsigned long long>(g_rd2dSeq), // PROBE-V3Q
-                                    ringMin, ringMax, slotsStr.c_str(), // PROBE-V3Q
-                                    g_rd2dFrames[0].valid ? 1 : 0, // PROBE-V3Q
-                                    g_rd2dFrames[0].mainRanges.size(), // PROBE-V3Q
-                                    f0First, f0Last, g_rd2dFrames[0].mainSerialCount, // PROBE-V3Q
-                                    g_rd2dFrames[1].valid ? 1 : 0, // PROBE-V3Q
-                                    g_rd2dFrames[1].mainRanges.size(), // PROBE-V3Q
-                                    f1First, f1Last, g_rd2dFrames[1].mainSerialCount, // PROBE-V3Q
-                                    missing0); // PROBE-V3Q
                     }
                 }
+            };
+            if (orderOn) // FIX-T88 // FIX-T90: strict in-order queue consumption
+            {
+                while (!g_rdOrderQueue.empty() && g_rdOrderQueue.front().seq <= s_drawn2dSeq)
+                    g_rdOrderQueue.pop_front();
+                if (g_rdOrderQueue.size() > 2u)
+                    g_rdOrderQueue.pop_front(); // drop oldest once to catch up
+                while (!g_rdOrderQueue.empty() &&
+                       !rdRingCoversRanges(ringMin, ringMax, g_rdOrderQueue.front().mainRanges)) // FIX-T90
+                {
+                    coverFail = 1;
+                    g_rdOrderQueue.pop_front();
+                }
+                if (!g_rdOrderQueue.empty())
+                {
+                    coverFail = 0;
+                    g_rdGpu.frames2d[0] = std::move(g_rdOrderQueue.front());
+                    g_rdOrderQueue.pop_front();
+                    chosen2dIdx = 0;
+                    v3nNew2d = true;
+                    s_orderRepeatPresents = 0u;
+                }
+                else if (g_rd2dSeq != g_rdGpu.last2dSeq) // FIX-T90: self-heal after >8 repeat presents while new publishes arrive
+                {
+                    ++s_orderRepeatPresents;
+                    if (s_orderRepeatPresents > 8u)
+                    {
+                        pickOldMode();
+                        if (chosen2dIdx >= 0)
+                        {
+                            selfHeal = true;
+                            s_orderRepeatPresents = 0u;
+                        }
+                    }
+                }
+                else
+                {
+                    s_orderRepeatPresents = 0u;
+                }
+            }
+            else
+            {
+                s_orderRepeatPresents = 0u; // FIX-T90
+                pickOldMode();
             }
 
             if (chosen2dIdx >= 0)
@@ -3304,6 +3510,8 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                             gs.masked = rf.masked;
                             gs.vpScaleZ = rf.vpScaleZ;
                             gs.vpOffsetZ = rf.vpOffsetZ;
+                            std::memcpy(gs.camera, rf.camera, sizeof(gs.camera)); // FEAT-ENH2
+                            gs.cameraValid = rf.cameraValid; // FEAT-ENH2
                             gs.sMin = rf.sMin;
                             gs.sMax = rf.sMax;
                             pendingUpload[idx] = true;
@@ -3498,8 +3706,11 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                 }
                 if (g_rd2dSeq != g_rdGpu.last2dSeq) // FEAT-RD13
                 {
-                    g_rdGpu.frames2d[0] = g_rd2dFrames[0];
-                    g_rdGpu.frames2d[1] = g_rd2dFrames[1];
+                    if (!orderOn || selfHeal) // FIX-T88 // FIX-T90: strict mode already populated frames2d[0] from queue unless self-healing
+                    {
+                        g_rdGpu.frames2d[0] = g_rd2dFrames[0];
+                        g_rdGpu.frames2d[1] = g_rd2dFrames[1];
+                    }
                     g_rdGpu.last2dSeq = g_rd2dSeq;
                     v3nNew2d = true; // PROBE-V3N
                 }
@@ -3516,6 +3727,7 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                 s_v3oLastCoverFail = coverFail;     // PROBE-V3O
                 if (t1TransLogOn()) // PROBE-T1
                     t1LogCompAndHold(t1Present, v3nNew3d, v3nNew2d, chosen2dIdx, coverFail, false, g_rd2dSeq, g_rdGpu.last2dSeq, 0u, 0u, 0u, 0u);
+                recordPicOrder(0, 0, 0, kPicWhyEmpty); // FIX-T88
                 return ps2xRdTakeoverOn();
             }
         }
@@ -3613,6 +3825,18 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
         s_avgMainSerials = 0.0;
         s_consecPartial = 0u;
         s_consecKeptPrev = 0u; // FIX-E8g
+        s_drawn2dSeq = 0; // FIX-T88
+        s_drawn3dSeq = 0; // FIX-T88
+        s_hasReportedPicSeq = false; // FIX-T88
+        s_orderRepeatPresents = 0u; // FIX-T90
+        pic3dSeq = 0; // FIX-T88
+        pic2dSeq = 0; // FIX-T88
+        picWhy = kPicWhyEmpty; // FIX-T88
+        {
+            std::lock_guard<std::mutex> lock(g_rdMutex); // FIX-T88
+            g_rdOrderQueue.clear();
+            g_rdOrderPendingQueue.clear(); // FIX-T91
+        }
         g_rdGpu.hasCompleteComposition = false;
         g_rdGpu.prevDrawn3dCount = 0u;
         g_rdGpu.lastMainSerialCount = 0u;
@@ -3666,6 +3890,9 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
         uint32_t candMasked = g_rdGpu.lastMaskedDraws;
         float candVpScaleZ = g_rdGpu.vpScaleZ;
         float candVpOffsetZ = g_rdGpu.vpOffsetZ;
+        float candCamera[16]; // FEAT-ENH2
+        std::memcpy(candCamera, g_rdGpu.camera, sizeof(candCamera)); // FEAT-ENH2
+        bool candCameraValid = g_rdGpu.cameraValid; // FEAT-ENH2
         if (!chosen2d.mainRanges.empty())
         {
             const uint32_t sFirst = chosen2d.mainRanges.front().first;
@@ -3692,6 +3919,11 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                             {
                                 candVpScaleZ = f3.vpScaleZ;
                                 candVpOffsetZ = f3.vpOffsetZ;
+                            }
+                            if (f3.cameraValid) // FEAT-ENH2
+                            {
+                                std::memcpy(candCamera, f3.camera, sizeof(candCamera));
+                                candCameraValid = true;
                             }
                         }
                         candBatches.push_back(RdDrawBatch{b, slotIdx});
@@ -3769,9 +4001,10 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
         }
 
         // FEAT-RD37: reject partially captured compositions (< 0.6 * exponential average), adapting after 4 consecutive
+        // FIX-T88: in strict order mode, completeness is decided by boundary at queue time, so never reject complete frames here.
         const uint32_t candSerials = chosen2d.mainSerialCount; // FEAT-RD37
         bool rejectPartial = false; // FEAT-RD37
-        if (!(candDrawable3d == 0u && g_rdGpu.prevDrawn3dCount > 0u) &&
+        if (!orderOn && !(candDrawable3d == 0u && g_rdGpu.prevDrawn3dCount > 0u) &&
             g_rdGpu.hasCompleteComposition && s_avgMainSerials > 0.0 &&
             static_cast<double>(candSerials) < 0.6 * s_avgMainSerials) // FEAT-RD37
         {
@@ -3818,6 +4051,9 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                 ++s_e8fKeptPrev;
             if (rejectPartial) // FEAT-RD37
                 ++s_partialFrames; // FEAT-RD37
+            picWhy = rejectPartial ? kPicWhyPartial : kPicWhyKeep; // FIX-T88
+            pic3dSeq = s_drawn3dSeq; // FIX-T88
+            pic2dSeq = s_drawn2dSeq; // FIX-T88
             needRealign = false;
         }
         else
@@ -3830,6 +4066,11 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
             s_consecPartial = 0u; // FEAT-RD37
 
             usedNewComposition = true;
+            s_drawn2dSeq = chosen2d.seq; // FIX-T88
+            s_drawn3dSeq = candBatches.empty() ? 0ull : chosen2d.seq; // FIX-T88
+            pic2dSeq = s_drawn2dSeq; // FIX-T88
+            pic3dSeq = s_drawn3dSeq; // FIX-T88
+            picWhy = selfHeal ? kPicWhyKeep : ((chosen2dIdx == 0) ? kPicWhyNew : kPicWhyPrev); // FIX-T88 // FIX-T90
             s_t1Used2dPubPresent = s_t1G2dPubPresent; // PROBE-T1
             s_t1LastChosen2d = chosen2dIdx; // PROBE-T1
             g_rdGpu.lastEmptyReason = candEmptyReason;
@@ -3848,6 +4089,8 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
             g_rdGpu.lastMaskedDraws = candMasked;
             g_rdGpu.vpScaleZ = candVpScaleZ;
             g_rdGpu.vpOffsetZ = candVpOffsetZ;
+            std::memcpy(g_rdGpu.camera, candCamera, sizeof(g_rdGpu.camera)); // FEAT-ENH2
+            g_rdGpu.cameraValid = candCameraValid; // FEAT-ENH2
             g_rdGpu.lastMainSerialCount = chosen2d.mainSerialCount;
             g_rdGpu.hasCompleteComposition = true;
 
@@ -4105,6 +4348,49 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                 }
                 ps2xSafeLog("[hud] anchor=%s margin=%.1f fb px\n", modeStr, m); // FIX-P1
             }
+            // FIX-SNOW1: many small 64x64-textured UI sprites (snow) keep their position over the full width
+            static const bool s_snowWide = []{ const char *e = std::getenv("PS2X_SNOW_WIDE"); return !(e && e[0] == '0'); }(); // FIX-SNOW1
+            const auto isFlakeBatch = [&](const Rd2DBatch &b) -> bool { // FIX-SNOW1
+                return ((b.prim >> 4) & 1ull) != 0ull &&
+                       ((b.tex0 >> 26) & 0xFull) == 6ull && ((b.tex0 >> 30) & 0xFull) == 6ull &&
+                       static_cast<size_t>(b.first) + b.count <= g_rdGpu.local2dScratch.size();
+            };
+            const auto isFlakeQuad = [&](size_t first) -> bool { // FIX-SNOW1
+                const RdVert *v = &g_rdGpu.local2dScratch[first];
+                float x0 = v[0].pos[0], x1 = x0, y0 = v[0].pos[1], y1 = y0;
+                for (int k = 1; k < 6; ++k)
+                {
+                    x0 = std::min(x0, v[k].pos[0]); x1 = std::max(x1, v[k].pos[0]);
+                    y0 = std::min(y0, v[k].pos[1]); y1 = std::max(y1, v[k].pos[1]);
+                }
+                return x1 - x0 <= 32.0f && y1 - y0 <= 32.0f;
+            };
+            uint32_t flakeCount = 0u; // FIX-SNOW1
+            uint32_t flakeTag = 0u;   // FIX-SNOW1
+            if (s_snowWide)
+            {
+                for (const Rd2DBatch &b : g_rdGpu.local2dBatches)
+                {
+                    if (!isFlakeBatch(b))
+                        continue;
+                    for (uint32_t k = 0u; k + 6u <= b.count; k += 6u)
+                    {
+                        if (!isFlakeQuad(static_cast<size_t>(b.first) + k))
+                            continue;
+                        ++flakeCount;
+                        flakeTag = static_cast<uint32_t>((b.prim >> 48) & 0xFFull);
+                    }
+                }
+            }
+            const bool snowFrame = flakeCount >= 100u; // FIX-SNOW1
+            static bool s_snowLogged = false;          // FIX-SNOW1
+            if (snowFrame && !s_snowLogged)
+            {
+                s_snowLogged = true;
+                ps2xSafeLog("[snow] tag=%u quads=%u\n", flakeTag, flakeCount);
+            }
+            bool layoutSunStep1 = false, layoutSunStep2 = false; // FIX-SUN4
+            float layoutSunRect[4]{}; // FIX-SUN4
             for (Rd2DBatch &b : g_rdGpu.local2dBatches)
             {
                 float minX, maxX, minY, maxY;
@@ -4114,8 +4400,69 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                 const float bh = maxY - minY; // FIX-RD64
                 const float cx = 0.5f * (minX + maxX);
                 const float dc = cx - 0.5f * fbW; // FIX-RD64
+                const bool sunTextured = ((b.prim >> 4) & 1ull) != 0ull; // FIX-SUN4
+                const bool sunAbe = ((b.prim >> 6) & 1ull) != 0ull; // FIX-SUN4
+                bool isSunItem = false; // FIX-SUN4
+                if (!sunTextured) // FIX-SUN4: detect sun mask steps 1 & 2
+                {
+                    if ((b.test & 0x7300Full) == 0x31001ull && bw <= 96.0f && bh <= 96.0f &&
+                        g_rdGpu.local2dScratch[b.first].rgba[3] == 0u)
+                    {
+                        layoutSunStep1 = true;
+                        layoutSunStep2 = false;
+                        layoutSunRect[0] = minX; layoutSunRect[1] = minY;
+                        layoutSunRect[2] = maxX; layoutSunRect[3] = maxY;
+                        isSunItem = true;
+                    }
+                    else if (layoutSunStep1 && (b.test & 0x7300Full) == 0x51001ull &&
+                             std::fabs(minX - layoutSunRect[0]) < 2.0f && std::fabs(minY - layoutSunRect[1]) < 2.0f &&
+                             std::fabs(maxX - layoutSunRect[2]) < 2.0f && std::fabs(maxY - layoutSunRect[3]) < 2.0f &&
+                             g_rdGpu.local2dScratch[b.first].rgba[3] >= 128u)
+                    {
+                        layoutSunStep2 = true;
+                        isSunItem = true;
+                    }
+                    else if (layoutSunStep2 && sunAbe && (b.alpha & 0xFFull) == 0x01ull && b.test == 0x31001ull &&
+                             minX <= 1.0f && maxX >= fbW - 1.0f && bh >= 0.9f * fbH) // FIX-SUN5: closing full-screen sprite ends sun state
+                    {
+                        layoutSunStep1 = false;
+                        layoutSunStep2 = false;
+                    }
+                }
+                else if (layoutSunStep2 && sunAbe && (b.alpha & 0xFFull) == 0x58ull &&
+                         ((b.alpha >> 32) & 0xFFull) == 128ull && b.test == 0x33001ull) // FIX-SUN5: flare sprites only when TEST == 0x33001
+                {
+                    isSunItem = true;
+                }
                 static const bool s_uiLayout = []{ const char *e = std::getenv("PS2X_UI_LAYOUT"); return !(e && e[0] == '0'); }(); // FIX-UI5
                 const uint32_t uiTag = static_cast<uint32_t>((b.prim >> 48) & 0xFFull);
+                if (snowFrame && b.count % 6u == 0u && isFlakeBatch(b)) // FIX-SNOW1: any uiTag; before the full-screen test and the anchoring below
+                {
+                    bool allFlakes = true;
+                    for (uint32_t k = 0u; k < b.count && allFlakes; k += 6u)
+                        allFlakes = isFlakeQuad(static_cast<size_t>(b.first) + k);
+                    if (allFlakes)
+                    {
+                        for (uint32_t k = 0u; k < b.count; k += 6u)
+                        {
+                            RdVert *v = &g_rdGpu.local2dScratch[static_cast<size_t>(b.first) + k];
+                            float x0 = v[0].pos[0], x1 = x0;
+                            for (int j = 1; j < 6; ++j)
+                            {
+                                x0 = std::min(x0, v[j].pos[0]); x1 = std::max(x1, v[j].pos[0]);
+                            }
+                            const float qc = 0.5f * (x0 + x1);
+                            for (int j = 0; j < 6; ++j)
+                                v[j].pos[0] = qc + (v[j].pos[0] - qc) * scaleToShader;
+                        }
+                        if (b.scissor != 0ull)
+                        {
+                            const float n1 = std::max(0.0f, std::min(2047.0f, fbW - 1.0f));
+                            b.scissor = (b.scissor & ~(0x7FFull | (0x7FFull << 16))) | (static_cast<uint64_t>(n1) << 16);
+                        }
+                        continue;
+                    }
+                }
                 if (s_uiLayout && uiTag != 0u) // FIX-UI5
                 {
                     if (minX <= 1.0f && maxX >= fbW - 1.0f && bh >= 0.9f * fbH)
@@ -4123,10 +4470,42 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                     const uint32_t q = uiTag - 1u;
                     const float c = 0.5f * fbW;
                     int anchor = 0; // 0 centre (menus, text, everything else), 1 left, 2 right
-                    if (q == 11u) anchor = 1;                     // health cookies
-                    else if (q == 10u) anchor = 2;                // gadget ring
-                    else if (q == 5u && !(bw >= 0.8f * fbW) && !(dc >= -0.1f * fbW && dc <= 0.1f * fbW))
-                        anchor = (cx < c) ? 1 : 2;                // mixed HUD layer
+                    if (!isSunItem) // FIX-SUN4: world-positioned sun/flare/mask keep centre scaling, never edge-anchored
+                    {
+                        if (q == 11u) anchor = 1;                     // health cookies
+                        else if (q == 10u) anchor = 2;                // gadget ring
+                        else if (q == 5u && !(bw >= 0.8f * fbW) && !(dc >= -0.1f * fbW && dc <= 0.1f * fbW))
+                            anchor = (cx < c) ? 1 : 2;                // mixed HUD layer
+                    }
+                    static const bool s_lselWide = []{ const char *e = std::getenv("PS2X_LSEL_WIDE"); return !(e && e[0] == '0'); }(); // FIX-LSEL1
+                    float lselOffset = 0.0f; // FIX-LSEL3
+                    bool isLselBand = false; // FIX-LSEL3
+                    if (s_lselWide && uiTag == 17u && !isSunItem) // FIX-LSEL3 // FIX-SUN4
+                    {
+                        const float areaPx = std::min(w, h * 16.0f / 9.0f);
+                        const float halfFb = 0.5f * fbW * areaPx / w;
+                        const float d = std::max(0.0f, halfFb / scaleToShader - 0.5f * fbW);
+                        const float dS = std::max(0.0f, 0.5f * fbW / scaleToShader - 0.5f * fbW);
+                        const bool textured = ((b.prim >> 4) & 1) != 0; // FIX-LSEL4
+                        const uint32_t tbp = static_cast<uint32_t>(b.tex0 & 0x3FFFull); // FIX-LSEL4
+                        if ((textured && tbp == 0x3ec0u && minY < 200.0f) || (cx > 330.0f && minY < 150.0f && maxY < 210.0f)) // a) "Level Complete" band // FIX-LSEL4
+                        {
+                            lselOffset = dS;
+                            isLselBand = true;
+                        }
+                        else if (minY >= 372.0f) // b) bottom bars
+                        {
+                            lselOffset = (cx < 200.0f) ? -d : d;
+                        }
+                        else if (minY >= 200.0f && minY <= 245.0f && maxY <= 275.0f) // c) counter / best-time row
+                        {
+                            lselOffset = (cx < 256.0f) ? -d : d;
+                        }
+                        else if (textured && tbp == 0x2e00u && minY >= 255.0f && minY <= 300.0f) // d) arrows // FIX-LSEL4
+                        {
+                            lselOffset = (cx < 256.0f) ? -d : d;
+                        }
+                    }
                     const auto mapX = [&](float v) -> float {
                         if (anchor == 1) return m + v * scaleToShader;
                         if (anchor == 2) return fbW - m - (fbW - v) * scaleToShader;
@@ -4135,14 +4514,37 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                     for (uint32_t k = 0u; k < b.count; ++k)
                     {
                         float &vx2 = g_rdGpu.local2dScratch[b.first + k].pos[0];
-                        vx2 = mapX(vx2);
+                        vx2 = mapX(vx2 + lselOffset); // FIX-LSEL3
                     }
-                    if (anchor == 0 && b.scissor != 0ull) // keep off-frame items hidden
+                    if (isSunItem && b.scissor != 0ull) // FIX-SUN5: sun/flare scissor spans whole widened view (x: 0..fbW-1, y unchanged)
+                    {
+                        const float n1 = std::max(0.0f, std::min(2047.0f, fbW - 1.0f));
+                        b.scissor = (b.scissor & ~(0x7FFull | (0x7FFull << 16))) | (static_cast<uint64_t>(n1) << 16);
+                    }
+                    else if (anchor == 0 && b.scissor != 0ull) // keep off-frame items hidden
                     {
                         const float sx0 = static_cast<float>(b.scissor & 0x7FFull);
                         const float sx1 = static_cast<float>((b.scissor >> 16) & 0x7FFull);
-                        const float n0 = std::max(0.0f, std::min(2047.0f, std::floor(mapX(sx0))));
-                        const float n1 = std::max(0.0f, std::min(2047.0f, std::ceil(mapX(sx1 + 1.0f)) - 1.0f));
+                        float n0, n1;
+                        if (s_lselWide && uiTag == 17u && isLselBand) // FIX-LSEL3: band scissor spans whole frame
+                        {
+                            n0 = 0.0f;
+                            n1 = fbW - 1.0f;
+                        }
+                        else if (s_lselWide && uiTag == 17u && sx0 <= 1.0f && sx1 >= fbW - 2.0f) // FIX-LSEL1: level select shows up to 16:9 of its carousel
+                        {
+                            const float areaPx = std::min(w, h * 16.0f / 9.0f);
+                            const float halfFb = 0.5f * fbW * areaPx / w;
+                            n0 = std::floor(0.5f * fbW - halfFb);
+                            n1 = std::ceil(0.5f * fbW + halfFb) - 1.0f;
+                        }
+                        else
+                        {
+                            n0 = std::floor(mapX(sx0));
+                            n1 = std::ceil(mapX(sx1 + 1.0f)) - 1.0f;
+                        }
+                        n0 = std::max(0.0f, std::min(2047.0f, n0));
+                        n1 = std::max(0.0f, std::min(2047.0f, n1));
                         b.scissor = (b.scissor & ~(0x7FFull | (0x7FFull << 16))) |
                                     static_cast<uint64_t>(n0) | (static_cast<uint64_t>(n1) << 16);
                     }
@@ -4155,15 +4557,22 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                     }
                     continue;
                 }
+                static const bool s_fxStretch = []{ const char *e = std::getenv("PS2X_FX_STRETCH"); return !(e && e[0] == '0'); }(); // FIX-TR3
+                if (!isSunItem && s_fxStretch && uiTag == 0u && ((b.prim >> 4) & 1ull) == 0ull) continue; // FIX-TR3 untextured effects stretch // FIX-SUN4
                 const bool isWide = (bw >= 0.8f * fbW); // FIX-RD64
-                if (isWide && (bh >= 0.9f * fbH || (!menuFrame && !s_hudCenter))) // FIX-RD64 / FIX-RD65
+                if (!isSunItem && isWide && (bh >= 0.9f * fbH || (!menuFrame && !s_hudCenter))) // FIX-RD64 / FIX-RD65 // FIX-SUN4
                     continue; // full-width draw stretches to full window
-                if (menuFrame || (s_hudCenter && (isWide || (dc >= -0.1f * fbW && dc <= 0.1f * fbW)))) // FIX-RD64 / FIX-RD65
+                if (isSunItem || menuFrame || (s_hudCenter && (isWide || (dc >= -0.1f * fbW && dc <= 0.1f * fbW)))) // FIX-RD64 / FIX-RD65 // FIX-SUN4
                 {
                     for (uint32_t k = 0u; k < b.count; ++k)
                     {
                         float &vx2 = g_rdGpu.local2dScratch[b.first + k].pos[0];
                         vx2 = 0.5f * fbW + (vx2 - 0.5f * fbW) * scaleToShader;
+                    }
+                    if (isSunItem && b.scissor != 0ull) // FIX-SUN5: sun/flare scissor spans whole widened view (x: 0..fbW-1, y unchanged)
+                    {
+                        const float n1 = std::max(0.0f, std::min(2047.0f, fbW - 1.0f));
+                        b.scissor = (b.scissor & ~(0x7FFull | (0x7FFull << 16))) | (static_cast<uint64_t>(n1) << 16);
                     }
                 }
                 else if (cx < 0.5f * fbW)
@@ -4355,6 +4764,35 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
     uint64_t draws2dThisFrame = 0; // FEAT-RD8
     uint32_t drawn3dThisFrame = 0u; // FEAT-RD34
     bool palDrawnThisFrame = false; // FIX-RD86
+    static const bool pauseBgOn = []() { const char *e = std::getenv("PS2X_PAUSE_BG"); return !e || !*e || e[0] != '0'; }(); // FIX-PA5
+    bool pauseFrame = false; // FIX-PA5
+    bool sceneSnapped = false; // FIX-PA5
+    auto takeScene = [&]() { // FIX-PA5
+        const int wantW = vw; // FIX-PA5
+        const int wantH = static_cast<int>((static_cast<int64_t>(vh) * 512 + 224) / 448); // FIX-PA5
+        rdgfx::BackbufferCopyState copyState{}; // FIX-PA5
+        rdgfx::beginBackbufferCopy(copyState); // FIX-PA5
+        const bool willResize = (s_sceneTexId == 0u || s_sceneW != wantW || s_sceneH != wantH); // FIX-PA5
+        if (willResize) // FIX-PA5
+        { // FIX-PA5
+            if (s_sceneTexId != 0u) // FIX-PA5
+                g_rdc.invalidateTex(s_sceneTexId); // FIX-PA5
+            s_sceneFilled = false; // FIX-PA5
+        } // FIX-PA5
+        if (rdgfx::copyBackbufferToTexture(copyState, s_sceneTexId, s_sceneFbo, s_sceneW, s_sceneH, // FIX-PA5
+                                           wantW, wantH, vx, vy, vw, vh, vw, vh, false)) // FIX-PA5
+        { // FIX-PA5
+            if (willResize && s_sceneTexId != 0u) // FIX-PA5
+                g_rdc.invalidateTex(s_sceneTexId); // FIX-PA5
+            s_sceneFilled = true; // FIX-PA5
+            sceneSnapped = true; // FIX-PA5
+        } // FIX-PA5
+        else if (willResize && s_sceneTexId != 0u) // FIX-PA5
+        { // FIX-PA5
+            g_rdc.invalidateTex(s_sceneTexId); // FIX-PA5
+        } // FIX-PA5
+        rdgfx::endBackbufferCopy(copyState); // FIX-PA5
+    }; // FIX-PA5
     uint64_t ztested2dThisFrame = 0; // FEAT-RD11
     uint64_t zclears2dThisFrame = 0; // FEAT-RD20
     struct RdPassEnt { uint32_t fbp, xo, yo, sx0, sy0, sx1, sy1; float vox, voy; uint32_t n; }; // FEAT-RD22
@@ -4690,6 +5128,30 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
         uint32_t min3dSerial = 0xFFFFFFFFu, max3dSerial = 0u;
         std::vector<size_t> deferred2d; // FIX-RD63
         std::vector<size_t> swirlMask2d; // FEAT-E4a
+        static const bool s_sunFlareOn = []() { // FIX-SUN1
+            const char *e = std::getenv("PS2X_RD_SUNFLARE");
+            return !(e && e[0] == '0');
+        }();
+        static const bool s_sunFlareForce = []() { // PROBE-SUN
+            const char *e = std::getenv("PS2X_RD_SUNFLARE");
+            return e && std::strcmp(e, "force") == 0;
+        }();
+        const float sunFbW = (fbSize[0] > 0.0f) ? fbSize[0] : 512.0f; // FIX-SUN2
+        const float sunFbH = (fbSize[1] > 0.0f) ? fbSize[1] : 448.0f; // FIX-SUN2
+        bool sunStep1Valid = false, sunStep2Valid = false, sunApplied = false; // FIX-SUN1
+        float sunStep1Rect[4]{}, sunStep2Rect[4]{}; // FIX-SUN1
+        auto get2dBbox = [&](const Rd2DBatch &b, float &x0, float &y0, float &x1, float &y1) -> bool { // FIX-SUN1
+            if (b.count == 0u || static_cast<size_t>(b.first) + b.count > g_rdGpu.local2dScratch.size())
+                return false;
+            x0 = 1e30f; y0 = 1e30f; x1 = -1e30f; y1 = -1e30f;
+            for (uint32_t k = 0; k < b.count; ++k)
+            {
+                const RdVert &v = g_rdGpu.local2dScratch[b.first + k];
+                x0 = std::min(x0, v.pos[0]); y0 = std::min(y0, v.pos[1]);
+                x1 = std::max(x1, v.pos[0]); y1 = std::max(y1, v.pos[1]);
+            }
+            return x1 > x0 && y1 > y0;
+        };
         if (g_rd2dReasonOn)
         {
             static int s_rd2dReasonPrints = 0;
@@ -4931,6 +5393,49 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                 return false;
             return true;
         };
+        uint32_t copyTargets[32]; // FIX-PA5
+        size_t copyTargetCount = 0; // FIX-PA5
+        for (const auto &b : g_rdGpu.local2dBatches) // FIX-PA5
+        { // FIX-PA5
+            const bool tme = ((b.prim >> 4) & 1ull) != 0ull; // FIX-PA5
+            if (tme && ps2xRdIsFbFeedback(b.texSerial) && !isRdFbTexDisplayBatch(b)) // FIX-PA5
+            { // FIX-PA5
+                const uint32_t targetFbp = static_cast<uint32_t>(b.frame & 0x1FFull); // FIX-PA5
+                bool found = false; // FIX-PA5
+                for (size_t ci = 0; ci < copyTargetCount; ++ci) // FIX-PA5
+                { // FIX-PA5
+                    if (copyTargets[ci] == targetFbp) { found = true; break; } // FIX-PA5
+                } // FIX-PA5
+                if (!found && copyTargetCount < sizeof(copyTargets) / sizeof(copyTargets[0])) // FIX-PA5
+                    copyTargets[copyTargetCount++] = targetFbp; // FIX-PA5
+            } // FIX-PA5
+        } // FIX-PA5
+        auto inCopyTargets = [&](uint32_t fbp) -> bool { // FIX-PA5
+            for (size_t ci = 0; ci < copyTargetCount; ++ci) // FIX-PA5
+                if (copyTargets[ci] == fbp) return true; // FIX-PA5
+            return false; // FIX-PA5
+        }; // FIX-PA5
+        auto isPauseTint = [&](const Rd2DBatch &b) -> bool { // FIX-PA5
+            const bool tme = ((b.prim >> 4) & 1ull) != 0ull; // FIX-PA5
+            const uint32_t tbp0 = static_cast<uint32_t>(b.tex0 & 0x3FFFull); // FIX-PA5
+            const uint32_t psm = static_cast<uint32_t>((b.tex0 >> 20) & 0x3Full); // FIX-PA5
+            const bool fromTarget = (tbp0 & 31u) == 0u && inCopyTargets(tbp0 >> 5); // FIX-PA5
+            return tme && psm == 0x1Bu && fromTarget; // FIX-PA5
+        }; // FIX-PA5
+        auto isPauseBlur = [&](const Rd2DBatch &b) -> bool { // FIX-PA5
+            const bool tme = ((b.prim >> 4) & 1ull) != 0ull; // FIX-PA5
+            const uint32_t tbp0 = static_cast<uint32_t>(b.tex0 & 0x3FFFull); // FIX-PA5
+            const uint32_t psm = static_cast<uint32_t>((b.tex0 >> 20) & 0x3Full); // FIX-PA5
+            const bool fromTarget = (tbp0 & 31u) == 0u && inCopyTargets(tbp0 >> 5); // FIX-PA5
+            return tme && psm == 0u && fromTarget && !inCopyTargets(static_cast<uint32_t>(b.frame & 0x1FFull)); // FIX-PA5
+        }; // FIX-PA5
+        bool hasPauseTint = false, hasPauseBlur = false; // FIX-PA5
+        for (const auto &b : g_rdGpu.local2dBatches) // FIX-PA5
+        { // FIX-PA5
+            if (isPauseTint(b)) hasPauseTint = true; // FIX-PA5
+            if (isPauseBlur(b)) hasPauseBlur = true; // FIX-PA5
+        } // FIX-PA5
+        pauseFrame = pauseBgOn && hasPauseTint && hasPauseBlur; // FIX-PA5
         auto emit2dBatch = [&](size_t idx, const Rd2DBatch &b0, uint32_t totalCount, size_t jEnd, bool forceNoZ, bool logReason) // FIX-RD63
         {
             if (!allow2dIdx(idx)) // PROBE-RD83
@@ -4995,10 +5500,20 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
             }
 #endif
             applyRdFbmsk(b0.frame, true, partialMask); // FEAT-RD9
+            const bool alphaOnlyFix0 = (((b0.prim >> 6) & 1ull) != 0ull) &&
+                                       ((b0.alpha & 0xFFull) == 0x68ull) &&
+                                       (((b0.alpha >> 32) & 0xFFull) == 0ull); // FIX-SUN3
+            const int savedMaskFix0 = g_rdMaskCur; // FIX-SUN3
             float fixAlpha = -1.0f;
             int blendState = computeRdBlend(b0.prim, b0.alpha, unsupBlend, approxAd, fixAlpha);
             blendState = applyRdDate(b0.test, b0.prim, blendState); // FEAT-RD25
-            if (blendState >= 1 + 6 * 128 && g_rdMaskCur != (g_rdMaskCur & 7)) // FEAT-RD25: no alpha write
+            if (alphaOnlyFix0) // FIX-SUN3: colour provably unchanged (Cd + (Cs - 0)*0); write As/128 to alpha only
+            {
+                rdSetMaskPacked(savedMaskFix0 & 8);
+                fixAlpha = -1.0f;
+                blendState = 0;
+            }
+            else if (blendState >= 1 + 6 * 128 && g_rdMaskCur != (g_rdMaskCur & 7)) // FEAT-RD25: no alpha write
             {
                 g_rdMaskCur &= 7;
                 rdgfx::setColorMask((g_rdMaskCur & 1) != 0, (g_rdMaskCur & 2) != 0, (g_rdMaskCur & 4) != 0, false); // RDG1
@@ -5027,6 +5542,7 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
 
             int texVal = 0, tfxVal = 0, tccVal = 0;
             int palMode = 0; // FIX-RD82B
+            bool pauseSceneSub = false; // FIX-PA5
             int palFallback = 0; // FIX-RD84
             unsigned int texId = 0u;
             if ((b0.prim >> 4) & 1ull)
@@ -5034,6 +5550,12 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                 if (isRdFbTexDisplayBatch(b0)) // FIX-RD79
                 {
                     texId = rdFbTexSelectId(b0.tex0); // FIX-RD85
+                    if (pauseFrame && isPauseTint(b0) && s_sceneFilled && s_sceneTexId != 0u) // FIX-PA5
+                    { // FIX-PA5
+                        texId = s_sceneTexId; // FIX-PA5
+                        pauseSceneSub = true; // FIX-PA5
+                        palDrawnThisFrame = true; // FIX-PA5
+                    } // FIX-PA5
                     ++s_fbTexUsed;
                     palMode = 2; // FIX-RD82J
                     ++s_fbTexAlphaFix; // FIX-RD82J
@@ -5114,6 +5636,7 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                     rdBindTex(texId, (wms != 0u ? 1u : 0u) | (wmt != 0u ? 2u : 0u) | ((((b0.tex1 >> 5) & 1ull) != 0ull) ? 4u : 0u) | ((((b0.tex1 >> 6) & 7ull) != 0ull) ? 8u : 0u)); // FEAT-RD15
                     texVal = 1;
                     tfxVal = static_cast<int>((b0.tex0 >> 35) & 3ull);
+                    if (pauseSceneSub) tfxVal = 1; // FIX-PA5
                     tccVal = static_cast<int>((b0.tex0 >> 34) & 1ull);
                 }
             }
@@ -5191,6 +5714,11 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
             }
             else
                 rdgfx::drawArrays(rdgfx::PrimitiveTopology::Triangles, static_cast<int>(b0.first), static_cast<int>(totalCount)); // RDG1
+            if (alphaOnlyFix0) // FIX-SUN3
+            {
+                rdSetMaskPacked(savedMaskFix0);
+                prevBlend = -1;
+            }
             if (palMode != 0) // FIX-RD82B // FIX-RD82G // FIX-RD82I
             {
                 if (rdgfx::hasUniform(rdgfx::Uniform::PalMode)) // RDG1
@@ -5317,6 +5845,47 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                     ++i2d;
                     continue;
                 }
+                if (s_sunFlareOn && sunStep2Valid && !sunApplied && allow2dIdx(i2d)) // FIX-SUN1: Step 5 alpha-only writeback
+                {
+                    const bool tme = ((b0.prim >> 4) & 1ull) != 0ull;
+                    const bool abe = ((b0.prim >> 6) & 1ull) != 0ull;
+                    const uint32_t fix = static_cast<uint32_t>((b0.alpha >> 32) & 0xFFull);
+                    float bx0 = 0.0f, by0 = 0.0f, bx1 = 0.0f, by1 = 0.0f;
+                    if (tme && abe && (b0.alpha & 0xFFull) == 0x64ull && fix == 0u &&
+                        get2dBbox(b0, bx0, by0, bx1, by1) && (bx1 - bx0) >= 0.75f * sunFbW && (by1 - by0) >= 0.75f * sunFbH) // FIX-SUN2
+                    {
+                        if (s_sunFlareForce) // PROBE-SUN
+                            ps2xRdSunApplyAlphaForce();
+                        else
+                            ps2xRdSunApplyAlpha();
+                        sunApplied = true;
+                        static uint32_t s_sunSeen = 0u, s_sunApplied = 0u;
+                        static auto s_sunLast = std::chrono::steady_clock::now();
+                        static bool s_sunHasLog = false;
+                        s_sunSeen++;
+                        s_sunApplied++;
+                        const auto nowS = std::chrono::steady_clock::now();
+                        if (!s_sunHasLog || std::chrono::duration_cast<std::chrono::seconds>(nowS - s_sunLast).count() >= 1)
+                        {
+                            s_sunHasLog = true;
+                            s_sunLast = nowS;
+                            float dir[3]{}, cam[3]{}; // FEAT-LIGHT1
+                            if (ps2xRdSunLastDir(dir, cam))
+                            {
+                                ps2xSafeLog("[sun] seen=%u applied=%u rect=%.0f,%.0f-%.0f,%.0f dir=%.3f,%.3f,%.3f cam=%.1f,%.1f,%.1f\n",
+                                            s_sunSeen, s_sunApplied, sunStep2Rect[0], sunStep2Rect[1], sunStep2Rect[2], sunStep2Rect[3],
+                                            dir[0], dir[1], dir[2], cam[0], cam[1], cam[2]);
+                            }
+                            else
+                            {
+                                ps2xSafeLog("[sun] seen=%u applied=%u rect=%.0f,%.0f-%.0f,%.0f dir=none cam=none\n",
+                                            s_sunSeen, s_sunApplied, sunStep2Rect[0], sunStep2Rect[1], sunStep2Rect[2], sunStep2Rect[3]);
+                            }
+                        }
+                        ++i2d;
+                        continue;
+                    }
+                }
                 if (((b0.prim >> 4) & 1ull) && ps2xRdIsFbFeedback(b0.texSerial) && !isRdFbTexDisplayBatch(b0)) // FEAT-RD28b // FIX-RD79
                 {
                     if (rdbDump) rdb2d(b0, 1, b0.count); // PROBE-RD29
@@ -5332,6 +5901,14 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                     ++i2d;
                     continue;
                 }
+                if (pauseFrame && isPauseBlur(b0)) // FIX-PA5
+                { // FIX-PA5
+                    log2dReason(i2d, b0, "skip-pauseBlur"); // FIX-PA5
+                    ++i2d; // FIX-PA5
+                    continue; // FIX-PA5
+                } // FIX-PA5
+                if (pauseBgOn && !pauseFrame && !sceneSnapped && drawn3dThisFrame > 0u && ((b0.prim >> 48) & 0xFFull) != 0ull) // FIX-PA5
+                    takeScene(); // FIX-PA5
                 const uint32_t ate = static_cast<uint32_t>(b0.test & 1ull);
                 const uint32_t atst = ate ? static_cast<uint32_t>((b0.test >> 1) & 7ull) : 1u;
                 const int afail = (ate && atst != 1u) ? static_cast<int>((b0.test >> 12) & 3ull) : 0; // FEAT-RD30
@@ -5400,6 +5977,28 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                     ++j;
                 }
                 emit2dBatch(i2d, b0, totalCount, j, false, true);
+                if (s_sunFlareOn && ((b0.prim >> 4) & 1ull) == 0ull && allow2dIdx(i2d)) // FIX-SUN1: detect Step 1 & Step 2
+                {
+                    float bx0 = 0.0f, by0 = 0.0f, bx1 = 0.0f, by1 = 0.0f;
+                    if ((b0.test & 0x7300Full) == 0x31001ull && get2dBbox(b0, bx0, by0, bx1, by1) &&
+                        (bx1 - bx0) <= 96.0f && (by1 - by0) <= 96.0f &&
+                        g_rdGpu.local2dScratch[b0.first].rgba[3] == 0u)
+                    {
+                        sunStep1Valid = true;
+                        sunStep2Valid = false;
+                        sunApplied = false;
+                        sunStep1Rect[0] = bx0; sunStep1Rect[1] = by0; sunStep1Rect[2] = bx1; sunStep1Rect[3] = by1;
+                    }
+                    else if (sunStep1Valid && (b0.test & 0x7300Full) == 0x51001ull && get2dBbox(b0, bx0, by0, bx1, by1) &&
+                             std::fabs(bx0 - sunStep1Rect[0]) < 2.0f && std::fabs(by0 - sunStep1Rect[1]) < 2.0f &&
+                             std::fabs(bx1 - sunStep1Rect[2]) < 2.0f && std::fabs(by1 - sunStep1Rect[3]) < 2.0f &&
+                             g_rdGpu.local2dScratch[b0.first].rgba[3] >= 128u)
+                    {
+                        sunStep2Valid = true;
+                        sunStep2Rect[0] = bx0; sunStep2Rect[1] = by0; sunStep2Rect[2] = bx1; sunStep2Rect[3] = by1;
+                        ps2xRdSunSampleRect(bx0, by0, bx1, by1, sunFbW, sunFbH); // FIX-SUN2
+                    }
+                }
                 i2d = j;
             }
 #ifdef _WIN32
@@ -7130,6 +7729,10 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                 const bool alphaReplace = (b.alpha & 0xFFull) == 0x44ull;
                 if (!abeOff && !alphaReplace)
                     continue;
+                static const bool s_keepFade = [] { const char *e = std::getenv("PS2X_RD_KEEPFADE"); return !e || e[0] != '0'; }();
+                const bool isFadeQuad = ((b.prim >> 6) & 1ull) && (b.test & 1ull) && (((b.test >> 1) & 7ull) == 6ull) &&
+                                        (((b.test >> 4) & 0xFFull) == 0ull);
+                if (s_keepFade && isFadeQuad) continue; // FIX-TR11
                 float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
                 uint8_t maxA = 0u;
                 const size_t e2 = std::min<size_t>(static_cast<size_t>(b.first) + b.count, g_rdGpu.local2dScratch.size());
@@ -7191,6 +7794,9 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                 rdSetUniformInt(rdgfx::Uniform::Mode2d, mode2d); // RDG1
             curVao = 0u;
         }
+        swirlMask2d.clear(); // FIX-TR14: all masks of this frame, not only those already walked
+        for (size_t k = 0; k < n2d; ++k) { const Rd2DBatch &b = g_rdGpu.local2dBatches[k];
+            if (b.count != 0u && allow2dIdx(k) && isRdSwirlMask(b)) swirlMask2d.push_back(k); }
         if (!swirlMask2d.empty()) // FEAT-E4a
         {
             uint32_t numSprites = 0;
@@ -7362,6 +7968,202 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
             if (rdgfx::hasUniform(rdgfx::Uniform::Mode2d))
                 rdSetUniformInt(rdgfx::Uniform::Mode2d, mode2d);
             curVao = 0u;
+        }
+        struct CamVote { uint32_t hash = 0; uint64_t sum = 0; size_t lastIdx = 0; }; // FIX-SCN21
+        static std::vector<CamVote> s_camVotes; // FIX-SCN13 FIX-SCN21
+        uint32_t chosenCamHash = 0u; // FIX-SCN21
+        bool hasChosenCam = false; // FIX-SCN21
+        uint64_t camMaxSum = 0u; // FIX-SCN21
+        uint32_t flashDistinctCams = 0u; // FIX-SCN19
+        uint64_t flashTop1Sum = 0u; // FIX-SCN19
+        uint64_t flashTop2Sum = 0u; // FIX-SCN19
+        if ((ps2xEnhanceOn() || ps2xEnhanceFgInputsOn()) && !g_rdGpu.drawBatches.empty()) // FIX-SCN21
+        {
+            s_camVotes.clear();
+            for (size_t bi = 0; bi < g_rdGpu.drawBatches.size(); ++bi)
+            {
+                const RdDrawBatch &db = g_rdGpu.drawBatches[bi];
+                if (db.batch.count == 0u)
+                    continue;
+                bool found = false;
+                for (CamVote &v : s_camVotes)
+                {
+                    if (v.hash == db.batch.camHash)
+                    {
+                        v.sum += db.batch.count;
+                        v.lastIdx = bi;
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found)
+                    s_camVotes.push_back(CamVote{db.batch.camHash, db.batch.count, bi});
+            }
+            flashDistinctCams = static_cast<uint32_t>(s_camVotes.size());
+            if (!s_camVotes.empty())
+            {
+                uint32_t oldBestHash = s_camVotes[0].hash;
+                uint64_t oldBestSum = s_camVotes[0].sum;
+                for (size_t i = 1; i < s_camVotes.size(); ++i)
+                {
+                    if (s_camVotes[i].sum > oldBestSum)
+                    {
+                        flashTop2Sum = oldBestSum;
+                        oldBestSum = s_camVotes[i].sum;
+                        oldBestHash = s_camVotes[i].hash;
+                    }
+                    else if (s_camVotes[i].sum > flashTop2Sum)
+                    {
+                        flashTop2Sum = s_camVotes[i].sum;
+                    }
+                }
+                flashTop1Sum = oldBestSum;
+                camMaxSum = oldBestSum;
+
+                // Major cameras = sum >= 50% of largest; pick the one whose LAST batch is latest in draw order.
+                size_t bestLastIdx = 0;
+                uint32_t majorCount = 0u;
+                for (const CamVote &v : s_camVotes)
+                {
+                    if (v.sum * 2ull >= camMaxSum)
+                    {
+                        if (majorCount == 0u || v.lastIdx > bestLastIdx)
+                        {
+                            bestLastIdx = v.lastIdx;
+                            chosenCamHash = v.hash;
+                            hasChosenCam = true;
+                        }
+                        majorCount++;
+                    }
+                }
+                if (ps2xEnhanceOn())
+                {
+                    static uint32_t s_tfComps = 0u, s_tfTwo = 0u, s_tfNotLast = 0u;
+                    static auto s_tfLastLog = std::chrono::steady_clock::now();
+                    static bool s_tfHasLog = false;
+                    s_tfComps++;
+                    if (majorCount >= 2u) s_tfTwo++;
+                    if (hasChosenCam && chosenCamHash != oldBestHash) s_tfNotLast++;
+                    const auto now = std::chrono::steady_clock::now();
+                    if (!s_tfHasLog || std::chrono::duration_cast<std::chrono::seconds>(now - s_tfLastLog).count() >= 1)
+                    {
+                        s_tfHasLog = true;
+                        s_tfLastLog = now;
+                        ps2xSafeLog("[twoframe] comps=%u two=%u notlast=%u\n", s_tfComps, s_tfTwo, s_tfNotLast);
+                    }
+                }
+            }
+        }
+        uint32_t flashTotalCasterTris = 0u; // FIX-SCN19
+        uint32_t flashLargestCasterTris = 0u; // FIX-SCN19
+        float flashLargestCasterBbox = 0.0f; // FIX-SCN19
+        if (ps2xEnhanceOn() && !g_rdGpu.drawBatches.empty()) // FEAT-SCN7 FIX-SCN12
+        {
+            static std::vector<RdCasterRange> s_casterScratch;
+            s_casterScratch.clear();
+            const bool idx32 = rdIdx32On();
+            uint32_t cachedCamHash = 0u;
+            bool hasCachedCam = false;
+            bool cachedCamOk = false;
+            float cachedWorldFromClip[16]{};
+            bool anyFlagged = false; // FIX-SCN14
+            bool anyKnownCam = false; // FIX-SCN14
+            for (const RdDrawBatch &db : g_rdGpu.drawBatches)
+            {
+                if (db.batch.caster != 1u || db.batch.count == 0u)
+                    continue;
+                if (hasChosenCam && db.batch.camHash != chosenCamHash) // FIX-SCN21: drop stale major-camera casters
+                {
+                    bool staleMajor = false;
+                    for (const CamVote &v : s_camVotes)
+                    {
+                        if (v.hash == db.batch.camHash)
+                        {
+                            staleMajor = (v.sum * 2ull >= camMaxSum);
+                            break;
+                        }
+                    }
+                    if (staleMajor)
+                        continue;
+                }
+                const uint32_t bTris = db.batch.count / 3u; // FIX-SCN19
+                flashTotalCasterTris += bTris;
+                if (bTris > flashLargestCasterTris ||
+                    (bTris == flashLargestCasterTris && db.batch.casterBbox > flashLargestCasterBbox))
+                {
+                    flashLargestCasterTris = bTris;
+                    flashLargestCasterBbox = db.batch.casterBbox;
+                }
+                anyFlagged = true; // FIX-SCN14
+                const RdGpuSlot &slot = g_rdGpu.slots[db.slotIdx];
+                if (slot.vbo == 0u || slot.ebo == 0u)
+                    continue;
+                if (!hasCachedCam || db.batch.camHash != cachedCamHash)
+                {
+                    cachedCamHash = db.batch.camHash;
+                    hasCachedCam = true;
+                    cachedCamOk = ps2xSceneryLookupCamera(cachedCamHash, cachedWorldFromClip);
+                }
+                if (!cachedCamOk)
+                    continue;
+                anyKnownCam = true; // FIX-SCN14
+                if (!s_casterScratch.empty())
+                {
+                    RdCasterRange &prev = s_casterScratch.back();
+                    if (prev.vbo == slot.vbo && prev.ebo == slot.ebo &&
+                        prev.baseVertex == db.batch.baseVertex && prev.idx32 == idx32 &&
+                        prev.camHash == db.batch.camHash &&
+                        std::memcmp(prev.worldFromClip, cachedWorldFromClip, 64u) == 0 &&
+                        prev.first + prev.count == db.batch.first)
+                    {
+                        prev.count += db.batch.count;
+                        continue;
+                    }
+                }
+                RdCasterRange r{};
+                r.vbo = slot.vbo;
+                r.ebo = slot.ebo;
+                r.first = db.batch.first;
+                r.count = db.batch.count;
+                r.baseVertex = db.batch.baseVertex;
+                r.idx32 = idx32;
+                r.camHash = db.batch.camHash;
+                std::memcpy(r.worldFromClip, cachedWorldFromClip, 64u);
+                s_casterScratch.push_back(r);
+            }
+            ps2xScenerySetCasters(s_casterScratch.data(), s_casterScratch.size(), !anyFlagged, anyFlagged && !anyKnownCam); // FIX-SCN14
+        }
+        else
+        {
+            ps2xScenerySetCasters(nullptr, 0u, true, false); // FIX-SCN14
+        }
+        if ((ps2xEnhanceOn() || ps2xEnhanceFgInputsOn()) && !g_rdGpu.drawBatches.empty()) // FEAT-ENH1 FEAT-FSR1 FEAT-FSR2 FIX-SCN13
+        {
+            RdEnhanceFrame f;
+            f.vpScaleZ = g_rdGpu.vpScaleZ;
+            f.vpOffsetZ = g_rdGpu.vpOffsetZ;
+            std::memcpy(f.camera, g_rdGpu.camera, sizeof(f.camera));
+            f.cameraValid = g_rdGpu.cameraValid;
+            f.newComposition = usedNewComposition;
+
+            if (hasChosenCam) // FIX-SCN21
+            {
+                float bestCam[16]{};
+                if (ps2xSceneryLookupLeanCamera(chosenCamHash, bestCam))
+                {
+                    const bool mismatched = !g_rdGpu.cameraValid || (std::memcmp(bestCam, g_rdGpu.camera, sizeof(bestCam)) != 0);
+                    std::memcpy(f.camera, bestCam, sizeof(f.camera));
+                    f.cameraValid = true;
+                    ps2xSceneryNoteCamFix(mismatched, false);
+                }
+                else
+                {
+                    ps2xSceneryNoteCamFix(false, true);
+                }
+            }
+            ps2xScenerySetFlashInputs(flashTotalCasterTris, flashLargestCasterTris, flashLargestCasterBbox,
+                                      flashDistinctCams, flashTop1Sum, flashTop2Sum); // FIX-SCN19
+            ps2xEnhanceApply(f);
         }
         draw2dUntil(0u, true); // FEAT-RD8
         if (drawProfOn) // PROBE-FG5
@@ -7661,6 +8463,8 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                 }
                 rdgfx::endBackbufferCopy(copyState); // RDG1
             };
+            if (pauseBgOn && !pauseFrame && !sceneSnapped && drawn3dThisFrame > 0u) // FIX-PA5
+                takeScene(); // FIX-PA5
             if (!palDrawnThisFrame) // FIX-RD86
             {
                 copyToFbTarget(s_prevTexId, s_prevFbo, s_prevW, s_prevH, s_prevFilled, s_fbTexCopies); // FIX-RD85B
@@ -8025,6 +8829,7 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
         const uint32_t age2d = (s_t1Used2dPubPresent > 0u && t1Present >= s_t1Used2dPubPresent) ? (t1Present - s_t1Used2dPubPresent) : 0u;
         t1LogCompAndHold(t1Present, v3nNew3d, v3nNew2d, chosen2dIdx >= 0 ? chosen2dIdx : s_t1LastChosen2d, coverFail, !usedNewComposition && g_rdGpu.hasCompleteComposition, g_rd2dSeq, g_rdGpu.last2dSeq, static_cast<uint32_t>(g_rdGpu.local2dBatches.size()), uf, ua, age2d);
     }
+    recordPicOrder(pic2dSeq, pic3dSeq, pic2dSeq, picWhy); // FIX-T88
     return true;
 }
 
