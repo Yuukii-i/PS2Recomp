@@ -6073,7 +6073,7 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
             });
             resolvedLamps.resize(kRdMaxLamps);
         }
-        // FEAT-T115: Runtime emitter lights + budget competition (nearest 32, 0.25s fade, hysteresis)
+        // FEAT-T115 FEAT-T115c: Runtime emitter lights + remembered static emitters + budget competition (nearest 32, 0.25s/0.5s fade, hysteresis)
         struct EmitLightKey
         {
             uint64_t hash = 0ull;
@@ -6091,108 +6091,328 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
             float fade = 0.0f;
             bool targetOn = false;
             bool wasActive = false;
+            float fadeOutSec = 0.25f;
+        };
+        struct SpriteClusterCache
+        {
+            uint64_t hash = 0ull;
+            float pos[3] = {0.0f, 0.0f, 0.0f};
+            float maxFade = 0.0f;
+            bool isStatic = true;
+            float mergeDist = 40.0f;
+        };
+        struct StaticClusterTrack
+        {
+            uint64_t hash = 0ull;
+            float prevPos[3] = {0.0f, 0.0f, 0.0f};
+            uint32_t stableFrames = 0u;
+            bool matched = false;
+            bool remembered = false;
+        };
+        struct EmitCand
+        {
+            EmitLightKey key{};
+            ResolvedLamp rl{};
+            float fadeOutSec = 0.25f;
         };
         static std::vector<TrackedLight> s_lightTrack;
         static std::string s_lightTrackStage;
         static std::chrono::steady_clock::time_point s_lightTrackPrev{};
         static bool s_lightTrackHasTime = false;
+        static std::vector<SpriteClusterCache> s_lastSpriteClusters;
+        static std::string s_lastSpriteStage;
+        static std::vector<StaticClusterTrack> s_staticClusterTrack;
+        static std::string s_staticTrackStage;
+        static uint64_t s_emitLogFrames = 0ull;
+        static uint64_t s_emitLogWithRecords = 0ull;
+        static std::chrono::steady_clock::time_point s_emitLogPrev{};
+        static bool s_emitLogHasTime = false;
+
+        if (s_lastSpriteStage != stage || !hasEmitters)
+        {
+            s_lastSpriteClusters.clear();
+            s_lastSpriteStage = stage;
+        }
+        if (s_staticTrackStage != stage || !hasEmitters)
+        {
+            s_staticClusterTrack.clear();
+            s_staticTrackStage = stage;
+        }
+        if (!hasEmitters)
+        {
+            s_emitLogFrames = 0ull;
+            s_emitLogWithRecords = 0ull;
+            s_emitLogHasTime = false;
+        }
 
         int emitCandCount = 0;
         int emitActCount = 0;
-        std::vector<std::pair<EmitLightKey, ResolvedLamp>> emitCands;
-        if (hasEmitters && !s_vk.emitDraws.empty())
+        std::vector<EmitCand> emitCands;
+        std::vector<SpriteClusterCache> curSpriteClusters;
+        bool hadMatchingDraw = false;
+        if (hasEmitters)
         {
             const std::vector<RdEmitterEntry> entries = ps2xEmittersGet();
-            double clipM[4][4]{}, invM[4][4]{};
-            const bool hasMat = enhBuildMatrices(frame, clipM, invM);
-            if (hasMat)
+            if (frame.newComposition)
             {
-                struct EmitCluster
+                if (!s_vk.emitDraws.empty())
                 {
-                    size_t entryIdx = 0;
-                    double sumPos[3] = {0.0, 0.0, 0.0};
-                    float maxFade = 0.0f;
-                    uint32_t count = 0u;
-                };
-                std::vector<EmitCluster> clusters;
-                for (const RdVkState::EmitDrawRecord &d : s_vk.emitDraws)
-                {
-                    if (!d.isAdditive || d.isScreenGeo || d.depthMask || d.texId == 0u)
-                        continue;
-                    uint64_t th = 0ull;
-                    uint32_t tw = 0u, thh = 0u;
-                    ::ps2xRdLookupTexMeta(d.texId, th, tw, thh);
-                    if (th == 0ull)
-                        continue;
-                    size_t ei = entries.size();
-                    for (size_t k = 0; k < entries.size(); ++k)
+                    double clipM[4][4]{}, invM[4][4]{};
+                    const bool hasMat = enhBuildMatrices(frame, clipM, invM);
+                    if (hasMat)
                     {
-                        if (entries[k].enabled && entries[k].hash == th) { ei = k; break; }
-                    }
-                    if (ei >= entries.size())
-                        continue;
-                    float sw = 0.0f, sh = 0.0f, cen[3]{}, fade = 1.0f;
-                    bool hw = false;
-                    if (!emitComputeDrawStats(d, true, invM, sw, sh, cen, hw, &fade) || !hw)
-                        continue;
-                    const float md = std::max(entries[ei].mergeDist, 0.0f);
-                    const float md2 = md * md;
-                    bool merged = false;
-                    for (EmitCluster &cl : clusters)
-                    {
-                        if (cl.entryIdx != ei) continue;
-                        const float invC = 1.0f / static_cast<float>(cl.count);
-                        const float dx = cen[0] - static_cast<float>(cl.sumPos[0] * invC);
-                        const float dy = cen[1] - static_cast<float>(cl.sumPos[1] * invC);
-                        const float dz = cen[2] - static_cast<float>(cl.sumPos[2] * invC);
-                        if (dx * dx + dy * dy + dz * dz <= md2)
+                        struct EmitCluster
                         {
-                            cl.sumPos[0] += cen[0];
-                            cl.sumPos[1] += cen[1];
-                            cl.sumPos[2] += cen[2];
-                            cl.maxFade = std::max(cl.maxFade, fade);
-                            ++cl.count;
-                            merged = true;
-                            break;
+                            size_t entryIdx = 0;
+                            double sumPos[3] = {0.0, 0.0, 0.0};
+                            float maxFade = 0.0f;
+                            uint32_t count = 0u;
+                        };
+                        std::vector<EmitCluster> clusters;
+                        for (const RdVkState::EmitDrawRecord &d : s_vk.emitDraws)
+                        {
+                            if (!d.isAdditive || d.isScreenGeo || d.depthMask || d.texId == 0u)
+                                continue;
+                            uint64_t th = 0ull;
+                            uint32_t tw = 0u, thh = 0u;
+                            ::ps2xRdLookupTexMeta(d.texId, th, tw, thh);
+                            if (th == 0ull)
+                                continue;
+                            size_t ei = entries.size();
+                            for (size_t k = 0; k < entries.size(); ++k)
+                            {
+                                if (entries[k].enabled && entries[k].hash == th) { ei = k; break; }
+                            }
+                            if (ei >= entries.size())
+                                continue;
+                            hadMatchingDraw = true;
+                            float sw = 0.0f, sh = 0.0f, cen[3]{}, fade = 1.0f;
+                            bool hw = false;
+                            if (!emitComputeDrawStats(d, true, invM, sw, sh, cen, hw, &fade) || !hw)
+                                continue;
+                            const float md = std::max(entries[ei].mergeDist, 0.0f);
+                            const float md2 = md * md;
+                            bool merged = false;
+                            for (EmitCluster &cl : clusters)
+                            {
+                                if (cl.entryIdx != ei) continue;
+                                const float invC = 1.0f / static_cast<float>(cl.count);
+                                const float dx = cen[0] - static_cast<float>(cl.sumPos[0] * invC);
+                                const float dy = cen[1] - static_cast<float>(cl.sumPos[1] * invC);
+                                const float dz = cen[2] - static_cast<float>(cl.sumPos[2] * invC);
+                                if (dx * dx + dy * dy + dz * dz <= md2)
+                                {
+                                    cl.sumPos[0] += cen[0];
+                                    cl.sumPos[1] += cen[1];
+                                    cl.sumPos[2] += cen[2];
+                                    cl.maxFade = std::max(cl.maxFade, fade);
+                                    ++cl.count;
+                                    merged = true;
+                                    break;
+                                }
+                            }
+                            if (!merged)
+                            {
+                                EmitCluster cl{};
+                                cl.entryIdx = ei;
+                                cl.sumPos[0] = cen[0]; cl.sumPos[1] = cen[1]; cl.sumPos[2] = cen[2];
+                                cl.maxFade = fade;
+                                cl.count = 1u;
+                                clusters.push_back(cl);
+                            }
+                        }
+                        curSpriteClusters.reserve(clusters.size());
+                        for (const EmitCluster &cl : clusters)
+                        {
+                            if (cl.maxFade <= 1e-4f)
+                                continue;
+                            const RdEmitterEntry &ent = entries[cl.entryIdx];
+                            const float invC = 1.0f / static_cast<float>(cl.count);
+                            SpriteClusterCache sc{};
+                            sc.hash = ent.hash;
+                            sc.pos[0] = static_cast<float>(cl.sumPos[0] * invC);
+                            sc.pos[1] = static_cast<float>(cl.sumPos[1] * invC);
+                            sc.pos[2] = static_cast<float>(cl.sumPos[2] * invC);
+                            sc.maxFade = cl.maxFade;
+                            sc.isStatic = ent.isStatic;
+                            sc.mergeDist = ent.mergeDist;
+                            curSpriteClusters.push_back(sc);
+                        }
+                        if (hadMatchingDraw)
+                        {
+                            if (ps2xEmittersRememberedCount() == 0)
+                            {
+                                for (StaticClusterTrack &tr : s_staticClusterTrack)
+                                    tr.remembered = false;
+                            }
+                            for (StaticClusterTrack &tr : s_staticClusterTrack)
+                                tr.matched = false;
+                            for (const SpriteClusterCache &sc : curSpriteClusters)
+                            {
+                                if (!sc.isStatic)
+                                    continue;
+                                int bestIdx = -1;
+                                float bestD2 = 16.0f; // 4.0f * 4.0f
+                                for (size_t ti = 0; ti < s_staticClusterTrack.size(); ++ti)
+                                {
+                                    const StaticClusterTrack &tr = s_staticClusterTrack[ti];
+                                    if (tr.matched || tr.hash != sc.hash)
+                                        continue;
+                                    const float dx = sc.pos[0] - tr.prevPos[0];
+                                    const float dy = sc.pos[1] - tr.prevPos[1];
+                                    const float dz = sc.pos[2] - tr.prevPos[2];
+                                    const float d2 = dx * dx + dy * dy + dz * dz;
+                                    if (d2 <= bestD2)
+                                    {
+                                        bestD2 = d2;
+                                        bestIdx = static_cast<int>(ti);
+                                    }
+                                }
+                                if (bestIdx >= 0)
+                                {
+                                    StaticClusterTrack &tr = s_staticClusterTrack[static_cast<size_t>(bestIdx)];
+                                    tr.matched = true;
+                                    if (bestD2 <= 4.0f) // 2.0f * 2.0f
+                                        ++tr.stableFrames;
+                                    else
+                                        tr.stableFrames = 1u;
+                                    tr.prevPos[0] = sc.pos[0];
+                                    tr.prevPos[1] = sc.pos[1];
+                                    tr.prevPos[2] = sc.pos[2];
+                                    if (!tr.remembered && tr.stableFrames >= 30u)
+                                    {
+                                        ps2xEmittersRemember(stage, sc.hash, sc.pos, sc.mergeDist);
+                                        tr.remembered = true;
+                                    }
+                                }
+                                else
+                                {
+                                    StaticClusterTrack ntr{};
+                                    ntr.hash = sc.hash;
+                                    ntr.prevPos[0] = sc.pos[0];
+                                    ntr.prevPos[1] = sc.pos[1];
+                                    ntr.prevPos[2] = sc.pos[2];
+                                    ntr.stableFrames = 1u;
+                                    ntr.matched = true;
+                                    ntr.remembered = false;
+                                    s_staticClusterTrack.push_back(ntr);
+                                }
+                            }
+                            for (size_t ti = 0; ti < s_staticClusterTrack.size();)
+                            {
+                                if (!s_staticClusterTrack[ti].matched)
+                                    s_staticClusterTrack.erase(s_staticClusterTrack.begin() + static_cast<ptrdiff_t>(ti));
+                                else
+                                    ++ti;
+                            }
                         }
                     }
-                    if (!merged)
+                }
+                s_lastSpriteClusters = curSpriteClusters;
+            }
+            else
+            {
+                curSpriteClusters = s_lastSpriteClusters;
+            }
+
+            auto quant = [](float v) -> int32_t { return static_cast<int32_t>(std::lround(v / 32.0f)); };
+            const std::vector<RdRememberedEmitter> remembered = ps2xEmittersRememberedGet();
+            std::vector<bool> clusterUsed(curSpriteClusters.size(), false);
+            emitCands.reserve(remembered.size() + curSpriteClusters.size());
+
+            for (const RdRememberedEmitter &rem : remembered)
+            {
+                const RdEmitterEntry *ent = nullptr;
+                for (const RdEmitterEntry &e : entries)
+                {
+                    if (e.enabled && e.isStatic && e.hash == rem.hash)
                     {
-                        EmitCluster cl{};
-                        cl.entryIdx = ei;
-                        cl.sumPos[0] = cen[0]; cl.sumPos[1] = cen[1]; cl.sumPos[2] = cen[2];
-                        cl.maxFade = fade;
-                        cl.count = 1u;
-                        clusters.push_back(cl);
+                        ent = &e;
+                        break;
                     }
                 }
-                emitCands.reserve(clusters.size());
-                for (const EmitCluster &cl : clusters)
+                if (!ent)
+                    continue;
+
+                const float md = std::max(ent->mergeDist, 0.0f);
+                const float md2 = md * md;
+                int bestCluster = -1;
+                float bestD2 = md2;
+                for (size_t ci = 0; ci < curSpriteClusters.size(); ++ci)
                 {
-                    if (cl.maxFade <= 1e-4f)
+                    if (clusterUsed[ci] || curSpriteClusters[ci].hash != rem.hash)
                         continue;
-                    const RdEmitterEntry &ent = entries[cl.entryIdx];
-                    const float invC = 1.0f / static_cast<float>(cl.count);
-                    RdLamp rl{};
-                    rl.pos[0] = static_cast<float>(cl.sumPos[0] * invC);
-                    rl.pos[1] = static_cast<float>(cl.sumPos[1] * invC);
-                    rl.pos[2] = static_cast<float>(cl.sumPos[2] * invC);
-                    rl.color[0] = ent.color[0];
-                    rl.color[1] = ent.color[1];
-                    rl.color[2] = ent.color[2];
-                    rl.intensity = ent.intensity * cl.maxFade;
-                    rl.radius = ent.radius;
-                    rl.glow = ent.glow * cl.maxFade;
-                    rl.type = kLampPoint;
-                    const float cdx = rl.pos[0] - u.camPos[0];
-                    const float cdy = rl.pos[1] - u.camPos[1];
-                    const float cdz = rl.pos[2] - u.camPos[2];
-                    auto quant = [](float v) -> int32_t { return static_cast<int32_t>(std::lround(v / 32.0f)); };
-                    EmitLightKey key{ent.hash, quant(rl.pos[0]), quant(rl.pos[1]), quant(rl.pos[2]), true};
-                    emitCands.emplace_back(key, ResolvedLamp{rl, false, {0.0f, -1.0f, 0.0f}, -1, cdx * cdx + cdy * cdy + cdz * cdz});
+                    const float dx = curSpriteClusters[ci].pos[0] - rem.pos[0];
+                    const float dy = curSpriteClusters[ci].pos[1] - rem.pos[1];
+                    const float dz = curSpriteClusters[ci].pos[2] - rem.pos[2];
+                    const float d2 = dx * dx + dy * dy + dz * dz;
+                    if (d2 <= bestD2)
+                    {
+                        bestD2 = d2;
+                        bestCluster = static_cast<int>(ci);
+                    }
                 }
-                emitCandCount = static_cast<int>(emitCands.size());
+
+                float fadeFactor = 1.0f;
+                if (bestCluster >= 0)
+                {
+                    clusterUsed[static_cast<size_t>(bestCluster)] = true;
+                    fadeFactor = curSpriteClusters[static_cast<size_t>(bestCluster)].maxFade;
+                }
+
+                RdLamp rl{};
+                rl.pos[0] = rem.pos[0];
+                rl.pos[1] = rem.pos[1];
+                rl.pos[2] = rem.pos[2];
+                rl.color[0] = ent->color[0];
+                rl.color[1] = ent->color[1];
+                rl.color[2] = ent->color[2];
+                rl.intensity = ent->intensity * fadeFactor;
+                rl.radius = ent->radius;
+                rl.glow = ent->glow * fadeFactor;
+                rl.type = kLampPoint;
+                const float cdx = rl.pos[0] - u.camPos[0];
+                const float cdy = rl.pos[1] - u.camPos[1];
+                const float cdz = rl.pos[2] - u.camPos[2];
+                EmitLightKey key{ent->hash, quant(rl.pos[0]), quant(rl.pos[1]), quant(rl.pos[2]), true};
+                emitCands.push_back({key, ResolvedLamp{rl, false, {0.0f, -1.0f, 0.0f}, -1, cdx * cdx + cdy * cdy + cdz * cdz}, 0.25f});
             }
+
+            for (size_t ci = 0; ci < curSpriteClusters.size(); ++ci)
+            {
+                if (clusterUsed[ci])
+                    continue;
+                const SpriteClusterCache &sc = curSpriteClusters[ci];
+                const RdEmitterEntry *ent = nullptr;
+                for (const RdEmitterEntry &e : entries)
+                {
+                    if (e.enabled && e.hash == sc.hash)
+                    {
+                        ent = &e;
+                        break;
+                    }
+                }
+                if (!ent)
+                    continue;
+
+                RdLamp rl{};
+                rl.pos[0] = sc.pos[0];
+                rl.pos[1] = sc.pos[1];
+                rl.pos[2] = sc.pos[2];
+                rl.color[0] = ent->color[0];
+                rl.color[1] = ent->color[1];
+                rl.color[2] = ent->color[2];
+                rl.intensity = ent->intensity * sc.maxFade;
+                rl.radius = ent->radius;
+                rl.glow = ent->glow * sc.maxFade;
+                rl.type = kLampPoint;
+                const float cdx = rl.pos[0] - u.camPos[0];
+                const float cdy = rl.pos[1] - u.camPos[1];
+                const float cdz = rl.pos[2] - u.camPos[2];
+                EmitLightKey key{ent->hash, quant(rl.pos[0]), quant(rl.pos[1]), quant(rl.pos[2]), true};
+                emitCands.push_back({key, ResolvedLamp{rl, false, {0.0f, -1.0f, 0.0f}, -1, cdx * cdx + cdy * cdy + cdz * cdz}, ent->isStatic ? 0.25f : 0.5f});
+            }
+            emitCandCount = static_cast<int>(emitCands.size());
         }
         if (s_lightTrackStage != stage)
         {
@@ -6214,6 +6434,7 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
                 EmitLightKey key{};
                 ResolvedLamp rl{};
                 float sortDist = 0.0f;
+                float fadeOutSec = 0.25f;
             };
             std::vector<CandItem> allCands;
             allCands.reserve(resolvedLamps.size() + emitCands.size());
@@ -6227,15 +6448,15 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
                 for (const TrackedLight &tl : s_lightTrack)
                     if (tl.key == k && tl.wasActive) { wasAct = true; break; }
                 const float sd = std::sqrt(std::max(rl.camDistSq, 0.0f)) - (wasAct ? 40.0f : 0.0f);
-                allCands.push_back({k, rl, sd});
+                allCands.push_back({k, rl, sd, 0.25f});
             }
-            for (const auto &ec : emitCands)
+            for (const EmitCand &ec : emitCands)
             {
                 bool wasAct = false;
                 for (const TrackedLight &tl : s_lightTrack)
-                    if (tl.key == ec.first && tl.wasActive) { wasAct = true; break; }
-                const float sd = std::sqrt(std::max(ec.second.camDistSq, 0.0f)) - (wasAct ? 40.0f : 0.0f);
-                allCands.push_back({ec.first, ec.second, sd});
+                    if (tl.key == ec.key && tl.wasActive) { wasAct = true; break; }
+                const float sd = std::sqrt(std::max(ec.rl.camDistSq, 0.0f)) - (wasAct ? 40.0f : 0.0f);
+                allCands.push_back({ec.key, ec.rl, sd, ec.fadeOutSec});
             }
             std::sort(allCands.begin(), allCands.end(), [](const CandItem &a, const CandItem &b) {
                 return a.sortDist < b.sortDist;
@@ -6255,6 +6476,7 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
                         tl.rl = ci.rl;
                         tl.targetOn = true;
                         tl.wasActive = true;
+                        tl.fadeOutSec = ci.fadeOutSec;
                         found = true;
                         break;
                     }
@@ -6262,18 +6484,19 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
                 if (!found)
                 {
                     const float initFade = (!ci.key.isEmitter && s_lightTrack.empty()) ? 1.0f : 0.0f;
-                    s_lightTrack.push_back({ci.key, ci.rl, initFade, true, true});
+                    s_lightTrack.push_back({ci.key, ci.rl, initFade, true, true, ci.fadeOutSec});
                 }
             }
-            const float fadeStep = dt / 0.25f;
+            const float fadeInStep = dt / 0.25f;
             for (size_t ti = 0; ti < s_lightTrack.size();)
             {
                 TrackedLight &tl = s_lightTrack[ti];
                 if (tl.targetOn)
-                    tl.fade = std::min(1.0f, tl.fade + fadeStep);
+                    tl.fade = std::min(1.0f, tl.fade + fadeInStep);
                 else
                 {
-                    tl.fade = std::max(0.0f, tl.fade - fadeStep);
+                    const float outDur = (tl.fadeOutSec > 0.0f) ? tl.fadeOutSec : 0.25f;
+                    tl.fade = std::max(0.0f, tl.fade - dt / outDur);
                     tl.wasActive = false;
                 }
                 if (!tl.targetOn && tl.fade <= 0.0f)
@@ -6299,6 +6522,31 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
         }
         s_emitActiveCount.store(emitActCount, std::memory_order_relaxed);
         s_emitCandidateCount.store(emitCandCount, std::memory_order_relaxed);
+        if (hasEmitters)
+        {
+            ++s_emitLogFrames;
+            if (hadMatchingDraw)
+                ++s_emitLogWithRecords;
+            const auto logNow = std::chrono::steady_clock::now();
+            if (!s_emitLogHasTime)
+            {
+                s_emitLogPrev = logNow;
+                s_emitLogHasTime = true;
+            }
+            else if (std::chrono::duration<double>(logNow - s_emitLogPrev).count() >= 2.0)
+            {
+                s_emitLogPrev = logNow;
+                ps2xSafeLog("[emitlight] frames=%llu withRecords=%llu seen=%zu remembered=%d active=%d candidates=%d\n",
+                            static_cast<unsigned long long>(s_emitLogFrames),
+                            static_cast<unsigned long long>(s_emitLogWithRecords),
+                            curSpriteClusters.size(),
+                            ps2xEmittersRememberedCount(),
+                            emitActCount,
+                            emitCandCount);
+                s_emitLogFrames = 0ull;
+                s_emitLogWithRecords = 0ull;
+            }
+        }
         int selMapped = -1;
         for (size_t i = 0; i < resolvedLamps.size(); ++i)
         {
