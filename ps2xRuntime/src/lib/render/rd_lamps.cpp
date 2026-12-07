@@ -3,6 +3,7 @@
 #include "rd_enhance.h" // FEAT-BEAMSUN
 
 #include <algorithm> // FEAT-COLOR
+#include <atomic> // FEAT-T113
 #include <cctype>
 #include <cmath> // FEAT-BEAM
 #include <cstdio>
@@ -13,6 +14,10 @@
 #include <mutex>
 
 extern void ps2xSafeLog(const char *fmt, ...);
+#if defined(PS2X_HAS_SDL3)
+extern void ps2xEmitPickSet(bool on); // FEAT-T112 FEAT-T113
+#endif
+std::atomic<int> g_rdActiveTool{0}; // FEAT-T113: 0=None, 1=Lamps, 2=Fog, 3=Grass, 4=Beam, 5=EmitterPick
 
 namespace
 {
@@ -627,7 +632,36 @@ void loadClonesLocked(const std::filesystem::path &path) // FEAT-T5
     flushClone();
     ps2xSafeLog("[clones] loaded %zu clones from %s\n", g_clones.size(), path.string().c_str());
 }
+void setActiveToolLocked(int tool) // FEAT-T113
+{
+    if (tool < 0 || tool > 5)
+        tool = 0;
+    g_rdActiveTool.store(tool, std::memory_order_relaxed);
+    g_brush.active = (tool == 2);
+    g_grassBrush.active = (tool == 3);
+    if (tool != 4 && g_beamDraft.active)
+        g_beamDraft = RdBeamDraft{};
+}
+
 } // namespace
+
+int ps2xToolGet() // FEAT-T113
+{
+    return g_rdActiveTool.load(std::memory_order_relaxed);
+}
+
+void ps2xToolSet(int tool) // FEAT-T113
+{
+    if (tool < 0 || tool > 5)
+        tool = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_lampsMutex);
+        setActiveToolLocked(tool);
+    }
+#if defined(PS2X_HAS_SDL3)
+    ps2xEmitPickSet(tool == 5);
+#endif
+}
 
 void ps2xLampsTick(const std::string &stageName)
 {
@@ -1034,62 +1068,70 @@ bool ps2xBeamDraftActive() // FEAT-BEAMDRAFT
 
 void ps2xBeamDraftStartFromCamera(const float pos[3], const float fwd[3]) // FEAT-BEAMDRAFT
 {
-    std::lock_guard<std::mutex> lock(g_lampsMutex);
-    g_brush.active = false;
-    g_grassBrush.active = false;
-    g_areaMode = false;
+    {
+        std::lock_guard<std::mutex> lock(g_lampsMutex);
+        g_areaMode = false;
+        setActiveToolLocked(4);
 
-    RdBeamDraft d;
-    d.active = true;
-    d.editIndex = -1;
-    d.source[0] = pos[0];
-    d.source[1] = pos[1];
-    d.source[2] = pos[2];
-    const float dl = std::sqrt(fwd[0] * fwd[0] + fwd[1] * fwd[1] + fwd[2] * fwd[2]);
-    const float fx = (dl > 1e-6f) ? (fwd[0] / dl) : 0.0f;
-    const float fy = (dl > 1e-6f) ? (fwd[1] / dl) : 0.0f;
-    const float fz = (dl > 1e-6f) ? (fwd[2] / dl) : 1.0f;
-    d.target[0] = pos[0] + fx * 600.0f;
-    d.target[1] = pos[1] + fy * 600.0f;
-    d.target[2] = pos[2] + fz * 600.0f;
-    d.selectedHandle = 1;
-    d.stopAtTarget = true;
-    d.length = 600.0f;
-    d.pendingInitHit = true;
-    g_beamDraft = d;
+        RdBeamDraft d;
+        d.active = true;
+        d.editIndex = -1;
+        d.source[0] = pos[0];
+        d.source[1] = pos[1];
+        d.source[2] = pos[2];
+        const float dl = std::sqrt(fwd[0] * fwd[0] + fwd[1] * fwd[1] + fwd[2] * fwd[2]);
+        const float fx = (dl > 1e-6f) ? (fwd[0] / dl) : 0.0f;
+        const float fy = (dl > 1e-6f) ? (fwd[1] / dl) : 0.0f;
+        const float fz = (dl > 1e-6f) ? (fwd[2] / dl) : 1.0f;
+        d.target[0] = pos[0] + fx * 600.0f;
+        d.target[1] = pos[1] + fy * 600.0f;
+        d.target[2] = pos[2] + fz * 600.0f;
+        d.selectedHandle = 1;
+        d.stopAtTarget = true;
+        d.length = 600.0f;
+        d.pendingInitHit = true;
+        g_beamDraft = d;
+    }
+#if defined(PS2X_HAS_SDL3)
+    ps2xEmitPickSet(false);
+#endif
 }
 
 bool ps2xBeamDraftStartEdit(int index) // FEAT-BEAMDRAFT
 {
-    std::lock_guard<std::mutex> lock(g_lampsMutex);
-    if (index < 0 || index >= static_cast<int>(g_beams.size()))
-        return false;
-    g_brush.active = false;
-    g_grassBrush.active = false;
-    g_areaMode = false;
+    {
+        std::lock_guard<std::mutex> lock(g_lampsMutex);
+        if (index < 0 || index >= static_cast<int>(g_beams.size()))
+            return false;
+        g_areaMode = false;
+        setActiveToolLocked(4);
 
-    const RdBeam &b = g_beams[index];
-    RdBeamDraft d;
-    d.active = true;
-    d.editIndex = index;
-    d.source[0] = b.pos[0];
-    d.source[1] = b.pos[1];
-    d.source[2] = b.pos[2];
-    d.target[0] = b.pos[0] + b.dir[0] * b.length;
-    d.target[1] = b.pos[1] + b.dir[1] * b.length;
-    d.target[2] = b.pos[2] + b.dir[2] * b.length;
-    d.selectedHandle = 1;
-    d.stopAtTarget = true;
-    d.length = b.length;
-    d.width = b.width;
-    d.spread = b.spread;
-    d.color[0] = b.color[0];
-    d.color[1] = b.color[1];
-    d.color[2] = b.color[2];
-    d.intensity = b.intensity;
-    d.fromSun = b.fromSun; // FEAT-BEAMSUN
-    d.pendingInitHit = !b.fromSun;
-    g_beamDraft = d;
+        const RdBeam &b = g_beams[index];
+        RdBeamDraft d;
+        d.active = true;
+        d.editIndex = index;
+        d.source[0] = b.pos[0];
+        d.source[1] = b.pos[1];
+        d.source[2] = b.pos[2];
+        d.target[0] = b.pos[0] + b.dir[0] * b.length;
+        d.target[1] = b.pos[1] + b.dir[1] * b.length;
+        d.target[2] = b.pos[2] + b.dir[2] * b.length;
+        d.selectedHandle = 1;
+        d.stopAtTarget = true;
+        d.length = b.length;
+        d.width = b.width;
+        d.spread = b.spread;
+        d.color[0] = b.color[0];
+        d.color[1] = b.color[1];
+        d.color[2] = b.color[2];
+        d.intensity = b.intensity;
+        d.fromSun = b.fromSun; // FEAT-BEAMSUN
+        d.pendingInitHit = !b.fromSun;
+        g_beamDraft = d;
+    }
+#if defined(PS2X_HAS_SDL3)
+    ps2xEmitPickSet(false);
+#endif
     return true;
 }
 
@@ -1156,6 +1198,8 @@ bool ps2xBeamDraftConfirm() // FEAT-BEAMDRAFT FEAT-BEAMSUN
     }
     const int editIdx = g_beamDraft.editIndex;
     g_beamDraft = RdBeamDraft{};
+    if (g_rdActiveTool.load(std::memory_order_relaxed) == 4)
+        setActiveToolLocked(0);
     if (editIdx >= 0 && editIdx < static_cast<int>(g_beams.size()))
     {
         if (!beamEqual(g_beams[editIdx], b))
@@ -1181,6 +1225,8 @@ void ps2xBeamDraftCancel() // FEAT-BEAMDRAFT
 {
     std::lock_guard<std::mutex> lock(g_lampsMutex);
     g_beamDraft = RdBeamDraft{};
+    if (g_rdActiveTool.load(std::memory_order_relaxed) == 4)
+        setActiveToolLocked(0);
 }
 
 bool ps2xBeamDraftSetFromSun(bool on) // FEAT-BEAMSUN
@@ -1226,10 +1272,13 @@ bool ps2xBeamDraftToggleFromSun() // FEAT-BEAMSUN
 
 void ps2xMistBrushToggle() // FEAT-MIST
 {
-    std::lock_guard<std::mutex> lock(g_lampsMutex);
-    g_brush.active = !g_brush.active;
-    if (g_brush.active)
-        g_grassBrush.active = false; // FEAT-GRASS
+    {
+        std::lock_guard<std::mutex> lock(g_lampsMutex);
+        setActiveToolLocked(g_brush.active ? 0 : 2);
+    }
+#if defined(PS2X_HAS_SDL3)
+    ps2xEmitPickSet(false);
+#endif
 }
 
 bool ps2xMistBrushActive() // FEAT-MIST
@@ -1240,10 +1289,24 @@ bool ps2xMistBrushActive() // FEAT-MIST
 
 void ps2xMistBrushSet(const RdMistBrush &b) // FEAT-MIST
 {
-    std::lock_guard<std::mutex> lock(g_lampsMutex);
-    g_brush = b;
-    if (g_brush.active)
-        g_grassBrush.active = false; // FEAT-GRASS
+    bool clearEmit = false;
+    {
+        std::lock_guard<std::mutex> lock(g_lampsMutex);
+        g_brush = b;
+        if (b.active)
+        {
+            setActiveToolLocked(2);
+            clearEmit = true;
+        }
+        else if (g_rdActiveTool.load(std::memory_order_relaxed) == 2)
+        {
+            setActiveToolLocked(0);
+        }
+    }
+#if defined(PS2X_HAS_SDL3)
+    if (clearEmit)
+        ps2xEmitPickSet(false);
+#endif
 }
 
 void ps2xMistBrushScaleRadius(float mul) // FEAT-MIST
@@ -1393,10 +1456,13 @@ bool ps2xLampsRedo() // FEAT-UNDO
 
 void ps2xGrassBrushToggle() // FEAT-GRASS
 {
-    std::lock_guard<std::mutex> lock(g_lampsMutex);
-    g_grassBrush.active = !g_grassBrush.active;
-    if (g_grassBrush.active)
-        g_brush.active = false;
+    {
+        std::lock_guard<std::mutex> lock(g_lampsMutex);
+        setActiveToolLocked(g_grassBrush.active ? 0 : 3);
+    }
+#if defined(PS2X_HAS_SDL3)
+    ps2xEmitPickSet(false);
+#endif
 }
 
 bool ps2xGrassBrushActive() // FEAT-GRASS
@@ -1407,10 +1473,24 @@ bool ps2xGrassBrushActive() // FEAT-GRASS
 
 void ps2xGrassBrushSet(const RdGrassBrush &b) // FEAT-GRASS
 {
-    std::lock_guard<std::mutex> lock(g_lampsMutex);
-    g_grassBrush = b;
-    if (g_grassBrush.active)
-        g_brush.active = false;
+    bool clearEmit = false;
+    {
+        std::lock_guard<std::mutex> lock(g_lampsMutex);
+        g_grassBrush = b;
+        if (b.active)
+        {
+            setActiveToolLocked(3);
+            clearEmit = true;
+        }
+        else if (g_rdActiveTool.load(std::memory_order_relaxed) == 3)
+        {
+            setActiveToolLocked(0);
+        }
+    }
+#if defined(PS2X_HAS_SDL3)
+    if (clearEmit)
+        ps2xEmitPickSet(false);
+#endif
 }
 
 void ps2xGrassBrushScaleRadius(float mul) // FEAT-GRASS FEAT-GRASS3

@@ -94,6 +94,8 @@ extern bool ps2xEmitPickGet(); // FEAT-T112
 extern void ps2xEmitPickSet(bool on); // FEAT-T112
 extern void ps2xEmitPickClick(float normX, float normY); // FEAT-T112
 extern std::string ps2xEmitPickLastText(); // FEAT-T112
+extern int ps2xToolGet(); // FEAT-T113
+extern void ps2xToolSet(int tool); // FEAT-T113
 
 namespace
 {
@@ -2263,6 +2265,60 @@ namespace
         ImGui::EndDisabled();
         ImGui::TextWrapped("Effects run in levels only; menus and the title are left as they are."); // FEAT-ENH4
 
+        { // FEAT-T113: explicit editor tool row
+            const int curTool = ::ps2xToolGet();
+            ImGui::TextUnformatted("Tool:");
+            struct ToolBtn { int id; const char *label; };
+            static constexpr ToolBtn kToolBtns[] = {
+                {0, "None (stop tool)"},
+                {1, "Lamps"},
+                {2, "Fog brush"},
+                {3, "Grass brush"},
+                {4, "Beam draft"},
+                {5, "Emitter pick"},
+            };
+            for (int ti = 0; ti < 6; ++ti)
+            {
+                ImGui::SameLine();
+                const bool active = (curTool == kToolBtns[ti].id);
+                if (active)
+                {
+                    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.24f, 0.54f, 0.88f, 1.0f));
+                    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.32f, 0.62f, 0.96f, 1.0f));
+                }
+                if (ImGui::SmallButton(kToolBtns[ti].label))
+                {
+                    if (kToolBtns[ti].id == 4)
+                    {
+                        if (curTool != 4)
+                        {
+                            const Ps2FreeCamInfo fcTool = ps2xFreeCamGetInfo();
+                            const RdLampSnapshot snapTool = ps2xLampsSnapshot();
+                            if (fcTool.active && !snapTool.beamDraft.active)
+                                ps2xBeamDraftStartFromCamera(fcTool.pos, fcTool.fwd);
+                            else
+                                ::ps2xToolSet(4);
+                        }
+                    }
+                    else
+                    {
+                        ::ps2xToolSet(kToolBtns[ti].id);
+                    }
+                }
+                if (active)
+                    ImGui::PopStyleColor(2);
+            }
+            static const char *const kToolHints[] = {
+                "Click: does nothing (neutral).",
+                "Click (free cam): place lamp or drag existing lamp.",
+                "Click (free cam): paint fog puffs (Ctrl+click erases).",
+                "Click (free cam): paint/sculpt grass (Ctrl+click erases).",
+                "Click/drag (free cam): place or move beam handle.",
+                "Click in game view: identify emitter draw.",
+            };
+            ImGui::TextDisabled("%s", kToolHints[std::clamp(::ps2xToolGet(), 0, 5)]);
+        }
+
         RdEnhanceSettings s = ps2xEnhanceSettings(); // taken after Save, which reloads
         bool changed = false;
         const auto slider = [&changed](const char *label, float &value, float lo, float hi)
@@ -2509,9 +2565,9 @@ namespace
 
         if (group("Emitter pick")) // FEAT-T112
         {
-            bool emitPick = ::ps2xEmitPickGet();
+            bool emitPick = (::ps2xToolGet() == 5); // FEAT-T113
             if (ImGui::Checkbox("Pick emitter on click##emitPickOn", &emitPick))
-                ::ps2xEmitPickSet(emitPick);
+                ::ps2xToolSet(emitPick ? 5 : 0);
             if (emitPick)
                 ImGui::TextDisabled("Left-click in game view to identify draw");
             const std::string lastEmit = ::ps2xEmitPickLastText();
@@ -2519,7 +2575,7 @@ namespace
                 ImGui::TextWrapped("%s", lastEmit.c_str());
         }
         ImGui::PopID();
-        if (::ps2xEmitPickGet()) // FEAT-T112
+        if (::ps2xToolGet() == 5 && ::ps2xEmitPickGet()) // FEAT-T112 FEAT-T113
         {
             const ImGuiIO &io = ImGui::GetIO();
             if (!io.WantCaptureMouse && io.DisplaySize.x > 1.0f && io.DisplaySize.y > 1.0f &&

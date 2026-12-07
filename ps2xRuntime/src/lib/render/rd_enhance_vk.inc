@@ -4941,7 +4941,8 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
         ps2xBeamDraftCancel();
         lampSnap.beamDraft.active = false;
     }
-    const bool hasDraft = freeCamOn && lampSnap.beamDraft.active; // FEAT-BEAMDRAFT
+    const int activeTool = ::ps2xToolGet(); // FEAT-T113
+    const bool hasDraft = freeCamOn && lampSnap.beamDraft.active && (activeTool == 4); // FEAT-BEAMDRAFT FEAT-T113
     const bool hasBeams = (lampSnap.showBeams && !lampSnap.beams.empty()) || hasDraft; // FEAT-BEAM FEAT-BEAMDRAFT
     const bool hasMist = settings.mist.on && !lampSnap.puffs.empty(); // FEAT-MIST
     const bool hasLamps = !lampSnap.lamps.empty() || hasBeams || hasMist || freeCamOn; // FEAT-LAMP FEAT-PICK FEAT-BEAM FEAT-MIST
@@ -5098,8 +5099,9 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
             float hitPt[3]{};
             float hitN[3] = {0.0f, 1.0f, 0.0f}; // FEAT-GRASS
             float placePt[3]{};
-            const bool brushOn = !hasDraft && lampSnap.brush.active; // FEAT-MIST FEAT-BEAMDRAFT
-            const bool grassBrushOn = !hasDraft && !brushOn && lampSnap.grassBrush.active; // FEAT-GRASS FEAT-BEAMDRAFT
+            const bool lampsToolOn = (activeTool == 1); // FEAT-T113
+            const bool brushOn = (activeTool == 2) && !hasDraft && lampSnap.brush.active; // FEAT-MIST FEAT-BEAMDRAFT FEAT-T113
+            const bool grassBrushOn = (activeTool == 3) && !hasDraft && !brushOn && lampSnap.grassBrush.active; // FEAT-GRASS FEAT-BEAMDRAFT FEAT-T113
             const bool erasing = (brushOn || grassBrushOn) && ps2xMistCtrlDown(); // FEAT-MIST FEAT-GRASS
             static float s_refY = 0.0f;   // FEAT-GRASS3
             static bool s_hasRefY = false; // FEAT-GRASS3
@@ -5181,7 +5183,7 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
                                     }
                                 }
                             }
-                            else if (!hasDraft)
+                            else if (lampsToolOn && !hasDraft) // FEAT-T113
                             {
                                 u.lampPreview[0] = placePt[0];
                                 u.lampPreview[1] = placePt[1];
@@ -5433,7 +5435,7 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
                 if (pressed || held)
                     enhPaintGlossDisk(hitPt[0], hitPt[2], gb.radius, gb.strength, gb.mode == 1);
             }
-            else
+            else if (lampsToolOn) // FEAT-T113
             {
                 s_hasLastPaint = false;
                 if (s_brushing) // FEAT-UNDO
@@ -5494,7 +5496,22 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
                     ps2xSafeLog("[lamp] pick move pos=%.1f,%.1f,%.1f\n", s_lastDragPos[0], s_lastDragPos[1], s_lastDragPos[2]);
                 s_hasLastDragPos = false;
             }
-            } // end !brushOn
+            } // end lampsToolOn
+            else // FEAT-T113: None or Emitter pick -> no FEAT-PICK click action
+            {
+                s_hasLastPaint = false;
+                s_hasLastDragPos = false;
+                if (s_brushing)
+                {
+                    s_brushing = false;
+                    ps2xLampsEndUndoGroup();
+                }
+                if (s_dragging)
+                {
+                    s_dragging = false;
+                    ps2xLampsEndUndoGroup();
+                }
+            }
         }
         else if (released)
         {

@@ -118,6 +118,7 @@ namespace probe_v3b
 } // PROBE-V3B
 
 float ps2xLevelHoldOverlayAlpha(); // FEAT-T104
+int ps2xToolGet(); // FEAT-T113
 
 namespace rdgfx_vk
 {
