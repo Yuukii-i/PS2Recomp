@@ -97,6 +97,30 @@ extern void ps2xEmitPickClick(float normX, float normY); // FEAT-T112
 extern std::string ps2xEmitPickLastText(); // FEAT-T112
 extern int ps2xToolGet(); // FEAT-T113
 extern void ps2xToolSet(int tool); // FEAT-T113
+extern std::string ps2xPadDevice();
+extern bool ps2xPadSetDevice(const std::string &device);
+#if defined(PS2X_HAS_SDL3)
+extern void ps2xSdlGetGamepads(std::vector<std::string> &outIds,
+                               std::vector<std::string> &outNames,
+                               std::vector<std::string> &outTypes,
+                               std::vector<uint8_t> &outActive,
+                               std::vector<uint8_t> &outHasInput);
+extern void ps2xSdlRefreshActivePad();
+#else
+inline void ps2xSdlGetGamepads(std::vector<std::string> &outIds,
+                               std::vector<std::string> &outNames,
+                               std::vector<std::string> &outTypes,
+                               std::vector<uint8_t> &outActive,
+                               std::vector<uint8_t> &outHasInput)
+{
+    outIds.clear();
+    outNames.clear();
+    outTypes.clear();
+    outActive.clear();
+    outHasInput.clear();
+}
+inline void ps2xSdlRefreshActivePad() {}
+#endif
 
 namespace
 {
@@ -3006,10 +3030,98 @@ namespace
         ImGui::TextDisabled("Aspect/cap/HUD apply to the new renderer; classic frames (intro, FMV) use a 4:3 box except 16:9/16:10/native.");
     }
 
+    static std::string padChoiceDisplayName(const std::string &choice)
+    {
+        const size_t p1 = choice.find('|');
+        if (p1 == std::string::npos)
+            return choice;
+        const size_t p2 = choice.find('|', p1 + 1);
+        if (p2 == std::string::npos)
+            return choice.substr(p1 + 1);
+        const std::string name = choice.substr(p1 + 1, p2 - p1 - 1);
+        return name.empty() ? choice : name;
+    }
+
     static void drawControllersTab()
     {
-        ImGui::TextUnformatted("Controller selection: coming next");
+        if (!ps2xSdlActive())
+        {
+            ImGui::TextUnformatted("Controller selection needs the SDL frontend (PS2X_FRONTEND=sdl)");
+            return;
+        }
+
+        const std::string choice = ps2xPadDevice();
+        const bool isAuto = choice.empty() || choice == "auto";
+        const bool isNone = choice == "none";
+
+        std::vector<std::string> ids, names, types;
+        std::vector<uint8_t> active, hasInput;
+        ps2xSdlGetGamepads(ids, names, types, active, hasInput);
+
+        auto selectChoice = [](const std::string &newChoice) {
+            ps2xPadSetDevice(newChoice);
+            ps2xSdlRefreshActivePad();
+        };
+
+        if (ImGui::RadioButton("Auto (follows the pad you last used)", isAuto))
+        {
+            selectChoice("auto");
+        }
+
+        bool chosenConnected = false;
+        for (size_t i = 0; i < ids.size(); ++i)
+        {
+            ImGui::PushID(static_cast<int>(i));
+            const bool selected = (!isAuto && !isNone && choice == ids[i]);
+            if (selected)
+                chosenConnected = true;
+
+            char label[256];
+            std::snprintf(label, sizeof(label), "%s (%s)##pad", names[i].c_str(), types[i].c_str());
+            if (ImGui::RadioButton(label, selected))
+            {
+                selectChoice(ids[i]);
+            }
+
+            if (active[i])
+            {
+                ImGui::SameLine();
+                ImGui::TextColored(ImVec4(0.25f, 0.90f, 0.35f, 1.0f), "[active]");
+            }
+
+            ImGui::SameLine();
+            const ImVec2 pos = ImGui::GetCursorScreenPos();
+            const float radius = 4.5f;
+            const float lineH = ImGui::GetTextLineHeight();
+            const ImVec2 center(pos.x + radius + 2.0f, pos.y + lineH * 0.5f);
+            const ImU32 dotColor = hasInput[i] ? IM_COL32(70, 235, 100, 255) : IM_COL32(110, 110, 110, 140);
+            ImGui::GetWindowDrawList()->AddCircleFilled(center, radius, dotColor);
+            ImGui::Dummy(ImVec2(radius * 2.0f + 4.0f, lineH));
+            ImGui::SameLine();
+            if (hasInput[i])
+                ImGui::TextUnformatted("input");
+            else
+                ImGui::TextDisabled("input");
+
+            ImGui::PopID();
+        }
+
+        if (!isAuto && !isNone && !chosenConnected)
+        {
+            const std::string missingName = padChoiceDisplayName(choice);
+            char label[256];
+            std::snprintf(label, sizeof(label), "%s (not connected)##pad_missing", missingName.c_str());
+            ImGui::RadioButton(label, true);
+        }
+
+        if (ImGui::RadioButton("None (keyboard only)", isNone))
+        {
+            selectChoice("none");
+        }
+
+        ImGui::TextUnformatted("The keyboard always works as well");
         ImGui::Separator();
+        ImGui::SeparatorText("What the game receives");
         drawPadTab();
     }
 

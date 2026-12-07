@@ -72,7 +72,11 @@ const char *kDefaultIni =
     "\n"
     "[debug]\n"
     "# background_window: 1 keeps the window behind others\n"
-    "background_window = 0\n";
+    "background_window = 0\n"
+    "\n"
+    "[input]\n"
+    "# pad_device: auto, none, or a specific gamepad id\n"
+    "pad_device = auto\n";
 } // namespace
 
 void ps2xLoadConfig()
@@ -241,6 +245,9 @@ void ps2xLoadConfig()
         setEnvDefault("PS2X_WEATHER_TYPE", wt);
     if (std::string wi = get("graphics.weather_intensity"); !wi.empty())
         setEnvDefault("PS2X_WEATHER_INTENSITY", wi);
+
+    if (std::string padDev = get("input.pad_device"); !padDev.empty())
+        setEnvDefault("PS2X_PAD_DEVICE", padDev);
 
     auto eff = [](const char *n) {
         const char *v = std::getenv(n);
@@ -969,4 +976,191 @@ bool ps2xGfxSaveIni(int renderScalePct, int vsyncMode, int fullscreen) // FIX-P1
     }
     std::cerr << "[cfg] ini saved" << std::endl;
     return true;
+}
+
+namespace
+{
+std::mutex s_padDeviceMutex;
+std::once_flag s_padDeviceOnce;
+std::string s_padDevice = "auto";
+
+std::string readIniKeyDirect(const char *sectionName, const char *keyName)
+{
+    std::ifstream in("ps2x.ini");
+    if (!in)
+        return {};
+    std::string line, sec;
+    const std::string targetSec = lower(sectionName);
+    const std::string targetKey = lower(keyName);
+    while (std::getline(in, line))
+    {
+        std::string t = trim(line);
+        if (t.empty() || t[0] == '#' || t[0] == ';')
+            continue;
+        if (t[0] == '[')
+        {
+            size_t e = t.find(']');
+            sec = lower(trim(t.substr(1, e == std::string::npos ? std::string::npos : e - 1)));
+            continue;
+        }
+        if (sec != targetSec)
+            continue;
+        size_t eq = t.find('=');
+        if (eq == std::string::npos)
+            continue;
+        if (lower(trim(t.substr(0, eq))) == targetKey)
+            return trim(t.substr(eq + 1));
+    }
+    return {};
+}
+
+bool writeIniKey(const char *sectionName, const char *keyName, const std::string &value)
+{
+    const std::string targetSec = lower(sectionName);
+    const std::string targetKey = lower(keyName);
+    std::vector<std::string> lines;
+    {
+        std::ifstream in("ps2x.ini");
+        if (in)
+        {
+            std::string l;
+            while (std::getline(in, l))
+            {
+                if (!l.empty() && l.back() == '\r')
+                    l.pop_back();
+                lines.push_back(l);
+            }
+        }
+    }
+
+    std::vector<std::string> outLines;
+    bool inSection = false;
+    bool sectionFound = false;
+    bool keyReplaced = false;
+
+    for (const std::string &origLine : lines)
+    {
+        std::string line = origLine;
+        std::string trimmed = trim(line);
+
+        if (!trimmed.empty() && trimmed[0] == '[')
+        {
+            size_t close = trimmed.find(']');
+            std::string sec = (close != std::string::npos) ? lower(trim(trimmed.substr(1, close - 1))) : "";
+            if (sec == targetSec)
+            {
+                inSection = true;
+                sectionFound = true;
+                outLines.push_back(line);
+                continue;
+            }
+            else if (inSection)
+            {
+                if (!keyReplaced)
+                {
+                    std::vector<std::string> trailingEmpty;
+                    while (!outLines.empty() && trim(outLines.back()).empty())
+                    {
+                        trailingEmpty.push_back(outLines.back());
+                        outLines.pop_back();
+                    }
+                    outLines.push_back(std::string(keyName) + " = " + value);
+                    keyReplaced = true;
+                    while (!trailingEmpty.empty())
+                    {
+                        outLines.push_back(trailingEmpty.back());
+                        trailingEmpty.pop_back();
+                    }
+                }
+                inSection = false;
+                outLines.push_back(line);
+                continue;
+            }
+        }
+
+        if (inSection && !trimmed.empty() && trimmed[0] != '#' && trimmed[0] != ';')
+        {
+            size_t eq = trimmed.find('=');
+            if (eq != std::string::npos && lower(trim(trimmed.substr(0, eq))) == targetKey)
+            {
+                line = std::string(keyName) + " = " + value;
+                keyReplaced = true;
+            }
+        }
+
+        outLines.push_back(line);
+    }
+
+    if (inSection && !keyReplaced)
+    {
+        std::vector<std::string> trailingEmpty;
+        while (!outLines.empty() && trim(outLines.back()).empty())
+        {
+            trailingEmpty.push_back(outLines.back());
+            outLines.pop_back();
+        }
+        outLines.push_back(std::string(keyName) + " = " + value);
+        keyReplaced = true;
+        while (!trailingEmpty.empty())
+        {
+            outLines.push_back(trailingEmpty.back());
+            trailingEmpty.pop_back();
+        }
+    }
+    else if (!sectionFound)
+    {
+        if (!outLines.empty() && !outLines.back().empty())
+            outLines.push_back("");
+        outLines.push_back(std::string("[") + sectionName + "]");
+        outLines.push_back(std::string(keyName) + " = " + value);
+    }
+
+    std::ofstream out("ps2x.ini");
+    if (!out)
+        return false;
+    for (const auto &l : outLines)
+        out << l << "\n";
+    out.close();
+    return static_cast<bool>(out);
+}
+
+void ps2xPadDeviceInitLazy()
+{
+    std::call_once(s_padDeviceOnce, []() {
+        ps2xLoadConfig();
+        std::string val;
+        if (const char *env = std::getenv("PS2X_PAD_DEVICE"); env && env[0])
+        {
+            val = trim(env);
+        }
+        else
+        {
+            val = readIniKeyDirect("input", "pad_device");
+            if (val.empty())
+                val = readIniKeyDirect("graphics", "pad_device");
+        }
+        if (val.empty())
+            val = "auto";
+        std::lock_guard<std::mutex> lock(s_padDeviceMutex);
+        s_padDevice = val;
+    });
+}
+} // namespace
+
+std::string ps2xPadDevice()
+{
+    ps2xPadDeviceInitLazy();
+    std::lock_guard<std::mutex> lock(s_padDeviceMutex);
+    return s_padDevice;
+}
+
+bool ps2xPadSetDevice(const std::string &device)
+{
+    ps2xPadDeviceInitLazy();
+    const std::string clean = device.empty() ? std::string("auto") : device;
+    {
+        std::lock_guard<std::mutex> lock(s_padDeviceMutex);
+        s_padDevice = clean;
+    }
+    return writeIniKey("input", "pad_device", clean);
 }

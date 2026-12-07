@@ -34,6 +34,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -49,6 +50,13 @@ const uint8_t *ps2xSdlLastFrameRgba(uint32_t &w, uint32_t &h, uint32_t &strideBy
 void ps2xSdlSetTitle(const char *t);
 void ps2xSdlShutdown();
 bool ps2xSdlReadPad(uint16_t *btnsActiveLow, uint8_t *sticks);
+void ps2xSdlGetGamepads(std::vector<std::string> &outIds,
+                        std::vector<std::string> &outNames,
+                        std::vector<std::string> &outTypes,
+                        std::vector<uint8_t> &outActive,
+                        std::vector<uint8_t> &outHasInput);
+void ps2xSdlRefreshActivePad();
+extern std::string ps2xPadDevice();
 bool ps2xSdlAudioStart(void (*fill)(void *buffer, unsigned frames));
 void ps2xSdlAudioStop();
 bool ps2xSdlImGuiInit(); // FIX-DBG1C
@@ -108,8 +116,6 @@ namespace
         std::atomic<bool> rdPresenting{false}; // FIX-PICKMAP
 
         SDL_Window *window = nullptr;
-        SDL_Gamepad *gamepad = nullptr;
-        SDL_JoystickID gamepadId = 0;
         std::atomic<bool> keys[SDL_SCANCODE_COUNT]{}; // FIX-RDG4Q: read from game thread without tearing
         bool prevKeys[SDL_SCANCODE_COUNT]{}; // DBG1
 
@@ -184,8 +190,6 @@ namespace
             framebufferResized = false;
 
             window = nullptr;
-            gamepad = nullptr;
-            gamepadId = 0;
             for (auto &k : keys)
             {
                 k.store(false, std::memory_order_relaxed);
@@ -810,25 +814,261 @@ namespace
         return CreateSwapchain(err);
     }
 
-    void OpenFirstGamepad()
+    struct OpenGamepad
+    {
+        SDL_JoystickID instanceId = 0;
+        SDL_Gamepad *gamepad = nullptr;
+        std::string deviceId;
+        std::string name;
+        std::string typeName;
+        bool over50[SDL_GAMEPAD_AXIS_COUNT]{};
+        bool hasInput = false;
+    };
+
+    std::mutex g_padMutex;
+    std::vector<OpenGamepad> g_openGamepads;
+    SDL_JoystickID g_activeGamepadId = 0;
+    SDL_JoystickID g_lastUsedGamepadId = 0;
+    bool g_padLogInit = false;
+    SDL_JoystickID g_lastLoggedActiveId = 0;
+    std::string g_lastLoggedActiveName;
+
+    const char *GamepadTypeName(SDL_GamepadType type)
+    {
+        switch (type)
+        {
+        case SDL_GAMEPAD_TYPE_STANDARD:
+            return "Standard";
+        case SDL_GAMEPAD_TYPE_XBOX360:
+            return "Xbox 360";
+        case SDL_GAMEPAD_TYPE_XBOXONE:
+            return "Xbox One";
+        case SDL_GAMEPAD_TYPE_PS3:
+            return "PS3";
+        case SDL_GAMEPAD_TYPE_PS4:
+            return "PS4";
+        case SDL_GAMEPAD_TYPE_PS5:
+            return "PS5";
+        case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO:
+            return "Switch Pro";
+        case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT:
+            return "Switch Joy-Con (L)";
+        case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT:
+            return "Switch Joy-Con (R)";
+        case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR:
+            return "Switch Joy-Con Pair";
+        default:
+            return "Unknown";
+        }
+    }
+
+    std::string SanitizePadField(const char *s)
+    {
+        if (!s)
+            return {};
+        std::string out(s);
+        for (char &c : out)
+        {
+            if (c == '|' || c == '\r' || c == '\n')
+                c = '_';
+        }
+        return out;
+    }
+
+    std::string BuildGamepadDeviceId(SDL_JoystickID id, SDL_Gamepad *gp, const char *name)
+    {
+        const SDL_GUID guid = SDL_GetGamepadGUIDForID(id);
+        char guidBuf[64]{};
+        SDL_GUIDToString(guid, guidBuf, sizeof(guidBuf));
+        const char *serial = SDL_GetGamepadSerial(gp);
+        const char *path = SDL_GetGamepadPath(gp);
+        const char *unique = (serial && serial[0]) ? serial : ((path && path[0]) ? path : "");
+        return std::string(guidBuf) + "|" + SanitizePadField(name) + "|" + SanitizePadField(unique);
+    }
+
+    bool IsGamepadAxisOver50(SDL_GamepadAxis axis, Sint16 raw)
+    {
+        switch (axis)
+        {
+        case SDL_GAMEPAD_AXIS_LEFT_TRIGGER:
+        case SDL_GAMEPAD_AXIS_RIGHT_TRIGGER:
+            return raw > 16383;
+        case SDL_GAMEPAD_AXIS_LEFTX:
+        case SDL_GAMEPAD_AXIS_LEFTY:
+        case SDL_GAMEPAD_AXIS_RIGHTX:
+        case SDL_GAMEPAD_AXIS_RIGHTY:
+            return std::abs(static_cast<int>(raw)) > 16384;
+        default:
+            return false;
+        }
+    }
+
+    bool IsGamepadAxisBelow40(SDL_GamepadAxis axis, Sint16 raw)
+    {
+        switch (axis)
+        {
+        case SDL_GAMEPAD_AXIS_LEFT_TRIGGER:
+        case SDL_GAMEPAD_AXIS_RIGHT_TRIGGER:
+            return raw < 13107;
+        case SDL_GAMEPAD_AXIS_LEFTX:
+        case SDL_GAMEPAD_AXIS_LEFTY:
+        case SDL_GAMEPAD_AXIS_RIGHTX:
+        case SDL_GAMEPAD_AXIS_RIGHTY:
+            return std::abs(static_cast<int>(raw)) < 13107;
+        default:
+            return true;
+        }
+    }
+
+    void RefreshGamepadInputStateLocked(OpenGamepad &pad)
+    {
+        bool active = false;
+        for (int b = 0; b < SDL_GAMEPAD_BUTTON_COUNT; ++b)
+        {
+            if (SDL_GetGamepadButton(pad.gamepad, static_cast<SDL_GamepadButton>(b)))
+            {
+                active = true;
+                break;
+            }
+        }
+        if (!active)
+        {
+            const Sint16 lx = SDL_GetGamepadAxis(pad.gamepad, SDL_GAMEPAD_AXIS_LEFTX);
+            const Sint16 ly = SDL_GetGamepadAxis(pad.gamepad, SDL_GAMEPAD_AXIS_LEFTY);
+            const Sint16 rx = SDL_GetGamepadAxis(pad.gamepad, SDL_GAMEPAD_AXIS_RIGHTX);
+            const Sint16 ry = SDL_GetGamepadAxis(pad.gamepad, SDL_GAMEPAD_AXIS_RIGHTY);
+            const Sint16 lt = SDL_GetGamepadAxis(pad.gamepad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER);
+            const Sint16 rt = SDL_GetGamepadAxis(pad.gamepad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER);
+            if (std::abs(static_cast<int>(lx)) > 4915 ||
+                std::abs(static_cast<int>(ly)) > 4915 ||
+                std::abs(static_cast<int>(rx)) > 4915 ||
+                std::abs(static_cast<int>(ry)) > 4915 ||
+                lt > 4915 ||
+                rt > 4915)
+            {
+                active = true;
+            }
+        }
+        pad.hasInput = active;
+    }
+
+    void UpdateActivePadLocked()
+    {
+        const std::string choice = ps2xPadDevice();
+        SDL_JoystickID nextActiveId = 0;
+        std::string nextActiveName = "none";
+
+        if (choice != "none")
+        {
+            if (!choice.empty() && choice != "auto")
+            {
+                for (const OpenGamepad &pad : g_openGamepads)
+                {
+                    if (pad.deviceId == choice)
+                    {
+                        nextActiveId = pad.instanceId;
+                        nextActiveName = pad.name;
+                        break;
+                    }
+                }
+            }
+            if (nextActiveId == 0)
+            {
+                if (g_lastUsedGamepadId != 0)
+                {
+                    bool foundLast = false;
+                    for (const OpenGamepad &pad : g_openGamepads)
+                    {
+                        if (pad.instanceId == g_lastUsedGamepadId)
+                        {
+                            nextActiveId = pad.instanceId;
+                            nextActiveName = pad.name;
+                            foundLast = true;
+                            break;
+                        }
+                    }
+                    if (!foundLast)
+                        g_lastUsedGamepadId = 0;
+                }
+                if (nextActiveId == 0 && !g_openGamepads.empty())
+                {
+                    nextActiveId = g_openGamepads[0].instanceId;
+                    nextActiveName = g_openGamepads[0].name;
+                }
+            }
+        }
+
+        g_activeGamepadId = nextActiveId;
+        if (!g_padLogInit || nextActiveId != g_lastLoggedActiveId || nextActiveName != g_lastLoggedActiveName)
+        {
+            g_padLogInit = true;
+            g_lastLoggedActiveId = nextActiveId;
+            g_lastLoggedActiveName = nextActiveName;
+            ps2xSafeLog("[pad] active=%s choice=%s\n",
+                        nextActiveName.c_str(),
+                        choice.empty() ? "auto" : choice.c_str());
+        }
+    }
+
+    void OpenGamepadByIdLocked(SDL_JoystickID id)
+    {
+        for (const OpenGamepad &existing : g_openGamepads)
+        {
+            if (existing.instanceId == id)
+                return;
+        }
+        SDL_Gamepad *gp = SDL_OpenGamepad(id);
+        if (!gp)
+            return;
+
+        OpenGamepad pad;
+        pad.instanceId = id;
+        pad.gamepad = gp;
+        const char *rawName = SDL_GetGamepadName(gp);
+        pad.name = (rawName && rawName[0]) ? rawName : "Unknown Gamepad";
+        pad.typeName = GamepadTypeName(SDL_GetGamepadType(gp));
+        pad.deviceId = BuildGamepadDeviceId(id, gp, pad.name.c_str());
+        for (int a = 0; a < SDL_GAMEPAD_AXIS_COUNT; ++a)
+        {
+            const SDL_GamepadAxis axis = static_cast<SDL_GamepadAxis>(a);
+            pad.over50[a] = IsGamepadAxisOver50(axis, SDL_GetGamepadAxis(gp, axis));
+        }
+        RefreshGamepadInputStateLocked(pad);
+        std::printf("[sdl] pad %s (%s)\n", pad.name.c_str(), pad.typeName.c_str());
+        g_openGamepads.push_back(std::move(pad));
+    }
+
+    void OpenAllGamepads()
     {
         int count = 0;
         SDL_JoystickID *ids = SDL_GetGamepads(&count);
-        if (!ids)
         {
-            return;
-        }
-        if (count > 0 && !g_sdl.gamepad)
-        {
-            g_sdl.gamepad = SDL_OpenGamepad(ids[0]);
-            if (g_sdl.gamepad)
+            std::lock_guard<std::mutex> lock(g_padMutex);
+            if (ids)
             {
-                g_sdl.gamepadId = ids[0];
-                const char *name = SDL_GetGamepadName(g_sdl.gamepad);
-                std::printf("[sdl] pad %s\n", name ? name : "unknown");
+                for (int i = 0; i < count; ++i)
+                    OpenGamepadByIdLocked(ids[i]);
             }
+            UpdateActivePadLocked();
         }
-        SDL_free(ids);
+        if (ids)
+            SDL_free(ids);
+    }
+
+    void CloseAllGamepads()
+    {
+        std::lock_guard<std::mutex> lock(g_padMutex);
+        for (OpenGamepad &pad : g_openGamepads)
+        {
+            if (pad.gamepad)
+                SDL_CloseGamepad(pad.gamepad);
+        }
+        g_openGamepads.clear();
+        g_activeGamepadId = 0;
+        g_lastUsedGamepadId = 0;
+        g_padLogInit = false;
+        g_lastLoggedActiveId = 0;
+        g_lastLoggedActiveName.clear();
     }
 
     // PROBE-RDG3B
@@ -1511,7 +1751,7 @@ bool ps2xSdlInit(const char *title, int w, int h)
         return false;
     }
 
-    OpenFirstGamepad();
+    OpenAllGamepads();
 
     if (const char *shotEnv = std::getenv("PS2X_SDL_SHOT"))
     {
@@ -1887,28 +2127,80 @@ namespace // FIX-RDG4Q
                 }
                 break;
             case SDL_EVENT_GAMEPAD_ADDED:
-                if (!g_sdl.gamepad)
                 {
-                    g_sdl.gamepad = SDL_OpenGamepad(ev.gdevice.which);
-                    if (g_sdl.gamepad)
-                    {
-                        g_sdl.gamepadId = ev.gdevice.which;
-                        const char *name = SDL_GetGamepadName(g_sdl.gamepad);
-                        std::printf("[sdl] pad %s\n", name ? name : "unknown");
-                    }
+                    std::lock_guard<std::mutex> lock(g_padMutex);
+                    OpenGamepadByIdLocked(ev.gdevice.which);
+                    UpdateActivePadLocked();
                 }
                 break;
             case SDL_EVENT_GAMEPAD_REMOVED:
-                if (g_sdl.gamepad && ev.gdevice.which == g_sdl.gamepadId)
                 {
-                    SDL_CloseGamepad(g_sdl.gamepad);
-                    g_sdl.gamepad = nullptr;
-                    g_sdl.gamepadId = 0;
-                    OpenFirstGamepad();
+                    std::lock_guard<std::mutex> lock(g_padMutex);
+                    for (size_t i = 0; i < g_openGamepads.size(); ++i)
+                    {
+                        if (g_openGamepads[i].instanceId == ev.gdevice.which)
+                        {
+                            if (g_openGamepads[i].gamepad)
+                                SDL_CloseGamepad(g_openGamepads[i].gamepad);
+                            g_openGamepads.erase(g_openGamepads.begin() + static_cast<std::ptrdiff_t>(i));
+                            break;
+                        }
+                    }
+                    if (g_lastUsedGamepadId == ev.gdevice.which)
+                        g_lastUsedGamepadId = 0;
+                    UpdateActivePadLocked();
+                }
+                break;
+            case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+                {
+                    std::lock_guard<std::mutex> lock(g_padMutex);
+                    for (const OpenGamepad &pad : g_openGamepads)
+                    {
+                        if (pad.instanceId == ev.gbutton.which)
+                        {
+                            g_lastUsedGamepadId = ev.gbutton.which;
+                            UpdateActivePadLocked();
+                            break;
+                        }
+                    }
+                }
+                break;
+            case SDL_EVENT_GAMEPAD_AXIS_MOTION:
+                {
+                    std::lock_guard<std::mutex> lock(g_padMutex);
+                    const int axisIdx = static_cast<int>(ev.gaxis.axis);
+                    if (axisIdx >= 0 && axisIdx < SDL_GAMEPAD_AXIS_COUNT)
+                    {
+                        const SDL_GamepadAxis axis = static_cast<SDL_GamepadAxis>(axisIdx);
+                        for (OpenGamepad &pad : g_openGamepads)
+                        {
+                            if (pad.instanceId == ev.gaxis.which)
+                            {
+                                if (!pad.over50[axisIdx] && IsGamepadAxisOver50(axis, ev.gaxis.value))
+                                {
+                                    pad.over50[axisIdx] = true;
+                                    g_lastUsedGamepadId = ev.gaxis.which;
+                                    UpdateActivePadLocked();
+                                }
+                                else if (pad.over50[axisIdx] && IsGamepadAxisBelow40(axis, ev.gaxis.value))
+                                {
+                                    pad.over50[axisIdx] = false;
+                                }
+                                break;
+                            }
+                        }
+                    }
                 }
                 break;
             default:
                 break;
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lock(g_padMutex);
+            for (OpenGamepad &pad : g_openGamepads)
+            {
+                RefreshGamepadInputStateLocked(pad);
             }
         }
         g_sdlLastPoll = std::chrono::steady_clock::now();
@@ -2440,12 +2732,7 @@ void ps2xSdlShutdown()
         g_sdl.instance = VK_NULL_HANDLE;
     }
 
-    if (g_sdl.gamepad)
-    {
-        SDL_CloseGamepad(g_sdl.gamepad);
-        g_sdl.gamepad = nullptr;
-        g_sdl.gamepadId = 0;
-    }
+    CloseAllGamepads();
 
     if (g_sdl.window)
     {
@@ -2485,60 +2772,75 @@ bool ps2xSdlReadPad(uint16_t *btnsActiveLow, uint8_t *sticks)
     auto clearBit = [&btns](uint16_t mask)
     { btns &= ~mask; };
 
-    if (g_sdl.gamepad)
     {
-        if (SDL_GetGamepadButton(g_sdl.gamepad, SDL_GAMEPAD_BUTTON_DPAD_UP))
-            clearBit(PAD_UP);
-        if (SDL_GetGamepadButton(g_sdl.gamepad, SDL_GAMEPAD_BUTTON_DPAD_DOWN))
-            clearBit(PAD_DOWN);
-        if (SDL_GetGamepadButton(g_sdl.gamepad, SDL_GAMEPAD_BUTTON_DPAD_LEFT))
-            clearBit(PAD_LEFT);
-        if (SDL_GetGamepadButton(g_sdl.gamepad, SDL_GAMEPAD_BUTTON_DPAD_RIGHT))
-            clearBit(PAD_RIGHT);
-        if (SDL_GetGamepadButton(g_sdl.gamepad, SDL_GAMEPAD_BUTTON_SOUTH))
-            clearBit(PAD_CROSS);
-        if (SDL_GetGamepadButton(g_sdl.gamepad, SDL_GAMEPAD_BUTTON_EAST))
-            clearBit(PAD_CIRCLE);
-        if (SDL_GetGamepadButton(g_sdl.gamepad, SDL_GAMEPAD_BUTTON_WEST))
-            clearBit(PAD_SQUARE);
-        if (SDL_GetGamepadButton(g_sdl.gamepad, SDL_GAMEPAD_BUTTON_NORTH))
-            clearBit(PAD_TRIANGLE);
-        if (SDL_GetGamepadButton(g_sdl.gamepad, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER))
-            clearBit(PAD_L1);
-        if (SDL_GetGamepadButton(g_sdl.gamepad, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER))
-            clearBit(PAD_R1);
-        if (SDL_GetGamepadAxis(g_sdl.gamepad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 16383)
-            clearBit(PAD_L2);
-        if (SDL_GetGamepadAxis(g_sdl.gamepad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 16383)
-            clearBit(PAD_R2);
-        if (SDL_GetGamepadButton(g_sdl.gamepad, SDL_GAMEPAD_BUTTON_START))
-            clearBit(PAD_START);
-        if (SDL_GetGamepadButton(g_sdl.gamepad, SDL_GAMEPAD_BUTTON_BACK))
-            clearBit(PAD_SELECT);
-        if (SDL_GetGamepadButton(g_sdl.gamepad, SDL_GAMEPAD_BUTTON_LEFT_STICK))
-            clearBit(PAD_L3);
-        if (SDL_GetGamepadButton(g_sdl.gamepad, SDL_GAMEPAD_BUTTON_RIGHT_STICK))
-            clearBit(PAD_R3);
-
-        auto normAxis = [](Sint16 raw) -> float
+        std::lock_guard<std::mutex> lock(g_padMutex);
+        SDL_Gamepad *activeGp = nullptr;
+        if (g_activeGamepadId != 0)
         {
-            float f = static_cast<float>(raw) / 32767.0f;
-            return std::clamp(f, -1.0f, 1.0f);
-        };
-        auto stick = [](float v) -> uint8_t
+            for (const OpenGamepad &pad : g_openGamepads)
+            {
+                if (pad.instanceId == g_activeGamepadId)
+                {
+                    activeGp = pad.gamepad;
+                    break;
+                }
+            }
+        }
+        if (activeGp)
         {
-            constexpr float kDead = 0.15f;
-            if (v > -kDead && v < kDead)
-                return 128;
-            const float s = (v > 0.0f ? v - kDead : v + kDead) / (1.0f - kDead);
-            const float o = 128.0f + s * 127.0f;
-            return static_cast<uint8_t>(o < 0.0f ? 0.0f : (o > 255.0f ? 255.0f : o));
-        };
+            if (SDL_GetGamepadButton(activeGp, SDL_GAMEPAD_BUTTON_DPAD_UP))
+                clearBit(PAD_UP);
+            if (SDL_GetGamepadButton(activeGp, SDL_GAMEPAD_BUTTON_DPAD_DOWN))
+                clearBit(PAD_DOWN);
+            if (SDL_GetGamepadButton(activeGp, SDL_GAMEPAD_BUTTON_DPAD_LEFT))
+                clearBit(PAD_LEFT);
+            if (SDL_GetGamepadButton(activeGp, SDL_GAMEPAD_BUTTON_DPAD_RIGHT))
+                clearBit(PAD_RIGHT);
+            if (SDL_GetGamepadButton(activeGp, SDL_GAMEPAD_BUTTON_SOUTH))
+                clearBit(PAD_CROSS);
+            if (SDL_GetGamepadButton(activeGp, SDL_GAMEPAD_BUTTON_EAST))
+                clearBit(PAD_CIRCLE);
+            if (SDL_GetGamepadButton(activeGp, SDL_GAMEPAD_BUTTON_WEST))
+                clearBit(PAD_SQUARE);
+            if (SDL_GetGamepadButton(activeGp, SDL_GAMEPAD_BUTTON_NORTH))
+                clearBit(PAD_TRIANGLE);
+            if (SDL_GetGamepadButton(activeGp, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER))
+                clearBit(PAD_L1);
+            if (SDL_GetGamepadButton(activeGp, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER))
+                clearBit(PAD_R1);
+            if (SDL_GetGamepadAxis(activeGp, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 16383)
+                clearBit(PAD_L2);
+            if (SDL_GetGamepadAxis(activeGp, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 16383)
+                clearBit(PAD_R2);
+            if (SDL_GetGamepadButton(activeGp, SDL_GAMEPAD_BUTTON_START))
+                clearBit(PAD_START);
+            if (SDL_GetGamepadButton(activeGp, SDL_GAMEPAD_BUTTON_BACK))
+                clearBit(PAD_SELECT);
+            if (SDL_GetGamepadButton(activeGp, SDL_GAMEPAD_BUTTON_LEFT_STICK))
+                clearBit(PAD_L3);
+            if (SDL_GetGamepadButton(activeGp, SDL_GAMEPAD_BUTTON_RIGHT_STICK))
+                clearBit(PAD_R3);
 
-        localSticks[0] = stick(normAxis(SDL_GetGamepadAxis(g_sdl.gamepad, SDL_GAMEPAD_AXIS_RIGHTX)));
-        localSticks[1] = stick(normAxis(SDL_GetGamepadAxis(g_sdl.gamepad, SDL_GAMEPAD_AXIS_RIGHTY)));
-        localSticks[2] = stick(normAxis(SDL_GetGamepadAxis(g_sdl.gamepad, SDL_GAMEPAD_AXIS_LEFTX)));
-        localSticks[3] = stick(normAxis(SDL_GetGamepadAxis(g_sdl.gamepad, SDL_GAMEPAD_AXIS_LEFTY)));
+            auto normAxis = [](Sint16 raw) -> float
+            {
+                float f = static_cast<float>(raw) / 32767.0f;
+                return std::clamp(f, -1.0f, 1.0f);
+            };
+            auto stick = [](float v) -> uint8_t
+            {
+                constexpr float kDead = 0.15f;
+                if (v > -kDead && v < kDead)
+                    return 128;
+                const float s = (v > 0.0f ? v - kDead : v + kDead) / (1.0f - kDead);
+                const float o = 128.0f + s * 127.0f;
+                return static_cast<uint8_t>(o < 0.0f ? 0.0f : (o > 255.0f ? 255.0f : o));
+            };
+
+            localSticks[0] = stick(normAxis(SDL_GetGamepadAxis(activeGp, SDL_GAMEPAD_AXIS_RIGHTX)));
+            localSticks[1] = stick(normAxis(SDL_GetGamepadAxis(activeGp, SDL_GAMEPAD_AXIS_RIGHTY)));
+            localSticks[2] = stick(normAxis(SDL_GetGamepadAxis(activeGp, SDL_GAMEPAD_AXIS_LEFTX)));
+            localSticks[3] = stick(normAxis(SDL_GetGamepadAxis(activeGp, SDL_GAMEPAD_AXIS_LEFTY)));
+        }
     }
 
 #if defined(PS2X_HAS_IMGUI) // DBG1
@@ -2595,6 +2897,41 @@ bool ps2xSdlReadPad(uint16_t *btnsActiveLow, uint8_t *sticks)
     if (sticks)
         std::memcpy(sticks, localSticks, 4);
     return true;
+}
+
+void ps2xSdlGetGamepads(std::vector<std::string> &outIds,
+                        std::vector<std::string> &outNames,
+                        std::vector<std::string> &outTypes,
+                        std::vector<uint8_t> &outActive,
+                        std::vector<uint8_t> &outHasInput)
+{
+    outIds.clear();
+    outNames.clear();
+    outTypes.clear();
+    outActive.clear();
+    outHasInput.clear();
+
+    std::lock_guard<std::mutex> lock(g_padMutex);
+    outIds.reserve(g_openGamepads.size());
+    outNames.reserve(g_openGamepads.size());
+    outTypes.reserve(g_openGamepads.size());
+    outActive.reserve(g_openGamepads.size());
+    outHasInput.reserve(g_openGamepads.size());
+
+    for (const OpenGamepad &pad : g_openGamepads)
+    {
+        outIds.push_back(pad.deviceId);
+        outNames.push_back(pad.name);
+        outTypes.push_back(pad.typeName);
+        outActive.push_back(pad.instanceId == g_activeGamepadId ? 1u : 0u);
+        outHasInput.push_back(pad.hasInput ? 1u : 0u);
+    }
+}
+
+void ps2xSdlRefreshActivePad()
+{
+    std::lock_guard<std::mutex> lock(g_padMutex);
+    UpdateActivePadLocked();
 }
 
 bool ps2xSdlAudioStart(void (*fill)(void *buffer, unsigned frames))
