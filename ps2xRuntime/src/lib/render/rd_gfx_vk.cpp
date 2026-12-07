@@ -3,6 +3,7 @@
 #include "rd_gfx_vk.h"
 #include "rd_enhance.h" // FEAT-ENH1
 #include "rd_lamps.h" // FEAT-LAMP
+#include "rd_emitters.h" // FEAT-T115
 #include "rd_grass.h" // FEAT-GRASS
 #include "rd_bounce.h" // FEAT-BOUNCE
 #include "rd_scenery.h" // FEAT-SCN2
@@ -504,6 +505,9 @@ static std::mutex s_emitMutex; // FEAT-T112
 static float s_emitClickNormX = 0.0f; // FEAT-T112
 static float s_emitClickNormY = 0.0f; // FEAT-T112
 static std::string s_emitLastText; // FEAT-T112
+static RdEmitClickInfo s_emitClickInfo{}; // FEAT-T115
+static std::atomic<int> s_emitActiveCount{0}; // FEAT-T115
+static std::atomic<int> s_emitCandidateCount{0}; // FEAT-T115
 
 struct RdVkState
 {
@@ -716,6 +720,7 @@ struct RdVkState
     bool enhRecordSeeThrough = false; // FEAT-T60
     bool enhRecordAdditive = false; // FEAT-T111
     bool enhEmitPick = false; // FEAT-T112
+    bool enhEmitRuntime = false; // FEAT-T115
     int enhCutoutThresh = 0; // FEAT-T65
     std::vector<SeeThroughDraw> seeThroughDraws; // FEAT-T60
     std::vector<SeeThroughDraw> additiveDraws; // FEAT-T62
@@ -3024,10 +3029,11 @@ void beginFrame()
     s_vk.inRenderPass = false;
     s_vk.firstPassInFrame = true;
     s_vk.enhEmitPick = s_emitPickOn.load(std::memory_order_relaxed); // FEAT-T112
-    s_vk.enhTrack = ps2xEnhanceOn() || ps2xEnhanceFgInputsOn() || s_vk.enhEmitPick; // FEAT-ENH2 FEAT-ENH4 FEAT-FSR1 FEAT-T112
+    s_vk.enhEmitRuntime = ps2xEnhanceOn() && ps2xEmittersHasEnabled(); // FEAT-T115
+    s_vk.enhTrack = ps2xEnhanceOn() || ps2xEnhanceFgInputsOn() || s_vk.enhEmitPick || s_vk.enhEmitRuntime; // FEAT-ENH2 FEAT-ENH4 FEAT-FSR1 FEAT-T112 FEAT-T115
     s_vk.seeThroughDraws.clear(); // FEAT-T60
     s_vk.additiveDraws.clear(); // FEAT-T62
-    if (s_vk.enhEmitPick || !s_vk.emitDraws.empty()) // FEAT-T112
+    if (s_vk.enhEmitPick || s_vk.enhEmitRuntime || !s_vk.emitDraws.empty()) // FEAT-T112 FEAT-T115
         s_vk.emitDraws.clear();
     s_vk.stStatIncluded = 0;
     s_vk.stStatAdditive = 0;
@@ -4305,11 +4311,18 @@ static void recordSeeThroughDraw(bool indexed, uint32_t first, uint32_t count, u
     }
 }
 
-static void recordEmitDraw(bool indexed, uint32_t first, uint32_t count, VkIndexType idxType) // FEAT-T112
+static void recordEmitDraw(bool indexed, uint32_t first, uint32_t count, VkIndexType idxType) // FEAT-T112 FEAT-T115
 {
-    if (!s_vk.enhEmitPick || s_vk.pc.uMode2d != 0 ||
+    if ((!s_vk.enhEmitPick && !s_vk.enhEmitRuntime) || s_vk.pc.uMode2d != 0 ||
         ((s_vk.pipeKey.colorMask & 0x07u) == 0u && !s_vk.pipeKey.depthMask) ||
         !s_vk.lastVpValid || count < 3u)
+        return;
+
+    const bool isAdditive = s_vk.pipeKey.blendEnable &&
+                            (s_vk.pipeKey.eqRgb != rdgfx::BlendEq::Add || s_vk.pipeKey.dstRgb == rdgfx::BlendFactor::One);
+    const bool isScreenGeo = !s_vk.pipeKey.depthTest || s_vk.pipeKey.depthFunc == rdgfx::DepthFunc::Always ||
+                             !(s_vk.pc.uVpB[3] > 0.5f);
+    if (!s_vk.enhEmitPick && (!isAdditive || isScreenGeo || s_vk.pipeKey.depthMask || s_vk.pc.uTex == 0))
         return;
 
     RdVkState::EmitDrawRecord d{};
@@ -4334,10 +4347,8 @@ static void recordEmitDraw(bool indexed, uint32_t first, uint32_t count, VkIndex
     d.depthMask = s_vk.pipeKey.depthMask;
     d.depthFunc = s_vk.pipeKey.depthFunc;
     d.blendEnable = s_vk.pipeKey.blendEnable;
-    d.isAdditive = s_vk.pipeKey.blendEnable &&
-                   (s_vk.pipeKey.eqRgb != rdgfx::BlendEq::Add || s_vk.pipeKey.dstRgb == rdgfx::BlendFactor::One);
-    d.isScreenGeo = !s_vk.pipeKey.depthTest || s_vk.pipeKey.depthFunc == rdgfx::DepthFunc::Always ||
-                    !(s_vk.pc.uVpB[3] > 0.5f);
+    d.isAdditive = isAdditive;
+    d.isScreenGeo = isScreenGeo;
     s_vk.emitDraws.push_back(d);
 }
 
@@ -4362,7 +4373,7 @@ void drawArrays(rdgfx::PrimitiveTopology, int first, int count)
     const uint32_t firstInst = (fg6StateCacheEnabled() && !s_vk.curDrawCutoutOverride) ? (s_vk.curAtInvert != 0 ? 1u : 0u) : 0u; // FIX-FG8 FEAT-T65
     vkCmdDraw(s_vk.cmd, static_cast<uint32_t>(count), 1, static_cast<uint32_t>(first), firstInst); // FIX-FG8
     recordSeeThroughDraw(false, static_cast<uint32_t>(first), static_cast<uint32_t>(count), firstInst, VK_INDEX_TYPE_UINT16); // FEAT-T60 FEAT-T62 FEAT-T65
-    if (s_vk.enhEmitPick) // FEAT-T112
+    if (s_vk.enhEmitPick || s_vk.enhEmitRuntime) // FEAT-T112 FEAT-T115
         recordEmitDraw(false, static_cast<uint32_t>(first), static_cast<uint32_t>(count), VK_INDEX_TYPE_UINT16);
     if (s_vk.enhTrack) // FEAT-ENH2
         enhTrackDraw(count);
@@ -4414,7 +4425,7 @@ void drawIndexed(rdgfx::PrimitiveTopology, uint32_t first, uint32_t count, bool 
     const uint32_t firstInst = (fg6StateCacheEnabled() && !s_vk.curDrawCutoutOverride) ? (s_vk.curAtInvert != 0 ? 1u : 0u) : 0u; // FIX-FG8 FEAT-T65
     vkCmdDrawIndexed(s_vk.cmd, count, 1, first, 0, firstInst); // FIX-FG8
     recordSeeThroughDraw(true, first, count, firstInst, idxType); // FEAT-T60 FEAT-T62 FEAT-T65
-    if (s_vk.enhEmitPick) // FEAT-T112
+    if (s_vk.enhEmitPick || s_vk.enhEmitRuntime) // FEAT-T112 FEAT-T115
         recordEmitDraw(true, first, count, idxType);
     if (s_vk.enhTrack) // FEAT-ENH2
         enhTrackDraw(count);
@@ -5794,6 +5805,16 @@ std::string ps2xEmitPickLastText()
     std::lock_guard<std::mutex> lk(rdgfx_vk::s_emitMutex);
     return rdgfx_vk::s_emitLastText;
 }
+RdEmitClickInfo ps2xEmitPickLastClick() // FEAT-T115
+{
+    std::lock_guard<std::mutex> lk(rdgfx_vk::s_emitMutex);
+    return rdgfx_vk::s_emitClickInfo;
+}
+void ps2xEmitLightsStats(int &outActive, int &outCandidates) // FEAT-T115
+{
+    outActive = rdgfx_vk::s_emitActiveCount.load(std::memory_order_relaxed);
+    outCandidates = rdgfx_vk::s_emitCandidateCount.load(std::memory_order_relaxed);
+}
 
 #else
 void ps2xRdVkLogMemStats() {} // PROBE-T93
@@ -5805,4 +5826,6 @@ bool ps2xEmitPickGet() { return false; } // FEAT-T112
 void ps2xEmitPickSet(bool) {} // FEAT-T112
 void ps2xEmitPickClick(float, float) {} // FEAT-T112
 std::string ps2xEmitPickLastText() { return {}; } // FEAT-T112
+RdEmitClickInfo ps2xEmitPickLastClick() { return {}; } // FEAT-T115
+void ps2xEmitLightsStats(int &outActive, int &outCandidates) { outActive = 0; outCandidates = 0; } // FEAT-T115
 #endif // PS2X_HAS_SDL3

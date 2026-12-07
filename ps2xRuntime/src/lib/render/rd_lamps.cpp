@@ -1,6 +1,7 @@
 // FEAT-LAMP
 #include "rd_lamps.h"
 #include "rd_enhance.h" // FEAT-BEAMSUN
+#include "rd_emitters.h" // FEAT-T115
 
 #include <algorithm> // FEAT-COLOR
 #include <atomic> // FEAT-T113
@@ -31,6 +32,10 @@ int g_selectedClone = -1;                    // FEAT-T5
 bool g_clonesUnsaved = false;                // FEAT-T5
 bool g_clonesFileExists = false;             // FEAT-T5
 std::filesystem::file_time_type g_clonesFileMtime{}; // FEAT-T5
+std::vector<RdEmitterEntry> g_emitters;      // FEAT-T115
+bool g_emittersUnsaved = false;              // FEAT-T115
+std::atomic<bool> g_emittersLoaded{false};   // FEAT-T115
+std::atomic<bool> g_emittersHasEnabled{false}; // FEAT-T115
 std::vector<RdBeam> g_beams; // FEAT-BEAM
 int g_selectedBeam = -1;     // FEAT-BEAM
 bool g_showBeams = true;     // FEAT-BEAM
@@ -666,6 +671,74 @@ void ps2xToolSet(int tool) // FEAT-T113
 void ps2xLampsTick(const std::string &stageName)
 {
     std::lock_guard<std::mutex> lock(g_lampsMutex);
+    if (!g_emittersLoaded.load(std::memory_order_relaxed)) // FEAT-T115
+    {
+        const std::filesystem::path emittersPath = getLampsDir() / "emitters.ini";
+        std::error_code ecE;
+        if (std::filesystem::exists(emittersPath, ecE))
+        {
+            std::ifstream ef(emittersPath);
+            std::string line;
+            RdEmitterEntry cur;
+            bool inEntry = false;
+            auto flushEntry = [&]() {
+                if (!inEntry || cur.hash == 0ull)
+                    return;
+                if (cur.name.empty())
+                {
+                    char nb[32];
+                    std::snprintf(nb, sizeof(nb), "emitter_%04llx", static_cast<unsigned long long>(cur.hash & 0xFFFFull));
+                    cur.name = nb;
+                }
+                if (cur.tmpl.empty())
+                    cur.tmpl = "steady";
+                for (RdEmitterEntry &ex : g_emitters)
+                {
+                    if (ex.hash == cur.hash) { ex = cur; return; }
+                }
+                g_emitters.push_back(cur);
+            };
+            while (std::getline(ef, line))
+            {
+                const std::string t = trimStr(line);
+                if (t.empty() || t[0] == '#') continue;
+                if (t == "[emitter]")
+                {
+                    flushEntry();
+                    cur = RdEmitterEntry{};
+                    inEntry = true;
+                    continue;
+                }
+                if (!inEntry) continue;
+                const size_t eq = t.find('=');
+                if (eq == std::string::npos) continue;
+                const std::string key = trimStr(t.substr(0, eq));
+                const std::string val = trimStr(t.substr(eq + 1));
+                if (key == "hash") cur.hash = std::strtoull(val.c_str(), nullptr, 16);
+                else if (key == "name") cur.name = val;
+                else if (key == "color" || key == "colour")
+                {
+                    float r = 1.0f, g = 0.75f, b = 0.45f;
+                    if (std::sscanf(val.c_str(), "%f,%f,%f", &r, &g, &b) == 3)
+                    { cur.color[0] = r; cur.color[1] = g; cur.color[2] = b; }
+                }
+                else if (key == "intensity") cur.intensity = std::clamp(std::strtof(val.c_str(), nullptr), 0.0f, 16.0f);
+                else if (key == "radius") cur.radius = std::clamp(std::strtof(val.c_str(), nullptr), 10.0f, 5000.0f);
+                else if (key == "glow") cur.glow = std::clamp(std::strtof(val.c_str(), nullptr), 0.0f, 2.0f);
+                else if (key == "enabled") cur.enabled = (std::atoi(val.c_str()) != 0);
+                else if (key == "mergeDist" || key == "mergedist") cur.mergeDist = std::clamp(std::strtof(val.c_str(), nullptr), 0.0f, 1000.0f);
+                else if (key == "template") cur.tmpl = val.empty() ? "steady" : val;
+            }
+            flushEntry();
+            ps2xSafeLog("[emitters] loaded %zu entries from %s\n", g_emitters.size(), emittersPath.string().c_str());
+        }
+        bool anyEn = false;
+        for (const RdEmitterEntry &e : g_emitters)
+            if (e.enabled) { anyEn = true; break; }
+        g_emittersHasEnabled.store(anyEn, std::memory_order_relaxed);
+        g_emittersUnsaved = false;
+        g_emittersLoaded.store(true, std::memory_order_release);
+    }
     const std::filesystem::path path = stageName.empty() ? std::filesystem::path()
                                                          : (getLampsDir() / (stageName + ".lights.ini"));
     const std::filesystem::path clonesPath = stageName.empty() ? std::filesystem::path()
@@ -2160,4 +2233,138 @@ bool ps2xClonesSave() // FEAT-T5
     g_clonesFileMtime = g_clonesFileExists ? std::filesystem::last_write_time(path, ec) : std::filesystem::file_time_type{};
     ps2xSafeLog("[clones] saved %zu clones to %s\n", g_clones.size(), path.string().c_str());
     return true;
+}
+
+// FEAT-T115: Emitter table (shared across all areas)
+namespace
+{
+void refreshEmittersEnabledLocked()
+{
+    bool anyEn = false;
+    for (const RdEmitterEntry &e : g_emitters)
+        if (e.enabled) { anyEn = true; break; }
+    g_emittersHasEnabled.store(anyEn, std::memory_order_relaxed);
+}
+} // namespace
+
+std::vector<RdEmitterEntry> ps2xEmittersGet()
+{
+    if (!g_emittersLoaded.load(std::memory_order_acquire))
+        ps2xLampsTick(std::string());
+    std::lock_guard<std::mutex> lock(g_lampsMutex);
+    return g_emitters;
+}
+
+bool ps2xEmittersHasEnabled()
+{
+    if (!g_emittersLoaded.load(std::memory_order_acquire))
+        ps2xLampsTick(std::string());
+    return g_emittersHasEnabled.load(std::memory_order_relaxed);
+}
+
+bool ps2xEmittersFind(uint64_t hash, RdEmitterEntry &out)
+{
+    if (!g_emittersLoaded.load(std::memory_order_acquire))
+        ps2xLampsTick(std::string());
+    std::lock_guard<std::mutex> lock(g_lampsMutex);
+    for (const RdEmitterEntry &e : g_emitters)
+    {
+        if (e.hash == hash)
+        {
+            out = e;
+            return true;
+        }
+    }
+    return false;
+}
+
+int ps2xEmittersAdd(const RdEmitterEntry &entry)
+{
+    if (entry.hash == 0ull)
+        return -1;
+    if (!g_emittersLoaded.load(std::memory_order_acquire))
+        ps2xLampsTick(std::string());
+    std::lock_guard<std::mutex> lock(g_lampsMutex);
+    for (size_t i = 0; i < g_emitters.size(); ++i)
+    {
+        if (g_emitters[i].hash == entry.hash)
+            return static_cast<int>(i);
+    }
+    RdEmitterEntry e = entry;
+    if (e.name.empty())
+    {
+        char nb[32];
+        std::snprintf(nb, sizeof(nb), "emitter_%04llx", static_cast<unsigned long long>(e.hash & 0xFFFFull));
+        e.name = nb;
+    }
+    if (e.tmpl.empty())
+        e.tmpl = "steady";
+    g_emitters.push_back(std::move(e));
+    g_emittersUnsaved = true;
+    refreshEmittersEnabledLocked();
+    return static_cast<int>(g_emitters.size()) - 1;
+}
+
+bool ps2xEmittersUpdate(int index, const RdEmitterEntry &entry)
+{
+    std::lock_guard<std::mutex> lock(g_lampsMutex);
+    if (index < 0 || index >= static_cast<int>(g_emitters.size()))
+        return false;
+    RdEmitterEntry e = entry;
+    e.glow = std::clamp(e.glow, 0.0f, 2.0f);
+    e.intensity = std::max(e.intensity, 0.0f);
+    e.radius = std::max(e.radius, 10.0f);
+    e.mergeDist = std::max(e.mergeDist, 0.0f);
+    if (e.tmpl.empty())
+        e.tmpl = "steady";
+    g_emitters[static_cast<size_t>(index)] = std::move(e);
+    g_emittersUnsaved = true;
+    refreshEmittersEnabledLocked();
+    return true;
+}
+
+bool ps2xEmittersDelete(int index)
+{
+    std::lock_guard<std::mutex> lock(g_lampsMutex);
+    if (index < 0 || index >= static_cast<int>(g_emitters.size()))
+        return false;
+    g_emitters.erase(g_emitters.begin() + index);
+    g_emittersUnsaved = true;
+    refreshEmittersEnabledLocked();
+    return true;
+}
+
+bool ps2xEmittersSave()
+{
+    std::lock_guard<std::mutex> lock(g_lampsMutex);
+    const std::filesystem::path dir = getLampsDir();
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    const std::filesystem::path path = dir / "emitters.ini";
+    std::ofstream f(path, std::ios::trunc);
+    if (!f.is_open())
+        return false;
+    f << "# Emitter table (shared across all areas)\n";
+    for (const RdEmitterEntry &e : g_emitters)
+    {
+        char buf[256];
+        f << "[emitter]\n";
+        std::snprintf(buf, sizeof(buf), "hash=%016llx\n", static_cast<unsigned long long>(e.hash));
+        f << buf;
+        f << "name=" << e.name << "\n";
+        std::snprintf(buf, sizeof(buf), "color=%.3f,%.3f,%.3f\nintensity=%.3f\nradius=%.1f\nglow=%.3f\nenabled=%d\nmergeDist=%.1f\n",
+                      e.color[0], e.color[1], e.color[2], e.intensity, e.radius, e.glow, e.enabled ? 1 : 0, e.mergeDist);
+        f << buf;
+        f << "template=" << (e.tmpl.empty() ? "steady" : e.tmpl) << "\n";
+    }
+    f.flush();
+    g_emittersUnsaved = false;
+    ps2xSafeLog("[emitters] saved %zu entries to %s\n", g_emitters.size(), path.string().c_str());
+    return true;
+}
+
+bool ps2xEmittersUnsaved()
+{
+    std::lock_guard<std::mutex> lock(g_lampsMutex);
+    return g_emittersUnsaved;
 }

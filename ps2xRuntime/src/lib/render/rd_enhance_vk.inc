@@ -4914,6 +4914,211 @@ void enhApplyTodLayer(RdEnhanceSettings &s, EnhTodEval &out) // FEAT-T10 FEAT-T1
     s.grade.saturation *= lerp(a.satMul, b.satMul);
 }
 
+// FEAT-T112 FEAT-T115: shared 3D draw geometry / unprojection helpers
+inline float emitWrapGsCoord(float num, float vw, float prim)
+{
+    if (vw == 0.0f || !std::isfinite(prim))
+    {
+        if (num == 0.0f && vw == 0.0f)
+        {
+            prim = 0.0f;
+        }
+        else
+        {
+            uint32_t nu = 0u, wu = 0u;
+            std::memcpy(&nu, &num, 4);
+            std::memcpy(&wu, &vw, 4);
+            const bool signXor = ((nu ^ wu) & 0x80000000u) != 0u;
+            prim = signXor ? -3.4e38f : 3.4e38f;
+        }
+    }
+    const float v16 = prim * 16.0f;
+    if (v16 >= 2147483648.0f) return 4095.9375f;
+    if (v16 <= -2147483648.0f) return 0.0f;
+    return prim - 4096.0f * std::floor(prim / 4096.0f);
+}
+
+inline bool emitProjectVert(const uint8_t *vbBase, size_t vbSize, VkDeviceSize vbOff, uint32_t vIdx,
+                            const PushConstants &pc, const VkViewport &vp,
+                            float &outSx, float &outSy, float &outSz, float &outNdcX, float &outNdcY,
+                            uint8_t *outRgba = nullptr)
+{
+    const size_t vByteOff = static_cast<size_t>(vbOff) + static_cast<size_t>(vIdx) * 32u;
+    if (vByteOff + 20u > vbSize)
+        return false;
+    float pos[4]{};
+    std::memcpy(pos, vbBase + vByteOff, 16u);
+    if (outRgba)
+        std::memcpy(outRgba, vbBase + vByteOff + 16u, 4u);
+    float clipX = 0.0f, clipY = 0.0f, clipZ = 0.0f, clipW = pos[3];
+    if (pc.uVpB[3] > 0.5f)
+    {
+        const float numX = pos[0] * pc.uVpA[0] + clipW * pc.uVpA[2];
+        const float numY = pos[1] * pc.uVpA[1] + clipW * pc.uVpA[3];
+        const float primX = numX / clipW;
+        const float primY = numY / clipW;
+        float px = numX - clipW * pc.uVpB[0] * (1.0f / 16.0f);
+        float py = numY - clipW * pc.uVpB[1] * (1.0f / 16.0f);
+        if (clipW == 0.0f || !std::isfinite(primX) || primX < 0.0f || primX >= 4096.0f ||
+            !std::isfinite(primY) || primY < 0.0f || primY >= 4096.0f)
+        {
+            px = emitWrapGsCoord(numX, clipW, primX) * clipW - clipW * pc.uVpB[0] * (1.0f / 16.0f);
+            py = emitWrapGsCoord(numY, clipW, primY) * clipW - clipW * pc.uVpB[1] * (1.0f / 16.0f);
+        }
+        const float nx = (2.0f * px / pc.uFbSize[0] - clipW) / pc.uVpB[2];
+        const float ny = clipW - 2.0f * py / pc.uFbSize[1];
+        clipX = nx * pc.uFlip[0];
+        clipY = ny * (-pc.uFlip[1]);
+        clipZ = pos[2] * pc.uFlip[2];
+    }
+    else
+    {
+        clipX = pos[0] * pc.uFlip[0];
+        clipY = pos[1] * pc.uFlip[1];
+        clipZ = pos[2] * pc.uFlip[2];
+    }
+    if (pc.uZBias != 0.0f)
+        clipZ -= pc.uZBias * clipW;
+    clipY = -clipY;
+    clipZ = (clipZ + clipW) * 0.5f;
+    if (!(clipW > 1e-6f) || !std::isfinite(clipX) || !std::isfinite(clipY) || !std::isfinite(clipZ))
+        return false;
+    outNdcX = clipX / clipW;
+    outNdcY = clipY / clipW;
+    const float ndcZ = clipZ / clipW;
+    outSx = vp.x + (outNdcX * 0.5f + 0.5f) * vp.width;
+    outSy = vp.y + (outNdcY * 0.5f + 0.5f) * vp.height;
+    outSz = vp.minDepth + ndcZ * (vp.maxDepth - vp.minDepth);
+    return std::isfinite(outSx) && std::isfinite(outSy) && std::isfinite(outSz);
+}
+
+inline bool emitUnprojectNdc(const double (&inv)[4][4], double ndcX, double ndcY, double ndcZ, float outW[3])
+{
+    double h[4]{};
+    for (int r = 0; r < 4; ++r)
+        h[r] = inv[r][0] * ndcX + inv[r][1] * ndcY + inv[r][2] * ndcZ + inv[r][3];
+    if (!(std::fabs(h[3]) > 1e-12))
+        return false;
+    outW[0] = static_cast<float>(h[0] / h[3]);
+    outW[1] = static_cast<float>(h[1] / h[3]);
+    outW[2] = static_cast<float>(h[2] / h[3]);
+    return std::isfinite(outW[0]) && std::isfinite(outW[1]) && std::isfinite(outW[2]);
+}
+
+inline bool emitGetDrawBuffers(const RdVkState::EmitDrawRecord &d,
+                               const uint8_t *&vbBase, size_t &vbSize,
+                               const uint8_t *&ibBase, size_t &ibSize)
+{
+    const GpuBuffer *vbo = s_vk.vbos.find(d.vboId);
+    if (!vbo || s_vk.curFrame >= vbo->copies.size() || !vbo->copies[s_vk.curFrame].mapped)
+        return false;
+    vbBase = static_cast<const uint8_t *>(vbo->copies[s_vk.curFrame].mapped);
+    vbSize = static_cast<size_t>(vbo->sizeBytes);
+    ibBase = nullptr;
+    ibSize = 0;
+    if (d.indexed)
+    {
+        const GpuBuffer *ebo = s_vk.ebos.find(d.eboId);
+        if (!ebo || s_vk.curFrame >= ebo->copies.size() || !ebo->copies[s_vk.curFrame].mapped)
+            return false;
+        ibBase = static_cast<const uint8_t *>(ebo->copies[s_vk.curFrame].mapped);
+        ibSize = static_cast<size_t>(ebo->sizeBytes);
+    }
+    return true;
+}
+
+inline bool emitReadIndex(const RdVkState::EmitDrawRecord &d, const uint8_t *ibBase, size_t ibSize,
+                          uint32_t i, uint32_t &outIdx)
+{
+    if (!d.indexed)
+    {
+        outIdx = d.first + i;
+        return true;
+    }
+    if (d.idxType == VK_INDEX_TYPE_UINT32)
+    {
+        const size_t ioff = static_cast<size_t>(d.first + i) * 4u;
+        if (ioff + 4u > ibSize) return false;
+        std::memcpy(&outIdx, ibBase + ioff, 4u);
+        return true;
+    }
+    const size_t ioff = static_cast<size_t>(d.first + i) * 2u;
+    if (ioff + 2u > ibSize) return false;
+    uint16_t idx16 = 0u;
+    std::memcpy(&idx16, ibBase + ioff, 2u);
+    outIdx = idx16;
+    return true;
+}
+
+inline bool emitComputeDrawStats(const RdVkState::EmitDrawRecord &d, bool hasMat, const double (&inv)[4][4],
+                                 float &outW, float &outH, float outCentroid[3], bool &outHasWorld,
+                                 float *outFade = nullptr)
+{
+    const uint8_t *vbBase = nullptr, *ibBase = nullptr;
+    size_t vbSize = 0, ibSize = 0;
+    if (!emitGetDrawBuffers(d, vbBase, vbSize, ibBase, ibSize))
+        return false;
+    float minSx = 1e30f, minSy = 1e30f, maxSx = -1e30f, maxSy = -1e30f;
+    double sumW[3] = {0.0, 0.0, 0.0};
+    double sumAlpha = 0.0, sumMaxRgb = 0.0;
+    uint32_t nScreen = 0u, nWorld = 0u;
+    const uint32_t step = (d.count > 1200u) ? (d.count / 600u) : 1u;
+    for (uint32_t i = 0u; i < d.count; i += step)
+    {
+        uint32_t vIdx = 0u;
+        if (!emitReadIndex(d, ibBase, ibSize, i, vIdx))
+            continue;
+        float sx = 0.0f, sy = 0.0f, sz = 0.0f, nx = 0.0f, ny = 0.0f;
+        uint8_t rgba[4]{128, 128, 128, 128};
+        if (!emitProjectVert(vbBase, vbSize, d.vbOffset, vIdx, d.pc, d.vp, sx, sy, sz, nx, ny, outFade ? rgba : nullptr))
+            continue;
+        minSx = std::min(minSx, sx); maxSx = std::max(maxSx, sx);
+        minSy = std::min(minSy, sy); maxSy = std::max(maxSy, sy);
+        if (outFade)
+        {
+            sumAlpha += static_cast<double>(rgba[3]);
+            sumMaxRgb += static_cast<double>(std::max({rgba[0], rgba[1], rgba[2]}));
+        }
+        ++nScreen;
+        float wp[3]{};
+        if (hasMat && emitUnprojectNdc(inv, nx, ny, sz, wp))
+        {
+            sumW[0] += wp[0]; sumW[1] += wp[1]; sumW[2] += wp[2];
+            ++nWorld;
+        }
+    }
+    if (nScreen == 0u)
+        return false;
+    outW = std::max(0.0f, maxSx - minSx);
+    outH = std::max(0.0f, maxSy - minSy);
+    if (outFade)
+    {
+        const double invS = 1.0 / static_cast<double>(nScreen);
+        const float meanA = static_cast<float>(sumAlpha * invS);
+        const float meanRgb = static_cast<float>(sumMaxRgb * invS);
+        float f = std::clamp(meanA / 128.0f, 0.0f, 1.0f);
+        if (meanRgb < 16.0f)
+            f *= std::clamp(meanRgb / 16.0f, 0.0f, 1.0f);
+        if (d.pc.uFixAlpha >= 0.0f)
+            f = std::clamp(d.pc.uFixAlpha, 0.0f, 1.0f);
+        *outFade = f;
+    }
+    if (nWorld > 0u)
+    {
+        const double invN = 1.0 / static_cast<double>(nWorld);
+        outCentroid[0] = static_cast<float>(sumW[0] * invN);
+        outCentroid[1] = static_cast<float>(sumW[1] * invN);
+        outCentroid[2] = static_cast<float>(sumW[2] * invN);
+        outHasWorld = true;
+    }
+    else
+    {
+        outCentroid[0] = outCentroid[1] = outCentroid[2] = 0.0f;
+        outHasWorld = false;
+    }
+    return true;
+}
+
 // True: the effects were drawn. False: nothing was recorded, the caller draws the plain composite.
 bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome *outGap = nullptr)
 {
@@ -4945,7 +5150,8 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
     const bool hasDraft = freeCamOn && lampSnap.beamDraft.active && (activeTool == 4); // FEAT-BEAMDRAFT FEAT-T113
     const bool hasBeams = (lampSnap.showBeams && !lampSnap.beams.empty()) || hasDraft; // FEAT-BEAM FEAT-BEAMDRAFT
     const bool hasMist = settings.mist.on && !lampSnap.puffs.empty(); // FEAT-MIST
-    const bool hasLamps = !lampSnap.lamps.empty() || hasBeams || hasMist || freeCamOn; // FEAT-LAMP FEAT-PICK FEAT-BEAM FEAT-MIST
+    const bool hasEmitters = ps2xEmittersHasEnabled(); // FEAT-T115
+    const bool hasLamps = !lampSnap.lamps.empty() || hasBeams || hasMist || freeCamOn || hasEmitters; // FEAT-LAMP FEAT-PICK FEAT-BEAM FEAT-MIST FEAT-T115
     const bool bounceWanted = settings.bounce.on || (debugView == 7); // FEAT-BOUNCE
     {
         float bSunDir[3] = {0.0f, 1.0f, 0.0f};
@@ -5860,13 +6066,239 @@ bool enhApplyEffects(const RdEnhanceFrame &frame, bool useMsaa, EnhFxGapOutcome 
                 }
             }
         }
-        if (resolvedLamps.size() > kRdMaxLamps)
+        if (resolvedLamps.size() > kRdMaxLamps && !hasEmitters) // FEAT-T115: handled with budget+fade below when emitters active
         {
             std::sort(resolvedLamps.begin(), resolvedLamps.end(), [](const ResolvedLamp &a, const ResolvedLamp &b) {
                 return a.camDistSq < b.camDistSq;
             });
             resolvedLamps.resize(kRdMaxLamps);
         }
+        // FEAT-T115: Runtime emitter lights + budget competition (nearest 32, 0.25s fade, hysteresis)
+        struct EmitLightKey
+        {
+            uint64_t hash = 0ull;
+            int32_t qx = 0, qy = 0, qz = 0;
+            bool isEmitter = false;
+            bool operator==(const EmitLightKey &o) const
+            {
+                return hash == o.hash && qx == o.qx && qy == o.qy && qz == o.qz && isEmitter == o.isEmitter;
+            }
+        };
+        struct TrackedLight
+        {
+            EmitLightKey key{};
+            ResolvedLamp rl{};
+            float fade = 0.0f;
+            bool targetOn = false;
+            bool wasActive = false;
+        };
+        static std::vector<TrackedLight> s_lightTrack;
+        static std::string s_lightTrackStage;
+        static std::chrono::steady_clock::time_point s_lightTrackPrev{};
+        static bool s_lightTrackHasTime = false;
+
+        int emitCandCount = 0;
+        int emitActCount = 0;
+        std::vector<std::pair<EmitLightKey, ResolvedLamp>> emitCands;
+        if (hasEmitters && !s_vk.emitDraws.empty())
+        {
+            const std::vector<RdEmitterEntry> entries = ps2xEmittersGet();
+            double clipM[4][4]{}, invM[4][4]{};
+            const bool hasMat = enhBuildMatrices(frame, clipM, invM);
+            if (hasMat)
+            {
+                struct EmitCluster
+                {
+                    size_t entryIdx = 0;
+                    double sumPos[3] = {0.0, 0.0, 0.0};
+                    float maxFade = 0.0f;
+                    uint32_t count = 0u;
+                };
+                std::vector<EmitCluster> clusters;
+                for (const RdVkState::EmitDrawRecord &d : s_vk.emitDraws)
+                {
+                    if (!d.isAdditive || d.isScreenGeo || d.depthMask || d.texId == 0u)
+                        continue;
+                    uint64_t th = 0ull;
+                    uint32_t tw = 0u, thh = 0u;
+                    ::ps2xRdLookupTexMeta(d.texId, th, tw, thh);
+                    if (th == 0ull)
+                        continue;
+                    size_t ei = entries.size();
+                    for (size_t k = 0; k < entries.size(); ++k)
+                    {
+                        if (entries[k].enabled && entries[k].hash == th) { ei = k; break; }
+                    }
+                    if (ei >= entries.size())
+                        continue;
+                    float sw = 0.0f, sh = 0.0f, cen[3]{}, fade = 1.0f;
+                    bool hw = false;
+                    if (!emitComputeDrawStats(d, true, invM, sw, sh, cen, hw, &fade) || !hw)
+                        continue;
+                    const float md = std::max(entries[ei].mergeDist, 0.0f);
+                    const float md2 = md * md;
+                    bool merged = false;
+                    for (EmitCluster &cl : clusters)
+                    {
+                        if (cl.entryIdx != ei) continue;
+                        const float invC = 1.0f / static_cast<float>(cl.count);
+                        const float dx = cen[0] - static_cast<float>(cl.sumPos[0] * invC);
+                        const float dy = cen[1] - static_cast<float>(cl.sumPos[1] * invC);
+                        const float dz = cen[2] - static_cast<float>(cl.sumPos[2] * invC);
+                        if (dx * dx + dy * dy + dz * dz <= md2)
+                        {
+                            cl.sumPos[0] += cen[0];
+                            cl.sumPos[1] += cen[1];
+                            cl.sumPos[2] += cen[2];
+                            cl.maxFade = std::max(cl.maxFade, fade);
+                            ++cl.count;
+                            merged = true;
+                            break;
+                        }
+                    }
+                    if (!merged)
+                    {
+                        EmitCluster cl{};
+                        cl.entryIdx = ei;
+                        cl.sumPos[0] = cen[0]; cl.sumPos[1] = cen[1]; cl.sumPos[2] = cen[2];
+                        cl.maxFade = fade;
+                        cl.count = 1u;
+                        clusters.push_back(cl);
+                    }
+                }
+                emitCands.reserve(clusters.size());
+                for (const EmitCluster &cl : clusters)
+                {
+                    if (cl.maxFade <= 1e-4f)
+                        continue;
+                    const RdEmitterEntry &ent = entries[cl.entryIdx];
+                    const float invC = 1.0f / static_cast<float>(cl.count);
+                    RdLamp rl{};
+                    rl.pos[0] = static_cast<float>(cl.sumPos[0] * invC);
+                    rl.pos[1] = static_cast<float>(cl.sumPos[1] * invC);
+                    rl.pos[2] = static_cast<float>(cl.sumPos[2] * invC);
+                    rl.color[0] = ent.color[0];
+                    rl.color[1] = ent.color[1];
+                    rl.color[2] = ent.color[2];
+                    rl.intensity = ent.intensity * cl.maxFade;
+                    rl.radius = ent.radius;
+                    rl.glow = ent.glow * cl.maxFade;
+                    rl.type = kLampPoint;
+                    const float cdx = rl.pos[0] - u.camPos[0];
+                    const float cdy = rl.pos[1] - u.camPos[1];
+                    const float cdz = rl.pos[2] - u.camPos[2];
+                    auto quant = [](float v) -> int32_t { return static_cast<int32_t>(std::lround(v / 32.0f)); };
+                    EmitLightKey key{ent.hash, quant(rl.pos[0]), quant(rl.pos[1]), quant(rl.pos[2]), true};
+                    emitCands.emplace_back(key, ResolvedLamp{rl, false, {0.0f, -1.0f, 0.0f}, -1, cdx * cdx + cdy * cdy + cdz * cdz});
+                }
+                emitCandCount = static_cast<int>(emitCands.size());
+            }
+        }
+        if (s_lightTrackStage != stage)
+        {
+            s_lightTrack.clear();
+            s_lightTrackStage = stage;
+            s_lightTrackHasTime = false;
+        }
+        if (!emitCands.empty() || !s_lightTrack.empty())
+        {
+            const auto nowTp = std::chrono::steady_clock::now();
+            float dt = 0.016f;
+            if (s_lightTrackHasTime)
+                dt = std::clamp(std::chrono::duration<float>(nowTp - s_lightTrackPrev).count(), 0.0f, 0.1f);
+            s_lightTrackPrev = nowTp;
+            s_lightTrackHasTime = true;
+
+            struct CandItem
+            {
+                EmitLightKey key{};
+                ResolvedLamp rl{};
+                float sortDist = 0.0f;
+            };
+            std::vector<CandItem> allCands;
+            allCands.reserve(resolvedLamps.size() + emitCands.size());
+            auto quant = [](float v) -> int32_t { return static_cast<int32_t>(std::lround(v / 32.0f)); };
+            for (const ResolvedLamp &rl : resolvedLamps)
+            {
+                EmitLightKey k = (rl.origStaticIdx >= 0)
+                                     ? EmitLightKey{0ull, rl.origStaticIdx, 0, 0, false}
+                                     : EmitLightKey{1ull, quant(rl.lamp.pos[0]), quant(rl.lamp.pos[1]), quant(rl.lamp.pos[2]), false};
+                bool wasAct = false;
+                for (const TrackedLight &tl : s_lightTrack)
+                    if (tl.key == k && tl.wasActive) { wasAct = true; break; }
+                const float sd = std::sqrt(std::max(rl.camDistSq, 0.0f)) - (wasAct ? 40.0f : 0.0f);
+                allCands.push_back({k, rl, sd});
+            }
+            for (const auto &ec : emitCands)
+            {
+                bool wasAct = false;
+                for (const TrackedLight &tl : s_lightTrack)
+                    if (tl.key == ec.first && tl.wasActive) { wasAct = true; break; }
+                const float sd = std::sqrt(std::max(ec.second.camDistSq, 0.0f)) - (wasAct ? 40.0f : 0.0f);
+                allCands.push_back({ec.first, ec.second, sd});
+            }
+            std::sort(allCands.begin(), allCands.end(), [](const CandItem &a, const CandItem &b) {
+                return a.sortDist < b.sortDist;
+            });
+            if (allCands.size() > kRdMaxLamps)
+                allCands.resize(kRdMaxLamps);
+
+            for (TrackedLight &tl : s_lightTrack)
+                tl.targetOn = false;
+            for (const CandItem &ci : allCands)
+            {
+                bool found = false;
+                for (TrackedLight &tl : s_lightTrack)
+                {
+                    if (tl.key == ci.key)
+                    {
+                        tl.rl = ci.rl;
+                        tl.targetOn = true;
+                        tl.wasActive = true;
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found)
+                {
+                    const float initFade = (!ci.key.isEmitter && s_lightTrack.empty()) ? 1.0f : 0.0f;
+                    s_lightTrack.push_back({ci.key, ci.rl, initFade, true, true});
+                }
+            }
+            const float fadeStep = dt / 0.25f;
+            for (size_t ti = 0; ti < s_lightTrack.size();)
+            {
+                TrackedLight &tl = s_lightTrack[ti];
+                if (tl.targetOn)
+                    tl.fade = std::min(1.0f, tl.fade + fadeStep);
+                else
+                {
+                    tl.fade = std::max(0.0f, tl.fade - fadeStep);
+                    tl.wasActive = false;
+                }
+                if (!tl.targetOn && tl.fade <= 0.0f)
+                    s_lightTrack.erase(s_lightTrack.begin() + static_cast<ptrdiff_t>(ti));
+                else
+                    ++ti;
+            }
+            std::sort(s_lightTrack.begin(), s_lightTrack.end(), [](const TrackedLight &a, const TrackedLight &b) {
+                return a.rl.camDistSq < b.rl.camDistSq;
+            });
+            resolvedLamps.clear();
+            const size_t nOut = std::min<size_t>(s_lightTrack.size(), kRdMaxLamps);
+            resolvedLamps.reserve(nOut);
+            for (size_t ti = 0; ti < nOut; ++ti)
+            {
+                ResolvedLamp outRl = s_lightTrack[ti].rl;
+                outRl.lamp.intensity *= s_lightTrack[ti].fade;
+                outRl.lamp.glow *= s_lightTrack[ti].fade;
+                if (s_lightTrack[ti].key.isEmitter)
+                    ++emitActCount;
+                resolvedLamps.push_back(outRl);
+            }
+        }
+        s_emitActiveCount.store(emitActCount, std::memory_order_relaxed);
+        s_emitCandidateCount.store(emitCandCount, std::memory_order_relaxed);
         int selMapped = -1;
         for (size_t i = 0; i < resolvedLamps.size(); ++i)
         {
@@ -7621,183 +8053,6 @@ void emitPickProcessFrame(const RdEnhanceFrame &frame)
     double clipFromWorld[4][4]{}, inv[4][4]{};
     const bool hasMat = enhBuildMatrices(frame, clipFromWorld, inv);
 
-    auto wrapGsCoord = [](float num, float vw, float prim) -> float {
-        if (vw == 0.0f || !std::isfinite(prim))
-        {
-            if (num == 0.0f && vw == 0.0f)
-            {
-                prim = 0.0f;
-            }
-            else
-            {
-                uint32_t nu = 0u, wu = 0u;
-                std::memcpy(&nu, &num, 4);
-                std::memcpy(&wu, &vw, 4);
-                const bool signXor = ((nu ^ wu) & 0x80000000u) != 0u;
-                prim = signXor ? -3.4e38f : 3.4e38f;
-            }
-        }
-        const float v16 = prim * 16.0f;
-        if (v16 >= 2147483648.0f) return 4095.9375f;
-        if (v16 <= -2147483648.0f) return 0.0f;
-        return prim - 4096.0f * std::floor(prim / 4096.0f);
-    };
-
-    auto projectVert = [&](const uint8_t *vbBase, size_t vbSize, VkDeviceSize vbOff, uint32_t vIdx,
-                           const PushConstants &pc, const VkViewport &vp,
-                           float &outSx, float &outSy, float &outSz, float &outNdcX, float &outNdcY) -> bool {
-        const size_t vByteOff = static_cast<size_t>(vbOff) + static_cast<size_t>(vIdx) * 32u;
-        if (vByteOff + 16u > vbSize)
-            return false;
-        float pos[4]{};
-        std::memcpy(pos, vbBase + vByteOff, 16u);
-        float clipX = 0.0f, clipY = 0.0f, clipZ = 0.0f, clipW = pos[3];
-        if (pc.uVpB[3] > 0.5f)
-        {
-            const float numX = pos[0] * pc.uVpA[0] + clipW * pc.uVpA[2];
-            const float numY = pos[1] * pc.uVpA[1] + clipW * pc.uVpA[3];
-            const float primX = numX / clipW;
-            const float primY = numY / clipW;
-            float px = numX - clipW * pc.uVpB[0] * (1.0f / 16.0f);
-            float py = numY - clipW * pc.uVpB[1] * (1.0f / 16.0f);
-            if (clipW == 0.0f || !std::isfinite(primX) || primX < 0.0f || primX >= 4096.0f ||
-                !std::isfinite(primY) || primY < 0.0f || primY >= 4096.0f)
-            {
-                px = wrapGsCoord(numX, clipW, primX) * clipW - clipW * pc.uVpB[0] * (1.0f / 16.0f);
-                py = wrapGsCoord(numY, clipW, primY) * clipW - clipW * pc.uVpB[1] * (1.0f / 16.0f);
-            }
-            const float nx = (2.0f * px / pc.uFbSize[0] - clipW) / pc.uVpB[2];
-            const float ny = clipW - 2.0f * py / pc.uFbSize[1];
-            clipX = nx * pc.uFlip[0];
-            clipY = ny * (-pc.uFlip[1]);
-            clipZ = pos[2] * pc.uFlip[2];
-        }
-        else
-        {
-            clipX = pos[0] * pc.uFlip[0];
-            clipY = pos[1] * pc.uFlip[1];
-            clipZ = pos[2] * pc.uFlip[2];
-        }
-        if (pc.uZBias != 0.0f)
-            clipZ -= pc.uZBias * clipW;
-        clipY = -clipY;
-        clipZ = (clipZ + clipW) * 0.5f;
-        if (!(clipW > 1e-6f) || !std::isfinite(clipX) || !std::isfinite(clipY) || !std::isfinite(clipZ))
-            return false;
-        outNdcX = clipX / clipW;
-        outNdcY = clipY / clipW;
-        const float ndcZ = clipZ / clipW;
-        outSx = vp.x + (outNdcX * 0.5f + 0.5f) * vp.width;
-        outSy = vp.y + (outNdcY * 0.5f + 0.5f) * vp.height;
-        outSz = vp.minDepth + ndcZ * (vp.maxDepth - vp.minDepth);
-        return std::isfinite(outSx) && std::isfinite(outSy) && std::isfinite(outSz);
-    };
-
-    auto unprojectNdc = [&](double ndcX, double ndcY, double ndcZ, float outW[3]) -> bool {
-        if (!hasMat)
-            return false;
-        double h[4]{};
-        for (int r = 0; r < 4; ++r)
-            h[r] = inv[r][0] * ndcX + inv[r][1] * ndcY + inv[r][2] * ndcZ + inv[r][3];
-        if (!(std::fabs(h[3]) > 1e-12))
-            return false;
-        outW[0] = static_cast<float>(h[0] / h[3]);
-        outW[1] = static_cast<float>(h[1] / h[3]);
-        outW[2] = static_cast<float>(h[2] / h[3]);
-        return std::isfinite(outW[0]) && std::isfinite(outW[1]) && std::isfinite(outW[2]);
-    };
-
-    auto getDrawBuffers = [&](const RdVkState::EmitDrawRecord &d,
-                              const uint8_t *&vbBase, size_t &vbSize,
-                              const uint8_t *&ibBase, size_t &ibSize) -> bool {
-        const GpuBuffer *vbo = s_vk.vbos.find(d.vboId);
-        if (!vbo || s_vk.curFrame >= vbo->copies.size() || !vbo->copies[s_vk.curFrame].mapped)
-            return false;
-        vbBase = static_cast<const uint8_t *>(vbo->copies[s_vk.curFrame].mapped);
-        vbSize = static_cast<size_t>(vbo->sizeBytes);
-        ibBase = nullptr;
-        ibSize = 0;
-        if (d.indexed)
-        {
-            const GpuBuffer *ebo = s_vk.ebos.find(d.eboId);
-            if (!ebo || s_vk.curFrame >= ebo->copies.size() || !ebo->copies[s_vk.curFrame].mapped)
-                return false;
-            ibBase = static_cast<const uint8_t *>(ebo->copies[s_vk.curFrame].mapped);
-            ibSize = static_cast<size_t>(ebo->sizeBytes);
-        }
-        return true;
-    };
-
-    auto readIndex = [](const RdVkState::EmitDrawRecord &d, const uint8_t *ibBase, size_t ibSize,
-                        uint32_t i, uint32_t &outIdx) -> bool {
-        if (!d.indexed)
-        {
-            outIdx = d.first + i;
-            return true;
-        }
-        if (d.idxType == VK_INDEX_TYPE_UINT32)
-        {
-            const size_t ioff = static_cast<size_t>(d.first + i) * 4u;
-            if (ioff + 4u > ibSize) return false;
-            std::memcpy(&outIdx, ibBase + ioff, 4u);
-            return true;
-        }
-        const size_t ioff = static_cast<size_t>(d.first + i) * 2u;
-        if (ioff + 2u > ibSize) return false;
-        uint16_t idx16 = 0u;
-        std::memcpy(&idx16, ibBase + ioff, 2u);
-        outIdx = idx16;
-        return true;
-    };
-
-    auto computeDrawStats = [&](const RdVkState::EmitDrawRecord &d,
-                                float &outW, float &outH, float outCentroid[3], bool &outHasWorld) -> bool {
-        const uint8_t *vbBase = nullptr, *ibBase = nullptr;
-        size_t vbSize = 0, ibSize = 0;
-        if (!getDrawBuffers(d, vbBase, vbSize, ibBase, ibSize))
-            return false;
-        float minSx = 1e30f, minSy = 1e30f, maxSx = -1e30f, maxSy = -1e30f;
-        double sumW[3] = {0.0, 0.0, 0.0};
-        uint32_t nScreen = 0u, nWorld = 0u;
-        const uint32_t step = (d.count > 1200u) ? (d.count / 600u) : 1u;
-        for (uint32_t i = 0u; i < d.count; i += step)
-        {
-            uint32_t vIdx = 0u;
-            if (!readIndex(d, ibBase, ibSize, i, vIdx))
-                continue;
-            float sx = 0.0f, sy = 0.0f, sz = 0.0f, nx = 0.0f, ny = 0.0f;
-            if (!projectVert(vbBase, vbSize, d.vbOffset, vIdx, d.pc, d.vp, sx, sy, sz, nx, ny))
-                continue;
-            minSx = std::min(minSx, sx); maxSx = std::max(maxSx, sx);
-            minSy = std::min(minSy, sy); maxSy = std::max(maxSy, sy);
-            ++nScreen;
-            float wp[3]{};
-            if (unprojectNdc(nx, ny, sz, wp))
-            {
-                sumW[0] += wp[0]; sumW[1] += wp[1]; sumW[2] += wp[2];
-                ++nWorld;
-            }
-        }
-        if (nScreen == 0u)
-            return false;
-        outW = std::max(0.0f, maxSx - minSx);
-        outH = std::max(0.0f, maxSy - minSy);
-        if (nWorld > 0u)
-        {
-            const double invN = 1.0 / static_cast<double>(nWorld);
-            outCentroid[0] = static_cast<float>(sumW[0] * invN);
-            outCentroid[1] = static_cast<float>(sumW[1] * invN);
-            outCentroid[2] = static_cast<float>(sumW[2] * invN);
-            outHasWorld = true;
-        }
-        else
-        {
-            outCentroid[0] = outCentroid[1] = outCentroid[2] = 0.0f;
-            outHasWorld = false;
-        }
-        return true;
-    };
-
     // 1. Handle click-to-identify
     if (s_emitClickPending.exchange(false, std::memory_order_acquire))
     {
@@ -7825,7 +8080,7 @@ void emitPickProcessFrame(const RdEnhanceFrame &frame)
 
             const uint8_t *vbBase = nullptr, *ibBase = nullptr;
             size_t vbSize = 0, ibSize = 0;
-            if (!getDrawBuffers(d, vbBase, vbSize, ibBase, ibSize))
+            if (!emitGetDrawBuffers(d, vbBase, vbSize, ibBase, ibSize))
                 continue;
 
             bool hitDraw = false;
@@ -7833,16 +8088,16 @@ void emitPickProcessFrame(const RdEnhanceFrame &frame)
             for (uint32_t ti = 0u; ti + 2u < d.count; ti += 3u)
             {
                 uint32_t i0 = 0u, i1 = 0u, i2 = 0u;
-                if (!readIndex(d, ibBase, ibSize, ti + 0u, i0) ||
-                    !readIndex(d, ibBase, ibSize, ti + 1u, i1) ||
-                    !readIndex(d, ibBase, ibSize, ti + 2u, i2))
+                if (!emitReadIndex(d, ibBase, ibSize, ti + 0u, i0) ||
+                    !emitReadIndex(d, ibBase, ibSize, ti + 1u, i1) ||
+                    !emitReadIndex(d, ibBase, ibSize, ti + 2u, i2))
                     continue;
                 float x0, y0, z0, nx0, ny0;
                 float x1, y1, z1, nx1, ny1;
                 float x2, y2, z2, nx2, ny2;
-                if (!projectVert(vbBase, vbSize, d.vbOffset, i0, d.pc, d.vp, x0, y0, z0, nx0, ny0) ||
-                    !projectVert(vbBase, vbSize, d.vbOffset, i1, d.pc, d.vp, x1, y1, z1, nx1, ny1) ||
-                    !projectVert(vbBase, vbSize, d.vbOffset, i2, d.pc, d.vp, x2, y2, z2, nx2, ny2))
+                if (!emitProjectVert(vbBase, vbSize, d.vbOffset, i0, d.pc, d.vp, x0, y0, z0, nx0, ny0) ||
+                    !emitProjectVert(vbBase, vbSize, d.vbOffset, i1, d.pc, d.vp, x1, y1, z1, nx1, ny1) ||
+                    !emitProjectVert(vbBase, vbSize, d.vbOffset, i2, d.pc, d.vp, x2, y2, z2, nx2, ny2))
                     continue;
                 if (clickPx < std::min({x0, x1, x2}) - 0.5f || clickPx > std::max({x0, x1, x2}) + 0.5f ||
                     clickPy < std::min({y0, y1, y2}) - 0.5f || clickPy > std::max({y0, y1, y2}) + 0.5f)
@@ -7877,24 +8132,31 @@ void emitPickProcessFrame(const RdEnhanceFrame &frame)
         }
 
         std::string resultLine;
+        RdEmitClickInfo clickInfo{}; // FEAT-T115
         if (bestIdx >= 0)
         {
             const RdVkState::EmitDrawRecord &best = s_vk.emitDraws[static_cast<size_t>(bestIdx)];
             uint64_t texHash = 0ull;
             uint32_t texW = 0u, texH = 0u;
             ::ps2xRdLookupTexMeta(best.texId, texHash, texW, texH);
+            clickInfo.valid = true;
+            clickInfo.texHash = texHash;
+            clickInfo.texW = texW;
+            clickInfo.texH = texH;
+            clickInfo.isAdditive = best.isAdditive;
+            clickInfo.depthWrite = best.depthMask;
             const char *blendStr = best.isAdditive ? "add" : (best.blendEnable ? "alpha" : "opaque");
 
             float scrW = 0.0f, scrH = 0.0f, dummyC[3]{};
             bool dummyHw = false;
-            computeDrawStats(best, scrW, scrH, dummyC, dummyHw);
+            emitComputeDrawStats(best, hasMat, inv, scrW, scrH, dummyC, dummyHw);
 
             float hitWorld[3]{};
-            if (best.vp.width > 0.0f && best.vp.height > 0.0f)
+            if (hasMat && best.vp.width > 0.0f && best.vp.height > 0.0f)
             {
                 const double ndcX = (static_cast<double>(clickPx - best.vp.x) / static_cast<double>(best.vp.width)) * 2.0 - 1.0;
                 const double ndcY = (static_cast<double>(clickPy - best.vp.y) / static_cast<double>(best.vp.height)) * 2.0 - 1.0;
-                unprojectNdc(ndcX, ndcY, static_cast<double>(bestZ), hitWorld);
+                emitUnprojectNdc(inv, ndcX, ndcY, static_cast<double>(bestZ), hitWorld);
             }
 
             uint32_t sameTexDraws = 0u;
@@ -7914,7 +8176,7 @@ void emitPickProcessFrame(const RdEnhanceFrame &frame)
                 {
                     float sw = 0.0f, sh = 0.0f, oc[3]{};
                     bool ohw = false;
-                    if (computeDrawStats(other, sw, sh, oc, ohw) && ohw)
+                    if (emitComputeDrawStats(other, hasMat, inv, sw, sh, oc, ohw) && ohw)
                     {
                         char obuf[64];
                         std::snprintf(obuf, sizeof(obuf), "%s(%.1f,%.1f,%.1f)",
@@ -7946,6 +8208,7 @@ void emitPickProcessFrame(const RdEnhanceFrame &frame)
         {
             std::lock_guard<std::mutex> lk(s_emitMutex);
             s_emitLastText = std::move(resultLine);
+            s_emitClickInfo = clickInfo;
         }
     }
 
@@ -7990,7 +8253,7 @@ void emitPickProcessFrame(const RdEnhanceFrame &frame)
         ::ps2xRdLookupTexMeta(d.texId, texHash, texW, texH);
         float sw = 0.0f, sh = 0.0f, cen[3]{};
         bool hw = false;
-        if (!computeDrawStats(d, sw, sh, cen, hw))
+        if (!emitComputeDrawStats(d, hasMat, inv, sw, sh, cen, hw))
             continue;
         EmitScanGroup &g = groups[texHash];
         if (g.count == 0u)
@@ -8141,6 +8404,11 @@ void enhanceApply(const RdEnhanceFrame &frame)
 
     if (s_vk.enhEmitPick) // FEAT-T112
         emitPickProcessFrame(frame);
+    if (!ps2xEnhanceOn()) // FEAT-T115
+    {
+        s_emitActiveCount.store(0, std::memory_order_relaxed);
+        s_emitCandidateCount.store(0, std::memory_order_relaxed);
+    }
 
     const bool motionValid = enhStage(frame);
     if (::ps2xFsrVkActive()) // FEAT-FSR2

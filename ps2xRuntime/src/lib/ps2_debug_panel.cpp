@@ -5,6 +5,7 @@
 #include "runtime/ee_scheduler.h"
 #include "dev/free_cam.h" // FEAT-FREECAM
 #include "render/rd_lamps.h" // FEAT-LAMP
+#include "render/rd_emitters.h" // FEAT-T115
 #include "render/rd_grass.h" // FEAT-AREA
 
 #include <algorithm> // FEAT-T4
@@ -2563,7 +2564,7 @@ namespace
         }
         ImGui::PopID();
 
-        if (group("Emitter pick")) // FEAT-T112
+        if (group("Emitter pick")) // FEAT-T112 FEAT-T115
         {
             bool emitPick = (::ps2xToolGet() == 5); // FEAT-T113
             if (ImGui::Checkbox("Pick emitter on click##emitPickOn", &emitPick))
@@ -2573,6 +2574,114 @@ namespace
             const std::string lastEmit = ::ps2xEmitPickLastText();
             if (!lastEmit.empty())
                 ImGui::TextWrapped("%s", lastEmit.c_str());
+
+            static std::string s_emitMsg;
+            static int s_selEmitter = -1;
+            static double s_emitSaveTime = -10.0;
+            static bool s_emitSaveOk = false;
+
+            const RdEmitClickInfo click = ::ps2xEmitPickLastClick();
+            if (click.valid)
+            {
+                if (ImGui::Button("Make this emit##makeEmit"))
+                {
+                    if (!click.isAdditive)
+                    {
+                        s_emitMsg = "Ignored: clicked draw is not additive.";
+                    }
+                    else if (click.depthWrite)
+                    {
+                        s_emitMsg = "Ignored: clicked draw writes depth (zwrite=1).";
+                    }
+                    else if (click.texHash == 0ull)
+                    {
+                        s_emitMsg = "Ignored: clicked draw has no texture hash.";
+                    }
+                    else
+                    {
+                        RdEmitterEntry ne;
+                        ne.hash = click.texHash;
+                        char nb[32];
+                        std::snprintf(nb, sizeof(nb), "emitter_%04llx", static_cast<unsigned long long>(click.texHash & 0xFFFFull));
+                        ne.name = nb;
+                        const size_t prevN = ps2xEmittersGet().size();
+                        s_selEmitter = ps2xEmittersAdd(ne);
+                        const size_t postN = ps2xEmittersGet().size();
+                        s_emitMsg = (postN > prevN) ? "Added emitter entry." : "Already in emitter table (selected).";
+                    }
+                }
+            }
+            if (!s_emitMsg.empty())
+                ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.45f, 1.0f), "%s", s_emitMsg.c_str());
+
+            int actE = 0, candE = 0;
+            ::ps2xEmitLightsStats(actE, candE);
+            ImGui::Text("Emitter lights: %d active / %d candidates", actE, candE);
+
+            if (ImGui::Button("Save emitters##saveEmitters"))
+            {
+                s_emitSaveOk = ps2xEmittersSave();
+                s_emitSaveTime = ImGui::GetTime();
+            }
+            if (ps2xEmittersUnsaved())
+            {
+                ImGui::SameLine();
+                ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.2f, 1.0f), "unsaved");
+            }
+            if (ImGui::GetTime() - s_emitSaveTime < 3.0)
+            {
+                ImGui::SameLine();
+                ImGui::TextColored(s_emitSaveOk ? ImVec4(0.2f, 1.0f, 0.2f, 1.0f) : ImVec4(1.0f, 0.35f, 0.35f, 1.0f),
+                                   s_emitSaveOk ? "saved" : "FAILED");
+            }
+
+            std::vector<RdEmitterEntry> emitters = ps2xEmittersGet();
+            if (s_selEmitter >= static_cast<int>(emitters.size()))
+                s_selEmitter = emitters.empty() ? -1 : static_cast<int>(emitters.size()) - 1;
+            for (int i = 0; i < static_cast<int>(emitters.size()); ++i)
+            {
+                ImGui::PushID(i);
+                bool en = emitters[static_cast<size_t>(i)].enabled;
+                if (ImGui::Checkbox("##emitEn", &en))
+                {
+                    emitters[static_cast<size_t>(i)].enabled = en;
+                    ps2xEmittersUpdate(i, emitters[static_cast<size_t>(i)]);
+                }
+                ImGui::SameLine();
+                char elbl[128];
+                std::snprintf(elbl, sizeof(elbl), "%s [%016llx]##emitSel",
+                              emitters[static_cast<size_t>(i)].name.c_str(),
+                              static_cast<unsigned long long>(emitters[static_cast<size_t>(i)].hash));
+                if (ImGui::Selectable(elbl, i == s_selEmitter))
+                    s_selEmitter = i;
+                ImGui::PopID();
+            }
+            if (s_selEmitter >= 0 && s_selEmitter < static_cast<int>(emitters.size()))
+            {
+                RdEmitterEntry cur = emitters[static_cast<size_t>(s_selEmitter)];
+                bool eChg = false;
+                char nameBuf[64]{};
+                std::snprintf(nameBuf, sizeof(nameBuf), "%s", cur.name.c_str());
+                if (ImGui::InputText("Name##emitName", nameBuf, sizeof(nameBuf)))
+                {
+                    cur.name = nameBuf;
+                    eChg = true;
+                }
+                eChg |= ImGui::Checkbox("Enabled##emitCurEn", &cur.enabled);
+                eChg |= ImGui::ColorEdit3("Color##emitCol", cur.color, ImGuiColorEditFlags_Float);
+                eChg |= ImGui::SliderFloat("Intensity##emitInt", &cur.intensity, 0.0f, 8.0f);
+                eChg |= ImGui::SliderFloat("Radius##emitRad", &cur.radius, 20.0f, 3000.0f, "%.1f", ImGuiSliderFlags_Logarithmic);
+                eChg |= ImGui::SliderFloat("Glow##emitGlow", &cur.glow, 0.0f, 2.0f);
+                eChg |= ImGui::SliderFloat("Merge dist##emitMerge", &cur.mergeDist, 0.0f, 300.0f, "%.1f");
+                ImGui::TextDisabled("Template: %s", cur.tmpl.c_str());
+                if (eChg)
+                    ps2xEmittersUpdate(s_selEmitter, cur);
+                if (ImGui::Button("Delete##emitDel"))
+                {
+                    ps2xEmittersDelete(s_selEmitter);
+                    s_selEmitter = -1;
+                }
+            }
         }
         ImGui::PopID();
         if (::ps2xToolGet() == 5 && ::ps2xEmitPickGet()) // FEAT-T112 FEAT-T113
