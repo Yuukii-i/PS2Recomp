@@ -1786,6 +1786,16 @@ namespace // FIX-RDG4Q
 
     void checkF11FullscreenToggle(); // FIX-R1
 
+    // FIX-T119
+    bool devUiEnabled()
+    {
+        static const bool s_enabled = []() {
+            const char *e = std::getenv("PS2X_DEV_UI");
+            return e && std::strcmp(e, "1") == 0;
+        }();
+        return s_enabled;
+    }
+
     void pollSdlEventsNow()
     {
         SdlLateScope latePollScope(s_sdlLateTicks.sdlPoll, sdlPaceLogEnabled()); // PROBE-T91
@@ -1844,7 +1854,7 @@ namespace // FIX-RDG4Q
                 {
                     g_ps2xF1Pressed = true;
                 }
-                if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat && ev.key.scancode == SDL_SCANCODE_F2 && !ps2xSdlImGuiWantsKeyboard()) // FEAT-FREECAM
+                if (devUiEnabled() && ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat && ev.key.scancode == SDL_SCANCODE_F2 && !ps2xSdlImGuiWantsKeyboard()) // FEAT-FREECAM FIX-T119
                 {
                     ps2xFreeCamToggle();
                     if (!ps2xFreeCamActive()) // FEAT-BEAMDRAFT

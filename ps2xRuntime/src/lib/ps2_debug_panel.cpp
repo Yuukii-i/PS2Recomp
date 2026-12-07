@@ -2838,6 +2838,16 @@ namespace
         }
     }
 
+    // FIX-T119
+    static bool devUiEnabled()
+    {
+        static const bool s_enabled = []() {
+            const char *e = std::getenv("PS2X_DEV_UI");
+            return e && std::strcmp(e, "1") == 0;
+        }();
+        return s_enabled;
+    }
+
     // FIX-P3
     static void drawDisplayTab()
     {
@@ -2930,42 +2940,45 @@ namespace
             ps2xSdlSetFullscreen(fullscreen);
         }
 
-        // FEAT-ENH1: Enhanced graphics checkbox, disabled unless rdgfx_vk::active()
-        const bool vkActive = rdgfx_vk::active();
-        if (!vkActive)
+        if (devUiEnabled()) // FIX-T119
         {
-            ImGui::BeginDisabled();
-        }
-        bool enhanced = ps2xEnhanceOn();
-        if (ImGui::Checkbox("Enhanced graphics", &enhanced))
-        {
-            ps2xEnhanceSetOn(enhanced);
-        }
-        int debugView = ps2xEnhanceDebugView(); // FEAT-ENH2
-        if (ImGui::Combo("Enhanced debug view", &debugView, "None\0Depth\0Grid\0Motion\0Scenery\0Characters\0Shadows\0Bounce light\0Relief\0Focus\0Water\0Shore\0")) // FEAT-ENH2 FEAT-FSR1 FEAT-SCN2 FEAT-SCN7 FIX-SCN16 FEAT-BOUNCE FEAT-RELIEF FEAT-DOF1 FEAT-WATER1 FEAT-WATER3b
-        {
-            ps2xEnhanceSetDebugView(debugView);
-        }
-        if (!vkActive)
-        {
-            ImGui::EndDisabled();
-        }
-        if (ps2xFreeCamEnabled()) // FEAT-FREECAM
-        {
-            ImGui::SeparatorText("Free camera (F2)");
-            const Ps2FreeCamInfo fc = ps2xFreeCamGetInfo();
-            ImGui::Text("State: %s", fc.active ? "ON" : "OFF");
-            ImGui::Text("Pos: %.1f, %.1f, %.1f", fc.pos[0], fc.pos[1], fc.pos[2]);
-            ImGui::Text("Speed: %.0f", fc.speed);
-        }
+            // FEAT-ENH1: Enhanced graphics checkbox, disabled unless rdgfx_vk::active()
+            const bool vkActive = rdgfx_vk::active();
+            if (!vkActive)
+            {
+                ImGui::BeginDisabled();
+            }
+            bool enhanced = ps2xEnhanceOn();
+            if (ImGui::Checkbox("Enhanced graphics", &enhanced))
+            {
+                ps2xEnhanceSetOn(enhanced);
+            }
+            int debugView = ps2xEnhanceDebugView(); // FEAT-ENH2
+            if (ImGui::Combo("Enhanced debug view", &debugView, "None\0Depth\0Grid\0Motion\0Scenery\0Characters\0Shadows\0Bounce light\0Relief\0Focus\0Water\0Shore\0")) // FEAT-ENH2 FEAT-FSR1 FEAT-SCN2 FEAT-SCN7 FIX-SCN16 FEAT-BOUNCE FEAT-RELIEF FEAT-DOF1 FEAT-WATER1 FEAT-WATER3b
+            {
+                ps2xEnhanceSetDebugView(debugView);
+            }
+            if (!vkActive)
+            {
+                ImGui::EndDisabled();
+            }
+            if (ps2xFreeCamEnabled()) // FEAT-FREECAM
+            {
+                ImGui::SeparatorText("Free camera (F2)");
+                const Ps2FreeCamInfo fc = ps2xFreeCamGetInfo();
+                ImGui::Text("State: %s", fc.active ? "ON" : "OFF");
+                ImGui::Text("Pos: %.1f, %.1f, %.1f", fc.pos[0], fc.pos[1], fc.pos[2]);
+                ImGui::Text("Speed: %.0f", fc.speed);
+            }
 
-        int framegen = ps2xFramegenSetting(); // FEAT-FSR2
-        if (ImGui::Combo("Frame generation", &framegen, "Off\0FSR 3.1\0"))
-        {
-            ps2xFramegenSetSetting(framegen);
-        }
-        ImGui::Text("Frame generation: %s", ps2xFramegenStatus().c_str());
-        ImGui::TextDisabled("Save to ps2x.ini and restart to change. Needs renderer = new.");
+            int framegen = ps2xFramegenSetting(); // FEAT-FSR2
+            if (ImGui::Combo("Frame generation", &framegen, "Off\0FSR 3.1\0"))
+            {
+                ps2xFramegenSetSetting(framegen);
+            }
+            ImGui::Text("Frame generation: %s", ps2xFramegenStatus().c_str());
+            ImGui::TextDisabled("Save to ps2x.ini and restart to change. Needs renderer = new.");
+        } // FIX-T119
 
         int curPresent = ps2xSdlGetPresentMode();
         const char *presentNames[] = { "On (FIFO)", "Mailbox", "Off (Immediate)", "Relaxed" };
@@ -3279,7 +3292,7 @@ void PS2DebugPanel::draw(PS2Runtime &runtime)
                 drawControllersTab();
                 ImGui::EndTabItem();
             }
-            if (ImGui::BeginTabItem("Graphics tools"))
+            if (devUiEnabled() && ImGui::BeginTabItem("Graphics tools")) // FIX-T119
             {
                 drawGraphicsToolsTab();
                 ImGui::EndTabItem();
