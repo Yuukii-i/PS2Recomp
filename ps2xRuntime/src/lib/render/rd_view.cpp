@@ -4469,6 +4469,17 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                         continue; // full-screen fade/fill stretches
                     const uint32_t q = uiTag - 1u;
                     const float c = 0.5f * fbW;
+                    static const bool s_shopWide = []{ const char *e = std::getenv("PS2X_SHOP_WIDE"); return !(e && e[0] == '0'); }(); // FIX-T120
+                    if (s_shopWide && scaleToShader < 0.999f && uiTag == 26u && // FIX-T120b: shop backdrop strip spans full width
+                        ((b.prim >> 4) & 1ull) != 0ull && minX <= 1.0f && maxX >= fbW - 1.0f)
+                    {
+                        if (b.scissor != 0ull)
+                        {
+                            const float n1 = std::max(0.0f, std::min(2047.0f, fbW - 1.0f));
+                            b.scissor = (b.scissor & ~(0x7FFull | (0x7FFull << 16))) | (static_cast<uint64_t>(n1) << 16);
+                        }
+                        continue;
+                    }
                     int anchor = 0; // 0 centre (menus, text, everything else), 1 left, 2 right
                     if (!isSunItem) // FIX-SUN4: world-positioned sun/flare/mask keep centre scaling, never edge-anchored
                     {
@@ -4537,6 +4548,11 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                             const float halfFb = 0.5f * fbW * areaPx / w;
                             n0 = std::floor(0.5f * fbW - halfFb);
                             n1 = std::ceil(0.5f * fbW + halfFb) - 1.0f;
+                        }
+                        else if (s_shopWide && scaleToShader < 0.999f && uiTag == 26u && (sx1 - sx0) >= 0.85f * fbW) // FIX-T120: wide shop scissor spans 0..fbW-1
+                        {
+                            n0 = 0.0f;
+                            n1 = fbW - 1.0f;
                         }
                         else
                         {
