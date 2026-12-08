@@ -4470,6 +4470,7 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                     const uint32_t q = uiTag - 1u;
                     const float c = 0.5f * fbW;
                     static const bool s_shopWide = []{ const char *e = std::getenv("PS2X_SHOP_WIDE"); return !(e && e[0] == '0'); }(); // FIX-T120
+                    static const bool s_uiWide = []{ const char *e = std::getenv("PS2X_UI_WIDE"); return !(e && e[0] == '0'); }(); // FIX-T124
                     if (s_shopWide && scaleToShader < 0.999f && uiTag == 26u && // FIX-T120b: shop backdrop strip spans full width
                         ((b.prim >> 4) & 1ull) != 0ull && minX <= 1.0f && maxX >= fbW - 1.0f)
                     {
@@ -4537,6 +4538,7 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                         const float sx0 = static_cast<float>(b.scissor & 0x7FFull);
                         const float sx1 = static_cast<float>((b.scissor >> 16) & 0x7FFull);
                         float n0, n1;
+                        const bool offGame = uiTag != 26u && (minX + lselOffset >= fbW - 0.5f || maxX + lselOffset <= 0.5f); // FIX-T125
                         if (s_lselWide && uiTag == 17u && isLselBand) // FIX-LSEL3: band scissor spans whole frame
                         {
                             n0 = 0.0f;
@@ -4549,7 +4551,7 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                             n0 = std::floor(0.5f * fbW - halfFb);
                             n1 = std::ceil(0.5f * fbW + halfFb) - 1.0f;
                         }
-                        else if (s_shopWide && scaleToShader < 0.999f && uiTag == 26u && (sx1 - sx0) >= 0.85f * fbW) // FIX-T120: wide shop scissor spans 0..fbW-1
+                        else if (!offGame && ((uiTag == 26u) ? s_shopWide : s_uiWide) && scaleToShader < 0.999f && (sx1 - sx0) >= 0.85f * fbW) // FIX-T124: wide UI scissor spans 0..fbW-1
                         {
                             n0 = 0.0f;
                             n1 = fbW - 1.0f;
