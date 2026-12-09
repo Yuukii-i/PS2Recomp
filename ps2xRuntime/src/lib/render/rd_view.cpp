@@ -34,6 +34,11 @@ namespace rdgfx_vk
 {
 bool active();
 void setFog(float, float, float, float);
+// FIX-TV: Vulkan end-of-frame snapshot helpers
+void setTvSnapCapture(bool capture);
+bool getTvSnapTex(uint32_t &outTexId, int &outW, int &outH);
+void clearTvSnapValid();
+void resetTvSnap();
 }
 #else
 // FEAT-ENH1: no-op fallback for non-Vulkan builds
@@ -683,6 +688,8 @@ struct Rd2DFrame // FEAT-RD13
     uint32_t gMin = 0;
     uint32_t gMax = 0;
     uint64_t seq = 0; // FIX-T88: monotonically increasing game-frame publish seq
+    uint64_t guestFlip = 0; // FIX-TV
+    bool hasTv = false; // FIX-TV
     bool valid = false;
 };
 
@@ -711,6 +718,103 @@ uint64_t g_rd2dSeq = 0; // FEAT-RD13
 std::deque<Rd2DFrame> g_rdOrderQueue; // FIX-T88: strict in-order complete composition queue
 std::deque<Rd2DFrame> g_rdOrderPendingQueue; // FIX-T91: pending 2D publishes waiting for 3D serials (never overwrite uncovered first)
 uint64_t g_rdOrderLastQueuedSeq = 0;  // FIX-T88
+
+// FIX-TV
+static inline bool rdTvFxOn()
+{
+    static const bool s_on = []() {
+        extern void ps2xLoadConfig();
+        ps2xLoadConfig();
+        const char *e = std::getenv("PS2X_RD_TVFX");
+        return !(e && e[0] == '0');
+    }();
+    return s_on;
+}
+
+// FIX-TV
+static bool rdIsNonFullE00Batch(const Rd2DBatch &b, const std::vector<RdVert> &verts,
+                                 float vpW, float vpH, bool requirePsm0,
+                                 float &outX0, float &outY0, float &outX1, float &outY1)
+{
+    if (b.count == 0u || ((b.prim >> 4) & 1ull) == 0ull)
+        return false;
+    if (static_cast<uint32_t>(b.tex0 & 0x3FFFull) != 0xE00u)
+        return false;
+    if (requirePsm0 && static_cast<uint32_t>((b.tex0 >> 20) & 0x3Full) != 0u)
+        return false;
+    const uint32_t tw = static_cast<uint32_t>((b.tex0 >> 26) & 0xFull);
+    const uint32_t th = static_cast<uint32_t>((b.tex0 >> 30) & 0xFull);
+    if (tw != 9u || th != 9u)
+        return false;
+    if ((b.frame & 0x1FFull) == 0x70ull)
+        return false;
+    const float w = (vpW > 0.0f) ? vpW : 512.0f;
+    const float h = (vpH > 0.0f) ? vpH : 448.0f;
+    float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
+    const size_t endV = std::min<size_t>(static_cast<size_t>(b.first) + b.count, verts.size());
+    for (size_t vi = b.first; vi < endV; ++vi)
+    {
+        const RdVert &v = verts[vi];
+        x0 = std::min(x0, v.pos[0]); x1 = std::max(x1, v.pos[0]);
+        y0 = std::min(y0, v.pos[1]); y1 = std::max(y1, v.pos[1]);
+    }
+    if (x1 < x0 || y1 < y0)
+        return false;
+    if ((x1 - x0) < 8.0f)
+        return false;
+    if (std::fabs(0.5f * (x0 + x1) - 0.5f * w) > 24.0f ||
+        std::fabs(0.5f * (y0 + y1) - 0.5f * h) > 24.0f)
+        return false;
+    const float cx0 = std::max(0.0f, std::min(x0, w));
+    const float cx1 = std::max(0.0f, std::min(x1, w));
+    const float cy0 = std::max(0.0f, std::min(y0, h));
+    const float cy1 = std::max(0.0f, std::min(y1, h));
+    if ((cx1 - cx0) < 0.98f * w || (cy1 - cy0) < 0.98f * h)
+    {
+        outX0 = x0; outY0 = y0; outX1 = x1; outY1 = y1;
+        return true;
+    }
+    return false;
+}
+
+// FIX-TV
+static bool rdFindNonFullE00Batch(const std::vector<Rd2DBatch> &batches, const std::vector<RdVert> &verts,
+                                  float vpW, float vpH, bool requirePsm0,
+                                  float &outX0, float &outY0, float &outX1, float &outY1)
+{
+    for (const Rd2DBatch &b : batches)
+    {
+        if (rdIsNonFullE00Batch(b, verts, vpW, vpH, requirePsm0, outX0, outY0, outX1, outY1))
+            return true;
+    }
+    return false;
+}
+
+// FIX-TV
+static uint32_t s_tvSnapTexId = 0u;
+static int s_tvSnapW = 0;
+static int s_tvSnapH = 0;
+static bool s_tvSnapFilled = false;
+static bool s_tvRunActive = false;
+static uint32_t s_tvSnapMissCount = 0u;
+static uint32_t s_tvWaitCount = 0u;
+
+// FIX-TV
+static void rdReleaseTvRun()
+{
+    s_tvRunActive = false;
+    s_tvSnapFilled = false;
+    s_tvSnapMissCount = 0u;
+    s_tvWaitCount = 0u;
+#if defined(PS2X_HAS_SDL3)
+    if (rdgfx_vk::active())
+        rdgfx_vk::clearTvSnapValid();
+#endif
+}
+
+std::atomic<uint32_t> g_rdPresentW{640u}; // FEAT-RD8
+std::atomic<uint32_t> g_rdPresentH{448u}; // FEAT-RD8
+
 void drainRdOrderPendingLocked() // FIX-T91
 {
     if (g_rdOrderPendingQueue.empty())
@@ -756,8 +860,6 @@ std::atomic<bool> g_rdOrderMode{[]() { // FIX-T88: default ON, PS2X_RD_ORDER=0 =
     return !(e && e[0] == '0' && e[1] == '\0');
 }()};
 std::atomic<bool> g_rdOrderResetPending{false}; // FIX-T88
-std::atomic<uint32_t> g_rdPresentW{640u}; // FEAT-RD8
-std::atomic<uint32_t> g_rdPresentH{448u}; // FEAT-RD8
 
 struct RdGpuSlot // FEAT-RD14
 {
@@ -2536,9 +2638,17 @@ void ps2xRdPublish2D(const RdVert *v, size_t n, const Rd2DBatch *b, size_t nb, u
     g_rd2dFrames[0].gMin = gMin;
     g_rd2dFrames[0].gMax = gMax;
     g_rd2dFrames[0].seq = ++g_rd2dSeq; // FIX-T88
+    g_rd2dFrames[0].guestFlip = g_ps2xGuestFlipSeq; // FIX-TV
     g_rd2dFrames[0].valid = true;
     g_rdEverPublished = true;
     ++s_publishedSinceFill; // PROBE-E7b
+    { // FIX-TV
+        const float tvVpW = static_cast<float>(g_rdPresentW.load(std::memory_order_relaxed));
+        const float tvVpH = static_cast<float>(g_rdPresentH.load(std::memory_order_relaxed));
+        float tvX0 = 0.0f, tvY0 = 0.0f, tvX1 = 0.0f, tvY1 = 0.0f;
+        g_rd2dFrames[0].hasTv = rdFindNonFullE00Batch(g_rd2dFrames[0].batches, g_rd2dFrames[0].verts,
+                                                      tvVpW, tvVpH, true, tvX0, tvY0, tvX1, tvY1);
+    }
     // FIX-T88 / FIX-T91: enqueue complete publish for strict in-order mode without overwriting uncovered pending publishes
     g_rdOrderPendingQueue.push_back(g_rd2dFrames[0]);
     while (g_rdOrderPendingQueue.size() > 6u)
@@ -3314,9 +3424,7 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
             if (t1TransLogOn()) // PROBE-T1
                 t1LogCompAndHold(t1Present, false, false, -1, 0u, false, g_rd2dSeq, g_rdGpu.last2dSeq, 0u, 0u, 0u, 0u);
             recordPicOrder(0, 0, 0, kPicWhyEmpty); // FIX-T88
-            if (ps2xRdTakeoverOn()) // FEAT-RD12: clear to black instead of drawing stale GS texture
-                return true;
-            return false;
+            return ps2xRdTakeoverOn(); // FEAT-RD12: clear to black instead of drawing stale GS texture
         }
         evictedMaxSnap = g_rd3dEvictedMaxSerial;
         if ((!fg10ExtraReq || !g_rdGpu.hasCompleteComposition) && (orderOn || g_rd3dSeq != g_rdGpu.last3dSeq || g_rd2dSeq != g_rdGpu.last2dSeq)) // FEAT-RD13 // FEAT-RD33 // FIX-FG10b // FIX-T90
@@ -3416,7 +3524,7 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
             {
                 while (!g_rdOrderQueue.empty() && g_rdOrderQueue.front().seq <= s_drawn2dSeq)
                     g_rdOrderQueue.pop_front();
-                if (g_rdOrderQueue.size() > 2u)
+                if (g_rdOrderQueue.size() > 2u && !(rdTvFxOn() && g_rdOrderQueue.front().hasTv)) // FIX-TV
                     g_rdOrderQueue.pop_front(); // drop oldest once to catch up
                 while (!g_rdOrderQueue.empty() &&
                        !rdRingCoversRanges(ringMin, ringMax, g_rdOrderQueue.front().mainRanges)) // FIX-T90
@@ -3427,11 +3535,84 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                 if (!g_rdOrderQueue.empty())
                 {
                     coverFail = 0;
-                    g_rdGpu.frames2d[0] = std::move(g_rdOrderQueue.front());
-                    g_rdOrderQueue.pop_front();
-                    chosen2dIdx = 0;
-                    v3nNew2d = true;
-                    s_orderRepeatPresents = 0u;
+                    const Rd2DFrame &frontN = g_rdOrderQueue.front();
+                    char tvSkipRule = 0; // FIX-TV
+                    if (rdTvFxOn() && g_rdGpu.hasCompleteComposition && !frontN.hasTv) // FIX-TV
+                    {
+                        if (g_rdOrderQueue.size() >= 2u && g_rdOrderQueue[1].hasTv &&
+                            g_rdOrderQueue[1].guestFlip == frontN.guestFlip)
+                        {
+                            tvSkipRule = 'a';
+                        }
+                        else if (s_tvRunActive && s_tvSnapMissCount < 6u && !frontN.mainRanges.empty())
+                        {
+                            bool nHas3d = false;
+                            const uint32_t sFirst = frontN.mainRanges.front().first;
+                            const uint32_t sLast = frontN.mainRanges.back().last;
+                            for (size_t idx = 0; idx < kRdSlotCount && !nHas3d; ++idx)
+                            {
+                                const Rd3DFrame &rf = g_rd3dRing[idx];
+                                const RdGpuSlot &gs = g_rdGpu.slots[idx];
+                                const std::vector<RdBatch> *batches = nullptr;
+                                uint32_t sMin = 0u, sMax = 0u;
+                                if (rf.seq != 0u)
+                                {
+                                    batches = &rf.batches;
+                                    sMin = rf.sMin;
+                                    sMax = rf.sMax;
+                                }
+                                else if (gs.seq != 0u)
+                                {
+                                    batches = &gs.batches;
+                                    sMin = gs.sMin;
+                                    sMax = gs.sMax;
+                                }
+                                if (!batches || batches->empty() || sMin == 0u || sMax < sFirst || sMin > sLast)
+                                    continue;
+                                for (const RdBatch &b3 : *batches)
+                                {
+                                    if (rdSerialInRanges(b3.kickSerial & 0x3FFFFFFFu, frontN.mainRanges))
+                                    {
+                                        nHas3d = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (nHas3d) // FIX-TV
+                                tvSkipRule = 'b';
+                        }
+                    }
+                    bool tvWait = false; // FIX-TV
+                    if (tvSkipRule == 0 && rdTvFxOn() && g_rdGpu.hasCompleteComposition && !frontN.hasTv &&
+                        s_tvRunActive && g_rdOrderQueue.size() == 1u && s_tvWaitCount < 2u)
+                    {
+                        tvWait = true;
+                        ++s_tvWaitCount;
+                    }
+                    if (tvSkipRule == 'a') // FIX-TV
+                    {
+                        s_tvWaitCount = 0u;
+                        g_rdOrderQueue.pop_front(); // pop N
+                        g_rdGpu.frames2d[0] = std::move(g_rdOrderQueue.front()); // adopt M
+                        g_rdOrderQueue.pop_front();
+                        chosen2dIdx = 0;
+                        v3nNew2d = true;
+                        s_orderRepeatPresents = 0u;
+                    }
+                    else if (tvSkipRule != 0)
+                    {
+                        s_tvWaitCount = 0u;
+                        g_rdOrderQueue.pop_front();
+                    }
+                    else if (!tvWait)
+                    {
+                        s_tvWaitCount = 0u;
+                        g_rdGpu.frames2d[0] = std::move(g_rdOrderQueue.front());
+                        g_rdOrderQueue.pop_front();
+                        chosen2dIdx = 0;
+                        v3nNew2d = true;
+                        s_orderRepeatPresents = 0u;
+                    }
                 }
                 else if (g_rd2dSeq != g_rdGpu.last2dSeq) // FIX-T90: self-heal after >8 repeat presents while new publishes arrive
                 {
@@ -3850,6 +4031,21 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
         g_rdGpu.local2dBatches.clear();
         g_rdGpu.frames2d[0] = Rd2DFrame{};
         g_rdGpu.frames2d[1] = Rd2DFrame{};
+        if (s_tvSnapTexId != 0u) // FIX-TV
+        {
+            g_rdc.invalidateTex(s_tvSnapTexId);
+            s_tvSnapTexId = 0u;
+        }
+#if defined(PS2X_HAS_SDL3)
+        if (rdgfx_vk::active())
+            rdgfx_vk::resetTvSnap();
+#endif
+        s_tvSnapW = 0;
+        s_tvSnapH = 0;
+        s_tvSnapFilled = false;
+        s_tvRunActive = false;
+        s_tvSnapMissCount = 0u;
+        s_tvWaitCount = 0u;
         if (s_rdInterpOn) // FEAT-FG3
         {
             s_fg3PrevGen.clear();
@@ -4002,9 +4198,12 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
 
         // FEAT-RD37: reject partially captured compositions (< 0.6 * exponential average), adapting after 4 consecutive
         // FIX-T88: in strict order mode, completeness is decided by boundary at queue time, so never reject complete frames here.
+        float tvCompX0 = 0.0f, tvCompY0 = 0.0f, tvCompX1 = 0.0f, tvCompY1 = 0.0f; // FIX-TV
+        const bool isTvComp = rdTvFxOn() && rdFindNonFullE00Batch(chosen2d.batches, chosen2d.verts, fbW, fbH, true,
+                                                                  tvCompX0, tvCompY0, tvCompX1, tvCompY1);
         const uint32_t candSerials = chosen2d.mainSerialCount; // FEAT-RD37
         bool rejectPartial = false; // FEAT-RD37
-        if (!orderOn && !(candDrawable3d == 0u && g_rdGpu.prevDrawn3dCount > 0u) &&
+        if (!isTvComp && !orderOn && !(candDrawable3d == 0u && g_rdGpu.prevDrawn3dCount > 0u) &&
             g_rdGpu.hasCompleteComposition && s_avgMainSerials > 0.0 &&
             static_cast<double>(candSerials) < 0.6 * s_avgMainSerials) // FEAT-RD37
         {
@@ -4014,7 +4213,7 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
         }
 
         // FEAT-RD34(b): if a composition would draw 0 3D batches while the previous had > 0, present the previous instead
-        bool wantKeepPrev = (candDrawable3d == 0u && g_rdGpu.prevDrawn3dCount > 0u) || rejectPartial; // FEAT-RD34 // FEAT-RD37
+        bool wantKeepPrev = !isTvComp && ((candDrawable3d == 0u && g_rdGpu.prevDrawn3dCount > 0u) || rejectPartial); // FEAT-RD34 // FEAT-RD37 // FIX-TV
         bool keepCapped = false; // FIX-E8g
         if (wantKeepPrev) // FIX-E8g
         {
@@ -4203,6 +4402,26 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
 
     if (hasNew2d) // FEAT-RD8
     {
+        if (rdTvFxOn() && fbW > 0.0f && fbH > 0.0f) // FIX-TV
+        {
+            float tvBx0 = 0.0f, tvBy0 = 0.0f, tvBx1 = 0.0f, tvBy1 = 0.0f;
+            for (const Rd2DBatch &b : g_rdGpu.local2dBatches)
+            {
+                if (!rdIsNonFullE00Batch(b, g_rdGpu.local2dScratch, fbW, fbH, true, tvBx0, tvBy0, tvBx1, tvBy1))
+                    continue;
+                const uint32_t tw = static_cast<uint32_t>((b.tex0 >> 26) & 0xFull);
+                const uint32_t th = static_cast<uint32_t>((b.tex0 >> 30) & 0xFull);
+                const float texW = (tw <= 10u) ? static_cast<float>(1u << tw) : 512.0f;
+                const float texH = (th <= 10u) ? static_cast<float>(1u << th) : 512.0f;
+                const size_t endV = std::min<size_t>(static_cast<size_t>(b.first) + b.count, g_rdGpu.local2dScratch.size());
+                for (size_t vi = b.first; vi < endV; ++vi)
+                {
+                    RdVert &vt = g_rdGpu.local2dScratch[vi];
+                    vt.uv[0] = (vt.uv[0] * texW) / fbW;
+                    vt.uv[1] = (vt.uv[1] * texH) / fbH;
+                }
+            }
+        }
         // FEAT-RD16: Hor+ 2D HUD layout when PS2X_ASPECT=fill (g_rdAspectK > 1)
         static const bool s_hudCenter = []{ const char *e = std::getenv("PS2X_RD_HUDCENTER"); return !(e && e[0] == '0'); }(); // FIX-RD64
         static const bool s_menuLayer = []{ const char *e = std::getenv("PS2X_RD_MENULAYER"); return !(e && e[0] == '0'); }(); // FIX-RD65
@@ -4393,6 +4612,16 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
             float layoutSunRect[4]{}; // FIX-SUN4
             for (Rd2DBatch &b : g_rdGpu.local2dBatches)
             {
+                float tvBx0 = 0.0f, tvBy0 = 0.0f, tvBx1 = 0.0f, tvBy1 = 0.0f; // FIX-TV
+                if (rdTvFxOn() && rdIsNonFullE00Batch(b, g_rdGpu.local2dScratch, fbW, fbH, true, tvBx0, tvBy0, tvBx1, tvBy1))
+                {
+                    if (b.scissor != 0ull)
+                    {
+                        const float n1 = std::max(0.0f, std::min(2047.0f, fbW - 1.0f));
+                        b.scissor = (b.scissor & ~(0x7FFull | (0x7FFull << 16))) | (static_cast<uint64_t>(n1) << 16);
+                    }
+                    continue;
+                }
                 float minX, maxX, minY, maxY;
                 if (!batchBounds(b, minX, maxX, minY, maxY))
                     continue;
@@ -4639,6 +4868,12 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
             const uint32_t age2d = (s_t1Used2dPubPresent > 0u && t1Present >= s_t1Used2dPubPresent) ? (t1Present - s_t1Used2dPubPresent) : 0u;
             t1LogCompAndHold(t1Present, v3nNew3d, v3nNew2d, chosen2dIdx >= 0 ? chosen2dIdx : s_t1LastChosen2d, coverFail, !usedNewComposition && g_rdGpu.hasCompleteComposition, g_rd2dSeq, g_rdGpu.last2dSeq, static_cast<uint32_t>(g_rdGpu.local2dBatches.size()), uf, ua, age2d);
         }
+        if (s_tvRunActive) // FIX-TV
+        {
+            ++s_tvSnapMissCount;
+            if (s_tvSnapMissCount >= 10u)
+                rdReleaseTvRun();
+        }
         return ps2xRdTakeoverOn();
     }
 
@@ -4657,6 +4892,49 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
     const int vh = static_cast<int>(h * scaleY);
     const bool boxClipped = (vw < rw || vh < rh); // FIX-R7
     const float fg10AspectK = (g_rdAspectK > 1.0f) ? g_rdAspectK : 1.0f; // FEAT-FG10
+    const bool tvFxOn = rdTvFxOn(); // FIX-TV
+#if defined(PS2X_HAS_SDL3)
+    if (rdgfx_vk::active())
+    {
+        rdgfx_vk::setTvSnapCapture(usedNewComposition); // FIX-TV
+        if (tvFxOn)
+        {
+            uint32_t snapId = 0u;
+            int snapW = 0, snapH = 0;
+            if (rdgfx_vk::getTvSnapTex(snapId, snapW, snapH))
+            {
+                if (s_tvSnapTexId != snapId)
+                {
+                    if (s_tvSnapTexId != 0u)
+                        g_rdc.invalidateTex(s_tvSnapTexId);
+                    s_tvSnapTexId = snapId;
+                    g_rdc.invalidateTex(s_tvSnapTexId);
+                }
+                s_tvSnapW = snapW;
+                s_tvSnapH = snapH;
+                s_tvSnapFilled = true;
+            }
+        }
+    }
+#endif
+    { // FIX-TV
+        float tvSnapBx0 = 0.0f, tvSnapBy0 = 0.0f, tvSnapBx1 = 0.0f, tvSnapBy1 = 0.0f;
+        const bool isTvCompThisFrame = tvFxOn && usedNewComposition &&
+                                       rdFindNonFullE00Batch(g_rdGpu.local2dBatches, g_rdGpu.local2dScratch,
+                                                             fbW, fbH, true,
+                                                             tvSnapBx0, tvSnapBy0, tvSnapBx1, tvSnapBy1);
+        if (isTvCompThisFrame)
+        {
+            s_tvRunActive = true;
+            s_tvSnapMissCount = 0u;
+        }
+        else if (s_tvRunActive)
+        {
+            ++s_tvSnapMissCount;
+            if (s_tvSnapMissCount >= 10u)
+                rdReleaseTvRun();
+        }
+    }
     const Fg10DrawCache &fg10ReadCache = s_fg10Caches[s_fg10ReadIdx]; // FIX-FG10c
     Fg10DrawCache &fg10RecCache = s_fg10Caches[s_fg10ReadIdx ^ 1u]; // FIX-FG10c
     bool fg10bSlotsMatch = true; // FIX-FG10b
@@ -5025,7 +5303,7 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                 const int bx0 = (x1 >= x0) ? static_cast<int>(x0) : 0;
                 const int by0 = (y1 >= y0) ? static_cast<int>(y0) : 0;
                 const int bx1 = (x1 >= x0) ? static_cast<int>(x1) : 0;
-                const int by1 = (y1 >= y0) ? static_cast<int>(y0) : 0;
+                const int by1 = (y1 >= y0) ? static_cast<int>(y1) : 0;
                 uint32_t col0 = 0u;
                 if (b.count > 0u && b.first < g_rdGpu.local2dScratch.size())
                 {
@@ -5260,7 +5538,6 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                         zte, ztst, zmsk,
                         drawn3dThisFrame ? min3dSerial : 0u, drawn3dThisFrame ? max3dSerial : 0u, fate);
         };
-
         bool scisOn = false; // FEAT-RD22
         int scisRect[4] = {0, 0, 0, 0};
         auto applyScissor = [&](uint64_t packed, bool have) -> bool // FEAT-RD22: false = batch fully outside, skip
@@ -5374,6 +5651,9 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
         {
             if (isDim)
                 *isDim = false;
+            float tvBx0 = 0.0f, tvBy0 = 0.0f, tvBx1 = 0.0f, tvBy1 = 0.0f; // FIX-TV
+            if (rdTvFxOn() && rdIsNonFullE00Batch(b, g_rdGpu.local2dScratch, fbSize[0], fbSize[1], true, tvBx0, tvBy0, tvBx1, tvBy1))
+                return false;
             if (!g_rd2dLateOn() || g_rdGpu.drawBatches.empty() || drawn3dThisFrame != 0u) // FIX-CFG2
                 return false;
             if (((b.prim >> 4) & 1ull) == 0ull || ((b.prim >> 6) & 1ull) == 0ull)
@@ -5563,9 +5843,17 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
             bool pauseSceneSub = false; // FIX-PA5
             int palFallback = 0; // FIX-RD84
             unsigned int texId = 0u;
+            bool tvSnapSub = false; // FIX-TV
             if ((b0.prim >> 4) & 1ull)
             {
-                if (isRdFbTexDisplayBatch(b0)) // FIX-RD79
+                float tvBx0 = 0.0f, tvBy0 = 0.0f, tvBx1 = 0.0f, tvBy1 = 0.0f;
+                if (rdTvFxOn() && s_tvSnapFilled && s_tvSnapTexId != 0u &&
+                    rdIsNonFullE00Batch(b0, g_rdGpu.local2dScratch, fbSize[0], fbSize[1], true, tvBx0, tvBy0, tvBx1, tvBy1))
+                {
+                    texId = s_tvSnapTexId;
+                    tvSnapSub = true;
+                }
+                else if (isRdFbTexDisplayBatch(b0)) // FIX-RD79
                 {
                     texId = rdFbTexSelectId(b0.tex0); // FIX-RD85
                     if (pauseFrame && isPauseTint(b0) && s_sceneFilled && s_sceneTexId != 0u) // FIX-PA5
@@ -5651,11 +5939,14 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                 {
                     const uint32_t wms = static_cast<uint32_t>(b0.clamp & 3ull);
                     const uint32_t wmt = static_cast<uint32_t>((b0.clamp >> 2) & 3ull);
-                    rdBindTex(texId, (wms != 0u ? 1u : 0u) | (wmt != 0u ? 2u : 0u) | ((((b0.tex1 >> 5) & 1ull) != 0ull) ? 4u : 0u) | ((((b0.tex1 >> 6) & 7ull) != 0ull) ? 8u : 0u)); // FEAT-RD15
+                    const uint32_t bindFlags = tvSnapSub // FIX-TV
+                        ? (1u | 2u | 4u | 8u)
+                        : ((wms != 0u ? 1u : 0u) | (wmt != 0u ? 2u : 0u) | ((((b0.tex1 >> 5) & 1ull) != 0ull) ? 4u : 0u) | ((((b0.tex1 >> 6) & 7ull) != 0ull) ? 8u : 0u));
+                    rdBindTex(texId, bindFlags); // FEAT-RD15 // FIX-TV
                     texVal = 1;
                     tfxVal = static_cast<int>((b0.tex0 >> 35) & 3ull);
                     if (pauseSceneSub) tfxVal = 1; // FIX-PA5
-                    tccVal = static_cast<int>((b0.tex0 >> 34) & 1ull);
+                    tccVal = tvSnapSub ? 0 : static_cast<int>((b0.tex0 >> 34) & 1ull); // FIX-TV
                 }
             }
             if (rdgfx::hasUniform(rdgfx::Uniform::Tex)) // RDG1
@@ -5904,7 +6195,10 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                         continue;
                     }
                 }
-                if (((b0.prim >> 4) & 1ull) && ps2xRdIsFbFeedback(b0.texSerial) && !isRdFbTexDisplayBatch(b0)) // FEAT-RD28b // FIX-RD79
+                float tvFbX0 = 0.0f, tvFbY0 = 0.0f, tvFbX1 = 0.0f, tvFbY1 = 0.0f; // FIX-TV
+                const bool isTvBatch0 = rdTvFxOn() && s_tvSnapFilled && s_tvSnapTexId != 0u &&
+                                        rdIsNonFullE00Batch(b0, g_rdGpu.local2dScratch, fbSize[0], fbSize[1], true, tvFbX0, tvFbY0, tvFbX1, tvFbY1);
+                if (!isTvBatch0 && ((b0.prim >> 4) & 1ull) && ps2xRdIsFbFeedback(b0.texSerial) && !isRdFbTexDisplayBatch(b0)) // FEAT-RD28b // FIX-RD79 // FIX-TV
                 {
                     if (rdbDump) rdb2d(b0, 1, b0.count); // PROBE-RD29
                     log2dReason(i2d, b0, "skip-fbFeedback"); // PROBE-RD62
@@ -5965,6 +6259,10 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                 auto resolve2dTexId = [&](const Rd2DBatch &b) -> unsigned int { // FIX-RD79
                     if (((b.prim >> 4) & 1ull) == 0ull)
                         return 0u;
+                    float tvRx0 = 0.0f, tvRy0 = 0.0f, tvRx1 = 0.0f, tvRy1 = 0.0f; // FIX-TV
+                    if (rdTvFxOn() && s_tvSnapFilled && s_tvSnapTexId != 0u &&
+                        rdIsNonFullE00Batch(b, g_rdGpu.local2dScratch, fbSize[0], fbSize[1], true, tvRx0, tvRy0, tvRx1, tvRy1))
+                        return s_tvSnapTexId;
                     if (isRdFbTexDisplayBatch(b))
                         return rdFbTexSelectId(b.tex0); // FIX-RD85
                     if (const unsigned int snapTexId = findRdSnapTex(b, false)) // FIX-RD81
@@ -5987,7 +6285,10 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                         bn.clamp != b0.clamp || bn.tex1 != b0.tex1 || bn.alpha != b0.alpha ||
                         bn.test != b0.test || bn.frame != b0.frame || bn.zbuf != b0.zbuf || bn.scissor != b0.scissor) // FEAT-RD22
                         break;
-                    if (((bn.prim >> 4) & 1ull) && ps2xRdIsFbFeedback(bn.texSerial) && !isRdFbTexDisplayBatch(bn)) // FIX-RD79
+                    float tvMx0 = 0.0f, tvMy0 = 0.0f, tvMx1 = 0.0f, tvMy1 = 0.0f; // FIX-TV
+                    const bool isTvBatchN = rdTvFxOn() && s_tvSnapFilled && s_tvSnapTexId != 0u &&
+                                            rdIsNonFullE00Batch(bn, g_rdGpu.local2dScratch, fbSize[0], fbSize[1], true, tvMx0, tvMy0, tvMx1, tvMy1);
+                    if (!isTvBatchN && ((bn.prim >> 4) & 1ull) && ps2xRdIsFbFeedback(bn.texSerial) && !isRdFbTexDisplayBatch(bn)) // FIX-RD79 // FIX-TV
                         break;
                     if (texId0 != 0u && resolve2dTexId(bn) != texId0) // PROBE-BT2 // FIX-RD79
                         break;
@@ -7727,6 +8028,7 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
             }
         }
         { // FEAT-RD36: drop next frame's full-screen clear from the 2D tail
+            const bool tvFxOn = rdTvFxOn(); // FIX-TV
             const float vpW = (fbSize[0] > 0.0f) ? fbSize[0] : 512.0f;
             const float vpH = (fbSize[1] > 0.0f) ? fbSize[1] : 448.0f;
             for (size_t k = i2d; k < n2d; ++k)
@@ -7770,6 +8072,22 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                     continue;
                 if (!abeOff && maxA < 0x80u)
                     continue;
+                if (tvFxOn) // FIX-TV
+                {
+                    bool hasTvQuadAfter = false;
+                    for (size_t m = k + 1u; m < n2d; ++m)
+                    {
+                        const Rd2DBatch &bt = g_rdGpu.local2dBatches[m];
+                        float tx0 = 0.0f, ty0 = 0.0f, tx1 = 0.0f, ty1 = 0.0f;
+                        if (rdIsNonFullE00Batch(bt, g_rdGpu.local2dScratch, vpW, vpH, true, tx0, ty0, tx1, ty1))
+                        {
+                            hasTvQuadAfter = true;
+                            break;
+                        }
+                    }
+                    if (hasTvQuadAfter)
+                        continue;
+                }
                 n2d = k;
                 ++s_tailClearsDropped;
                 break;
@@ -7793,9 +8111,9 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
             rdgfx::bindVertexArray(g_rdGpu.vao2d); // RDG1
             for (size_t idx : deferred2d)
             {
+                const Rd2DBatch &b0 = g_rdGpu.local2dBatches[idx];
                 if (!allow2dIdx(idx)) // PROBE-RD83
                     continue;
-                const Rd2DBatch &b0 = g_rdGpu.local2dBatches[idx];
                 if (!applyScissor(b0.scissor, true))
                     continue;
                 emit2dBatch(idx, b0, b0.count, idx + 1, true, false);
