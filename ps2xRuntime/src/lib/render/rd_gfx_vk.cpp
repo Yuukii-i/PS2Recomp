@@ -80,6 +80,18 @@ extern "C" void ps2xRdDrawProfAddFg9Bind(int64_t pipeLookTicks, uint64_t pipeLoo
                                          int64_t bindVbIbTicks, uint64_t bindVbIbCnt,
                                          int64_t dynStateTicks, uint64_t dynStateCnt,
                                          int64_t pushConstTicks, uint64_t pushConstCnt); // PROBE-FG9
+// FIX-TV
+extern void ps2xRdGetPresentSize(uint32_t &w, uint32_t &h);
+static inline bool rdTvFxOn()
+{
+    static const bool s_on = []() {
+        extern void ps2xLoadConfig();
+        ps2xLoadConfig();
+        const char *e = std::getenv("PS2X_RD_TVFX");
+        return !(e && e[0] == '0');
+    }();
+    return s_on;
+}
 static inline bool fg6StateCacheEnabled() // FEAT-FG6
 {
     static const bool s_on = []() {
@@ -655,6 +667,13 @@ struct RdVkState
     std::vector<VkCommandBuffer> frameUploadCmd; // FIX-V3G
     std::vector<BufferCopy> stagingRings; // FIX-V3D
     std::vector<VkDeviceSize> stagingCursors; // FIX-V3D
+
+    // FIX-TV
+    uint32_t tvSnapTexId = 0u;
+    int tvSnapW = 0;
+    int tvSnapH = 0;
+    bool tvSnapValid = false;
+    bool tvSnapCapture = false;
 
     // Debug stats
     bool logEnabled = false;
@@ -3059,6 +3078,7 @@ void beginFrame()
     }
     ++s_vk.enhHostFrame; // FEAT-FSR1
     s_vk.enh3dCount = 0; // FEAT-ENH2
+    s_vk.tvSnapCapture = false; // FIX-TV
     invalidateCommandBufferState(); // PERF-RDG4R
     s_vk.cachedDescSet = VK_NULL_HANDLE;
 
@@ -3412,6 +3432,28 @@ void endFrame()
                     static_cast<unsigned>(s_vk.probeDrawOrder.size()), runs);
     }
 
+    // FIX-TV
+    if (rdTvFxOn() && s_vk.tvSnapCapture && s_vk.targetW != 0u && s_vk.targetH != 0u)
+    {
+        uint32_t pw = 0u, ph = 0u;
+        ::ps2xRdGetPresentSize(pw, ph);
+        const int wantW = (pw > 0u) ? static_cast<int>(pw * 2u) : 1024;
+        const int wantH = (ph > 0u) ? static_cast<int>(ph * 2u) : 896;
+        if (s_vk.tvSnapTexId == 0u || s_vk.tvSnapW != wantW || s_vk.tvSnapH != wantH)
+        {
+            if (s_vk.tvSnapTexId != 0u)
+            {
+                rdgfx_vk::freeTexture(s_vk.tvSnapTexId);
+                s_vk.tvSnapTexId = 0u;
+            }
+            SamplerKey copySamp{rdgfx::TextureFilter::Linear, rdgfx::TextureFilter::Linear,
+                                rdgfx::TextureWrap::Clamp, rdgfx::TextureWrap::Clamp};
+            s_vk.tvSnapTexId = createTexture2DInternal(nullptr, wantW, wantH, 1u, copySamp, false);
+            s_vk.tvSnapW = (s_vk.tvSnapTexId != 0u) ? wantW : 0;
+            s_vk.tvSnapH = (s_vk.tvSnapTexId != 0u) ? wantH : 0;
+        }
+    }
+
     // FIX-V3G: submit batched upload commands before main frame command buffer
     if (s_vk.curFrame < s_vk.frameUploadCmd.size() && s_vk.frameUploadCmd[s_vk.curFrame] != VK_NULL_HANDLE)
     {
@@ -3452,10 +3494,15 @@ void endFrame()
     }
     else if (s_vk.firstPassInFrame)
     {
-        ensureRenderPass(true, 0.0f, 0.0f, 0.0f, 1.0f);
-        vkCmdEndRendering(s_vk.cmd);
-        s_vk.inRenderPass = false;
-        invalidateCommandBufferState(); // PERF-RDG4R
+        const bool useMsaa = (s_vk.msaaSamples > VK_SAMPLE_COUNT_1_BIT && s_vk.resolveImage != VK_NULL_HANDLE);
+        const VkImageLayout curLayout = useMsaa ? s_vk.resolveLayout : s_vk.colorLayout;
+        if (curLayout == VK_IMAGE_LAYOUT_UNDEFINED)
+        {
+            ensureRenderPass(true, 0.0f, 0.0f, 0.0f, 1.0f);
+            vkCmdEndRendering(s_vk.cmd);
+            s_vk.inRenderPass = false;
+            invalidateCommandBufferState(); // PERF-RDG4R
+        }
     }
 
     const bool useMsaa = (s_vk.msaaSamples > VK_SAMPLE_COUNT_1_BIT && s_vk.resolveImage != VK_NULL_HANDLE); // RDG2B
@@ -3467,6 +3514,39 @@ void endFrame()
                  VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
                  srcLayout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     srcLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+
+    // FIX-TV
+    if (rdTvFxOn() && s_vk.tvSnapCapture)
+    {
+        const GpuTexture *snapTex = (s_vk.tvSnapTexId != 0u) ? s_vk.textures.find(s_vk.tvSnapTexId) : nullptr;
+        if (snapTex && srcImage != VK_NULL_HANDLE && s_vk.targetW != 0u && s_vk.targetH != 0u &&
+            s_vk.tvSnapW > 0 && s_vk.tvSnapH > 0)
+        {
+            imageBarrier(s_vk.cmd, snapTex->image, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+                         VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+
+            VkImageBlit snapBlit{};
+            snapBlit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            snapBlit.srcOffsets[0] = {0, 0, 0};
+            snapBlit.srcOffsets[1] = {static_cast<int32_t>(s_vk.targetW), static_cast<int32_t>(s_vk.targetH), 1};
+            snapBlit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            snapBlit.dstOffsets[0] = {0, 0, 0};
+            snapBlit.dstOffsets[1] = {s_vk.tvSnapW, s_vk.tvSnapH, 1};
+            vkCmdBlitImage(s_vk.cmd,
+                           srcImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                           snapTex->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                           1, &snapBlit, VK_FILTER_LINEAR);
+
+            imageBarrier(s_vk.cmd, snapTex->image, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                         VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+
+            s_vk.tvSnapValid = true;
+        }
+    }
 
     imageBarrier(s_vk.cmd, s_vk.swapImage, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
                  VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
@@ -5449,10 +5529,15 @@ bool copyBackbufferToTexture(rdgfx::BackbufferCopyState &state,
     }
     else if (s_vk.firstPassInFrame)
     {
-        ensureRenderPass(true, 0.0f, 0.0f, 0.0f, 1.0f);
-        vkCmdEndRendering(s_vk.cmd);
-        s_vk.inRenderPass = false;
-        invalidateCommandBufferState(); // PERF-RDG4R
+        const bool useMsaa = (s_vk.msaaSamples > VK_SAMPLE_COUNT_1_BIT && s_vk.resolveImage != VK_NULL_HANDLE);
+        const VkImageLayout curLayout = useMsaa ? s_vk.resolveLayout : s_vk.colorLayout;
+        if (curLayout == VK_IMAGE_LAYOUT_UNDEFINED)
+        {
+            ensureRenderPass(true, 0.0f, 0.0f, 0.0f, 1.0f);
+            vkCmdEndRendering(s_vk.cmd);
+            s_vk.inRenderPass = false;
+            invalidateCommandBufferState(); // PERF-RDG4R
+        }
     }
 
     const bool useMsaa = (s_vk.msaaSamples > VK_SAMPLE_COUNT_1_BIT && s_vk.resolveImage != VK_NULL_HANDLE);
@@ -5498,6 +5583,33 @@ bool copyBackbufferToTexture(rdgfx::BackbufferCopyState &state,
 }
 
 void endBackbufferCopy(const rdgfx::BackbufferCopyState &) {}
+
+// FIX-TV
+void setTvSnapCapture(bool capture)
+{
+    s_vk.tvSnapCapture = capture;
+}
+
+bool getTvSnapTex(uint32_t &outTexId, int &outW, int &outH)
+{
+    if (!s_vk.tvSnapValid || s_vk.tvSnapTexId == 0u || s_vk.tvSnapW <= 0 || s_vk.tvSnapH <= 0)
+        return false;
+    outTexId = s_vk.tvSnapTexId;
+    outW = s_vk.tvSnapW;
+    outH = s_vk.tvSnapH;
+    return true;
+}
+
+void clearTvSnapValid()
+{
+    s_vk.tvSnapValid = false;
+}
+
+void resetTvSnap()
+{
+    s_vk.tvSnapValid = false;
+    s_vk.tvSnapCapture = false;
+}
 
 uint32_t getLastError() { return 0u; }
 
