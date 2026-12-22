@@ -18,12 +18,20 @@ extern bool g_ps2Ft2On; extern "C" void ps2_ft2_ev(uint32_t type, uint64_t arg);
 extern void ps2xSafeLog(const char *fmt, ...);
 extern "C" void ps2x_sched_apply(int flags); // PERF-LU: probe_prof.cpp
 extern std::atomic<uint64_t> g_waitTicks[8]; // PROBE-KF, defined in ps2_memory.cpp
+extern std::atomic<uint64_t> g_stallTicks[8]; // PROBE-STALL1
 extern bool g_gwOn; extern "C" int ps2_gw_sw(int cat); extern "C" void ps2_gw_mark(); extern "C" void ps2_gw_tick(); // PROBE-GW, defined in gs_frontend.cpp
 
 // PERF-GK: optional asynchronous GS (PS2X_GS_ASYNC=1). drain() hands the sorted packets to a worker thread that runs the
 // process function (GS rasterization) so the EE/VU1 thread no longer pays for drawing. File-static state only (no header change).
 namespace
 {
+struct GsAsyncCb // FIX-STUDIO3
+{ // FIX-STUDIO3
+    uint64_t ticket = 0; // FIX-STUDIO3
+    void (*fn)(void *) = nullptr; // FIX-STUDIO3
+    void *user = nullptr; // FIX-STUDIO3
+}; // FIX-STUDIO3
+
 struct GsAsyncState
 {
     std::mutex m;
@@ -40,6 +48,9 @@ struct GsAsyncState
     bool busy = false;
     bool started = false;
     std::function<void(const uint8_t *, uint32_t)> fn;
+    std::deque<GsAsyncCb> cbs; // FIX-STUDIO3
+    uint32_t runningCbs = 0;   // FIX-STUDIO3
+    std::atomic<bool> hasPendingCbs{false}; // FIX-STUDIO3
 };
 
 // PERF-GQ: the GS thread is only ~70% busy but the 8 MB queue filled during texture-upload bursts and blocked the VIF1/VU1 worker (and through the VIF1
@@ -295,6 +306,31 @@ void gsFlushPending()
     t_gsPendingBytes = 0;
 }
 
+void runDueCallbacksLocked(GsAsyncState &st, std::unique_lock<std::mutex> &lock, uint64_t upToTicket, std::vector<GsAsyncCb> &tmp) // FIX-STUDIO3
+{ // FIX-STUDIO3
+    tmp.clear(); // FIX-STUDIO3
+    while (!st.cbs.empty() && st.cbs.front().ticket <= upToTicket) // FIX-STUDIO3
+    { // FIX-STUDIO3
+        tmp.push_back(st.cbs.front()); // FIX-STUDIO3
+        st.cbs.pop_front(); // FIX-STUDIO3
+    } // FIX-STUDIO3
+    st.hasPendingCbs.store(!st.cbs.empty(), std::memory_order_release); // FIX-STUDIO3
+    if (tmp.empty()) // FIX-STUDIO3
+        return; // FIX-STUDIO3
+    ++st.runningCbs; // FIX-STUDIO3
+    lock.unlock(); // FIX-STUDIO3
+    for (const auto &cb : tmp) // FIX-STUDIO3
+    { // FIX-STUDIO3
+        if (cb.fn) // FIX-STUDIO3
+            cb.fn(cb.user); // FIX-STUDIO3
+    } // FIX-STUDIO3
+    tmp.clear(); // FIX-STUDIO3
+    lock.lock(); // FIX-STUDIO3
+    --st.runningCbs; // FIX-STUDIO3
+    if (st.idleWaiters != 0u) // FIX-STUDIO3
+        st.cvIdle.notify_all(); // FIX-STUDIO3
+} // FIX-STUDIO3
+
 void gsAsyncWorker()
 {
     ThreadNaming::SetCurrentThreadName("GsWorker");
@@ -313,6 +349,7 @@ void gsAsyncWorker()
     if (g_gwOn) ps2_gw_mark(); // PROBE-GW
     GsAsyncState &st = gsAsync();
     std::unique_lock<std::mutex> lock(st.m);
+    std::vector<GsAsyncCb> dueCbs; // FIX-STUDIO3
 
     if (!gsBatchPopEnabled())
     {
@@ -338,6 +375,8 @@ void gsAsyncWorker()
             lock.lock();
             st.queuedBytes -= pktSize;
             ++st.processedPkts;
+            if (st.hasPendingCbs.load(std::memory_order_relaxed)) // FIX-STUDIO3
+                runDueCallbacksLocked(st, lock, st.processedPkts, dueCbs); // FIX-STUDIO3
             st.busy = false;
             // PERF-GH: a producer blocked on the byte limit only needs to hear about it once a good part of the queue is drained (it used to be woken after every
             // packet, pushed one packet and blocked again: a context switch per packet while the GS thread was the bottleneck). Fence and ticket waiters keep their wake-ups.
@@ -384,6 +423,7 @@ void gsAsyncWorker()
             flushRecycleStash();
         }
         const uint64_t batchCount = static_cast<uint64_t>(batch.size());
+        const uint64_t start = st.processedPkts; // FIX-STUDIO3
         st.busy = true;
         lock.unlock();
 
@@ -391,6 +431,12 @@ void gsAsyncWorker()
         for (size_t i = 0; i < batch.size(); ++i)
         {
             st.fn(batch[i].data(), static_cast<uint32_t>(batch[i].size()));
+            if (st.hasPendingCbs.load(std::memory_order_acquire)) // FIX-STUDIO3
+            { // FIX-STUDIO3
+                lock.lock(); // FIX-STUDIO3
+                runDueCallbacksLocked(st, lock, start + static_cast<uint64_t>(i) + 1ull, dueCbs); // FIX-STUDIO3
+                lock.unlock(); // FIX-STUDIO3
+            } // FIX-STUDIO3
         }
         const uint64_t busyTicks = __rdtsc() - gqB0;
 
@@ -412,6 +458,8 @@ void gsAsyncWorker()
         lock.lock();
         st.queuedBytes -= batchBytes;
         st.processedPkts += batchCount;
+        if (st.hasPendingCbs.load(std::memory_order_relaxed)) // FIX-STUDIO3
+            runDueCallbacksLocked(st, lock, st.processedPkts, dueCbs); // FIX-STUDIO3
         st.busy = false;
         if (st.idleWaiters != 0u && (st.ticketWaiters != 0u || st.q.empty() || st.queuedBytes <= kGsAsyncMaxBytes / 4u * 3u))
             st.cvIdle.notify_all();
@@ -432,7 +480,10 @@ extern "C" void ps2_gs_async_fence()
         return;
     const uint64_t kfT0 = __rdtsc(); // PROBE-KF
     ++st.idleWaiters;
-    st.cvIdle.wait(lock, [&] { return st.q.empty() && !st.busy; });
+    st.cvIdle.wait(lock, [&] { // FIX-STUDIO3
+        return st.q.empty() && !st.busy && st.runningCbs == 0u && // FIX-STUDIO3
+               (st.cbs.empty() || st.cbs.front().ticket > st.processedPkts); // FIX-STUDIO3
+    }); // FIX-STUDIO3
     --st.idleWaiters;
     g_waitTicks[2].fetch_add(__rdtsc() - kfT0, std::memory_order_relaxed);
 }
@@ -476,10 +527,37 @@ extern "C" void ps2_gs_async_wait_ticket(uint64_t ticket)
     std::unique_lock<std::mutex> lock(st.m);
     ++st.idleWaiters;
     ++st.ticketWaiters;
-    st.cvIdle.wait(lock, [&] { return st.processedPkts >= ticket; });
+    const uint64_t stallT0 = __rdtsc(); // PROBE-STALL1
+    st.cvIdle.wait(lock, [&] { // FIX-STUDIO3
+        return st.processedPkts >= ticket && st.runningCbs == 0u && // FIX-STUDIO3
+               (st.cbs.empty() || st.cbs.front().ticket > ticket); // FIX-STUDIO3
+    }); // FIX-STUDIO3
+    g_stallTicks[0].fetch_add(__rdtsc() - stallT0, std::memory_order_relaxed); // PROBE-STALL1
     --st.ticketWaiters;
     --st.idleWaiters;
 }
+
+extern "C" bool ps2_gs_async_post(void (*fn)(void *), void *user) // FIX-STUDIO3
+{ // FIX-STUDIO3
+    if (!gsAsyncEnabledFast() || !s_gsAsyncStarted.load(std::memory_order_acquire)) // FIX-STUDIO3
+        return false; // FIX-STUDIO3
+    gsFlushPending(); // FIX-STUDIO3
+    GsAsyncState &st = gsAsync(); // FIX-STUDIO3
+    std::unique_lock<std::mutex> lock(st.m); // FIX-STUDIO3
+    if (!st.started) // FIX-STUDIO3
+        return false; // FIX-STUDIO3
+    const uint64_t ticket = st.enqueuedPkts; // FIX-STUDIO3
+    if (ticket <= st.processedPkts && st.q.empty() && !st.busy) // FIX-STUDIO3
+    { // FIX-STUDIO3
+        lock.unlock(); // FIX-STUDIO3
+        if (fn) // FIX-STUDIO3
+            fn(user); // FIX-STUDIO3
+        return true; // FIX-STUDIO3
+    } // FIX-STUDIO3
+    st.cbs.push_back(GsAsyncCb{ticket, fn, user}); // FIX-STUDIO3
+    st.hasPendingCbs.store(true, std::memory_order_release); // FIX-STUDIO3
+    return true; // FIX-STUDIO3
+} // FIX-STUDIO3
 
 GifArbiter::GifArbiter(ProcessPacketFn processFn)
     : m_processFn(std::move(processFn))

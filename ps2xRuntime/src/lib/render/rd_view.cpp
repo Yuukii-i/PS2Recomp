@@ -9,7 +9,13 @@
 extern "C" __declspec(dllimport) int __stdcall QueryPerformanceCounter(long long *lpPerformanceCount); // FIX-RD90
 extern "C" __declspec(dllimport) int __stdcall QueryPerformanceFrequency(long long *lpFrequency); // FIX-RD90
 #endif
-static bool g_rdAlwaysFunc = false; // FEAT-RD20
+#include <cstdlib> // FIX-T221
+static int g_rdAlwaysFunc = 0; // FEAT-RD20 // FIX-T221: 0 = LEQUAL, 1 = ALWAYS, 2 = LESS (was bool)
+static bool rdT221GreaterOn() // FIX-T221
+{
+    static const bool on = [] { const char *e = std::getenv("PS2X_RD_2DGREATER"); return !(e && e[0] == '0'); }();
+    return on;
+}
 
 #include <algorithm>
 #include <atomic> // FEAT-RD8
@@ -27,8 +33,21 @@ static bool g_rdAlwaysFunc = false; // FEAT-RD20
 #include <vector>
 
 extern void ps2xSafeLog(const char *fmt, ...); // FEAT-RD1
+extern "C" double ps2xProbeNowMs(); // PROBE-STALL2
+extern std::atomic<uint64_t> g_mem4CpuShrinks; // FIX-MEM4
+static uint64_t g_mem4GpuShrinks = 0ull; // FIX-MEM4
+static inline bool ringShrinkOn() // FIX-MEM4
+{
+    static const bool s_on = []() { // FIX-MEM4
+        const char *e = std::getenv("PS2X_RING_SHRINK"); // FIX-MEM4
+        return !(e && e[0] == '0' && e[1] == '\0'); // FIX-MEM4
+    }(); // FIX-MEM4
+    return s_on; // FIX-MEM4
+}
 extern void ps2xCadenceRecordPic(uint64_t seq, uint64_t seq3d, uint64_t seq2d, int64_t step, int stepBucket, int why); // FIX-T88
 extern unsigned int ps2xRdGetTextureForBatch(uint32_t serial, uint64_t tex0, uint64_t texa); // FEAT-RD5
+extern bool ps2xRdIsUniformBlackTex(uint32_t serial); // FIX-T217
+extern const uint8_t *ps2xEeRdram(); // FIX-T201d
 #if defined(PS2X_HAS_SDL3)
 namespace rdgfx_vk
 {
@@ -40,12 +59,52 @@ bool getTvSnapTex(uint32_t &outTexId, int &outW, int &outH);
 void clearTvSnapValid();
 void resetTvSnap();
 }
+namespace rdgfx // FIX-T191
+{
+bool drawHybridDof(const float *maskDepths, const float *maskAlphas, const uint8_t *maskAlways, uint32_t maskCount,
+                   const float *compDepths, const float *compFixes, const uint8_t *compAlways, uint32_t compCount,
+                   uint32_t comp44Count, float comp44Alpha, bool zLessEqual, int levels,
+                   int vx, int vy, int vw, int vh); // FIX-T194
+bool drawCsBlur(const RdEnhanceFrame &frame); // FEAT-T222
+} // namespace rdgfx
 #else
 // FEAT-ENH1: no-op fallback for non-Vulkan builds
 void ps2xEnhanceApply(const RdEnhanceFrame &frame) { (void)frame; }
 bool ps2xEnhanceFgImages(RdEnhanceFgImages &out) { out = RdEnhanceFgImages{}; return false; } // FEAT-FSR1
 bool ps2xRdSunLastDir(float outDir[3], float outCam[3]) { (void)outDir; (void)outCam; return false; } // FEAT-LIGHT1
+namespace rdgfx // FIX-T191
+{
+static inline bool drawHybridDof(const float *, const float *, const uint8_t *, uint32_t,
+                                 const float *, const float *, const uint8_t *, uint32_t,
+                                 uint32_t, float, bool, int, int, int, int, int) { return false; } // FIX-T194
+static inline bool drawCsBlur(const RdEnhanceFrame &) { return false; } // FEAT-T222
+} // namespace rdgfx
 #endif
+
+// FEAT-T222: cutscene motion blur wanted this frame (feature on AND a story cutscene is active, or forced for tests)
+bool ps2xCsBlurWanted()
+{
+    static const bool s_on = []() {
+        extern void ps2xLoadConfig();
+        ps2xLoadConfig();
+        const char *e = std::getenv("PS2X_CS_BLUR");
+        return !(e && e[0] == '0');
+    }();
+    if (!s_on)
+        return false;
+    static const bool s_force = []() {
+        const char *e = std::getenv("PS2X_CS_BLUR_FORCE");
+        return e && e[0] == '1';
+    }();
+    if (s_force)
+        return true;
+    const uint8_t *const rdram = ps2xEeRdram();
+    if (rdram == nullptr)
+        return false;
+    const uint8_t b1 = *reinterpret_cast<const volatile uint8_t *>(rdram + 0x74B226u);
+    const uint8_t b2 = *reinterpret_cast<const volatile uint8_t *>(rdram + 0x6493C0u);
+    return b1 != 0u && b2 != 0u; // same signal as cutsceneActive
+}
 
 // PROBE-PACE2
 static inline bool pace2Enabled()
@@ -322,6 +381,99 @@ extern "C" void ps2xRdDrawProfAddFg9Bind(int64_t pipeLookTicks, uint64_t pipeLoo
 extern void ps2xRdBt2SetKind(int kind); // PROBE-BT2
 extern bool ps2xRdIsDisplayFbp(uint32_t fbp); // FEAT-RD19
 extern bool ps2xRdHasDisplayFbp(); // FEAT-RD19
+enum RdDofKind { kDofNone = 0, kDofCopy = 1, kDofMask = 2, kDofComposite = 3 }; // FIX-T181
+static inline RdDofKind rdClassifyDofBatch(uint64_t prim, uint64_t tex0, uint64_t frame, uint64_t alpha, uint64_t test) // FIX-T181
+{
+    if (((prim >> 4) & 1ull) == 0ull)
+    {
+        const bool isMask = (((prim >> 6) & 1ull) != 0ull) &&
+                            ((alpha & 0xFFull) == 0x64ull) &&
+                            (((alpha >> 32) & 0xFFull) == 0ull) &&
+                            ((test & 0x300Full) == 0x1001ull);
+        return isMask ? kDofMask : kDofNone;
+    }
+    const uint32_t psm = static_cast<uint32_t>((tex0 >> 20) & 0x3Full);
+    if (psm != 0u)
+        return kDofNone;
+    const uint32_t fbp = static_cast<uint32_t>(frame & 0x1FFull);
+    const uint32_t tbp0 = static_cast<uint32_t>(tex0 & 0x3FFFull);
+    const uint32_t tw = static_cast<uint32_t>((tex0 >> 26) & 0xFull);
+    const uint32_t th = static_cast<uint32_t>((tex0 >> 30) & 0xFull);
+    if (fbp == 0x150u)
+    {
+        if (tbp0 == 0x2A00u && tw == 10u && th == 10u)
+            return kDofCopy;
+        if ((tbp0 & 31u) == 0u)
+        {
+            const uint32_t srcFbp = tbp0 >> 5;
+            if (srcFbp != 0x150u && ps2xRdIsDisplayFbp(srcFbp))
+                return kDofCopy;
+        }
+        return kDofNone;
+    }
+    if (tbp0 == 0x2A00u && tw == 10u && th == 10u)
+        return kDofComposite;
+    return kDofNone;
+}
+// FIX-T191: convert GS sprite Z to rd [0,1] depth using the exact rd.vert uMode2d==2 mapping
+static inline float rdGsZToDepth(float gsZ, float vpScaleZ, float vpOffsetZ, float flipZ)
+{
+    if (std::fabs(vpScaleZ) <= 1e-6f)
+        return 0.5f;
+    const float ndcZ = std::clamp(((gsZ - vpOffsetZ) / vpScaleZ) * flipZ, -1.0f, 1.0f);
+    return (ndcZ + 1.0f) * 0.5f;
+}
+static inline bool rdDofNativeOn() // FIX-T181
+{
+    static const bool s_on = []() {
+        extern void ps2xLoadConfig();
+        ps2xLoadConfig();
+        const char *e = std::getenv("PS2X_RD_DOF");
+        return !(e && e[0] == '0');
+    }();
+    return s_on;
+}
+static inline bool rdDofNative2dOn() // FIX-T181
+{
+    return rdDofNativeOn();
+}
+
+static inline bool rdDofSkipOn() // T144: default ON, PS2X_RD_DOFSKIP=0 disables
+{
+    static const bool s_on = []() {
+        const char *e = std::getenv("PS2X_RD_DOFSKIP");
+        return !(e && e[0] == '0');
+    }();
+    return s_on;
+}
+
+static inline bool rdIsDofSkipBatch(uint64_t prim, uint64_t tex0, uint64_t frame, uint64_t alpha, uint64_t test) // T144 // FIX-T146
+{
+    if (((prim >> 4) & 1ull) == 0ull)
+    {
+        return (((prim >> 6) & 1ull) != 0ull) &&
+               ((alpha & 0xFFull) == 0x64ull) &&
+               (((alpha >> 32) & 0xFFull) == 0ull) &&
+               ((test & 0x300Full) == 0x1001ull); // FIX-T146
+    }
+    const uint32_t psm = static_cast<uint32_t>((tex0 >> 20) & 0x3Full);
+    if (psm != 0u)
+        return false;
+    const uint32_t tbp0 = static_cast<uint32_t>(tex0 & 0x3FFFull);
+    const uint32_t tw = static_cast<uint32_t>((tex0 >> 26) & 0xFull);
+    const uint32_t th = static_cast<uint32_t>((tex0 >> 30) & 0xFull);
+    if (tbp0 == 0x2A00u && tw == 10u && th == 10u)
+        return true;
+    const uint32_t fbp = static_cast<uint32_t>(frame & 0x1FFull);
+    if (fbp == 0x150u && (tbp0 & 31u) == 0u)
+    {
+        const uint32_t srcFbp = tbp0 >> 5;
+        if (srcFbp != 0x150u && ps2xRdIsDisplayFbp(srcFbp))
+            return true;
+    }
+    return false;
+}
+
 extern bool ps2xRdLookupState(uint32_t serial, uint64_t &prim, uint64_t &alpha, uint64_t &test, uint64_t &frame,
                               uint64_t &zbuf, uint64_t &tex0, uint64_t &tex1, uint64_t &clamp, uint64_t &texa, uint64_t &fba); // FEAT-RD17
 extern bool ps2xRdLookupXyoff(uint32_t serial, uint64_t &xyoff); // FEAT-RD21
@@ -868,6 +1020,7 @@ struct RdGpuSlot // FEAT-RD14
     unsigned int ebo = 0;
     size_t vboCapVerts = 0;
     size_t eboCapIndices = 0;
+    size_t peakVerts = 0, peakIdx = 0; // FIX-MEM4
     size_t vertCount = 0;
     size_t indexCount = 0;
     uint64_t seq = 0;
@@ -1655,24 +1808,75 @@ void uploadRdSlot(RdGpuSlot &slot, const std::vector<RdVert> &verts, const std::
     }
 
     const size_t idxElemSize = idx32 ? sizeof(uint32_t) : sizeof(uint16_t); // FIX-RD90
+    const bool shrinkOn = ringShrinkOn(); // FIX-MEM4
+    if (shrinkOn) // FIX-MEM4
+    {
+        slot.peakVerts = std::max(nv, slot.peakVerts - slot.peakVerts / 128u); // FIX-MEM4
+        slot.peakIdx = std::max(nIdx, slot.peakIdx - slot.peakIdx / 128u); // FIX-MEM4
+    }
     bool rebindVao = false;
     if (nv > slot.vboCapVerts)
     {
         if (slot.vbo != 0)
             rdgfx::freeVertexBuffer(slot.vbo); // RDG1
-        const size_t newCap = std::max<size_t>(nv, slot.vboCapVerts ? slot.vboCapVerts * 2 : 4096);
+        const size_t newCap = shrinkOn // FIX-MEM4
+            ? std::max<size_t>(nv + nv / 4u, 4096u) // FIX-MEM4
+            : std::max<size_t>(nv, slot.vboCapVerts ? slot.vboCapVerts * 2 : 4096);
         slot.vbo = rdgfx::createVertexBuffer(nullptr, static_cast<int>(newCap * sizeof(RdVert)), true); // RDG1
         slot.vboCapVerts = newCap;
         rebindVao = true;
+    }
+    else if (shrinkOn && slot.vboCapVerts > 2u * slot.peakVerts + 16384u) // FIX-MEM4
+    {
+        if (slot.vbo != 0) // FIX-MEM4
+            rdgfx::freeVertexBuffer(slot.vbo); // FIX-MEM4
+        const size_t newCap = std::max(nv, slot.peakVerts + slot.peakVerts / 4u); // FIX-MEM4
+        slot.vbo = rdgfx::createVertexBuffer(nullptr, static_cast<int>(newCap * sizeof(RdVert)), true); // FIX-MEM4
+        slot.vboCapVerts = newCap; // FIX-MEM4
+        rebindVao = true; // FIX-MEM4
+        ++g_mem4GpuShrinks; // FIX-MEM4
     }
     if (nIdx > slot.eboCapIndices)
     {
         if (slot.ebo != 0)
             rdgfx::freeIndexBuffer(slot.ebo); // RDG1
-        const size_t newCap = std::max<size_t>(nIdx, slot.eboCapIndices ? slot.eboCapIndices * 2 : 8192);
+        const size_t newCap = shrinkOn // FIX-MEM4
+            ? std::max<size_t>(nIdx + nIdx / 4u, 8192u) // FIX-MEM4
+            : std::max<size_t>(nIdx, slot.eboCapIndices ? slot.eboCapIndices * 2 : 8192);
         slot.ebo = rdgfx::createIndexBuffer(nullptr, static_cast<int>(newCap * idxElemSize), true); // FIX-RD90 // RDG1
         slot.eboCapIndices = newCap;
         rebindVao = true;
+    }
+    else if (shrinkOn && slot.eboCapIndices > 2u * slot.peakIdx + 32768u) // FIX-MEM4
+    {
+        if (slot.ebo != 0) // FIX-MEM4
+            rdgfx::freeIndexBuffer(slot.ebo); // FIX-MEM4
+        const size_t newCap = std::max(nIdx, slot.peakIdx + slot.peakIdx / 4u); // FIX-MEM4
+        slot.ebo = rdgfx::createIndexBuffer(nullptr, static_cast<int>(newCap * idxElemSize), true); // FIX-MEM4
+        slot.eboCapIndices = newCap; // FIX-MEM4
+        rebindVao = true; // FIX-MEM4
+        ++g_mem4GpuShrinks; // FIX-MEM4
+    }
+    static const bool s_memLog = []() { // FIX-MEM4
+        const char *e = std::getenv("PS2X_MEM_LOG"); // FIX-MEM4
+        return e && e[0] == '1'; // FIX-MEM4
+    }(); // FIX-MEM4
+    if (s_memLog) // FIX-MEM4
+    {
+        static auto s_lastLog = std::chrono::steady_clock::now(); // FIX-MEM4
+        const auto now = std::chrono::steady_clock::now(); // FIX-MEM4
+        if (std::chrono::duration_cast<std::chrono::seconds>(now - s_lastLog).count() >= 30) // FIX-MEM4
+        {
+            s_lastLog = now; // FIX-MEM4
+            size_t totalBytes = 0u; // FIX-MEM4
+            for (size_t i = 0u; i < kRdSlotCount; ++i) // FIX-MEM4
+                totalBytes += g_rdGpu.slots[i].vboCapVerts * sizeof(RdVert) + g_rdGpu.slots[i].eboCapIndices * 4u; // FIX-MEM4
+            const double gpuCapMB = static_cast<double>(totalBytes) / (1024.0 * 1024.0); // FIX-MEM4
+            ps2xSafeLog("[mem] ring: cpuShrinks=%llu gpuShrinks=%llu gpuCapMB=%.1f\n", // FIX-MEM4
+                        static_cast<unsigned long long>(g_mem4CpuShrinks.load(std::memory_order_relaxed)), // FIX-MEM4
+                        static_cast<unsigned long long>(g_mem4GpuShrinks), // FIX-MEM4
+                        gpuCapMB); // FIX-MEM4
+        }
     }
     if (rebindVao)
     {
@@ -1705,6 +1909,10 @@ void uploadRdSlot(RdGpuSlot &slot, const std::vector<RdVert> &verts, const std::
 #endif
 }
 } // namespace
+void rdForgetTexParams(unsigned int texId) // FIX-MEM2b
+{ // FIX-MEM2b
+    g_rdc.invalidateTex(texId); // FIX-MEM2b
+} // FIX-MEM2b
 
 static std::atomic<int8_t> s_rdViewOnCache{-1}; // PERF-PF1
 bool ps2xRdViewOn() // FEAT-RD1
@@ -2628,6 +2836,55 @@ void ps2xRdPublish2D(const RdVert *v, size_t n, const Rd2DBatch *b, size_t nb, u
 
     std::lock_guard<std::mutex> lock(g_rdMutex);
     if (serialCnt == 0u) ++g_rdGpu.noMainFrames; // FEAT-RD33b
+    { // PROBE-STALL2
+        static const bool s_blkStallLogOn = []() { const char *e = std::getenv("PS2X_STALL_LOG"); return e && e[0] == '1'; }(); // PROBE-STALL2
+        if (s_blkStallLogOn) { // PROBE-STALL2
+            static bool s_blkInRun = false; // PROBE-STALL2
+            static double s_blkStartMs = 0.0; // PROBE-STALL2
+            static uint32_t s_blkFrames = 0u; // PROBE-STALL2
+            static size_t s_blkFirst2d = 0u; // PROBE-STALL2
+            if (serialCnt == 0u) { // PROBE-STALL2
+                if (!s_blkInRun) { // PROBE-STALL2
+                    s_blkInRun = true; // PROBE-STALL2
+                    s_blkStartMs = ps2xProbeNowMs(); // PROBE-STALL2
+                    s_blkFrames = 1u; // PROBE-STALL2
+                    s_blkFirst2d = n; // PROBE-STALL2
+                    static uint32_t s_blkDumps = 0u; // PROBE-BLK1
+                    if (s_blkDumps < 6u) { // PROBE-BLK1
+                        ++s_blkDumps; // PROBE-BLK1
+                        ::ps2xSafeLog("[blkdump] t=%.0f nverts=%zu nbatches=%zu\n", s_blkStartMs, n, nb); // PROBE-BLK1
+                        for (size_t bi = 0; b && bi < nb && bi < 8u; ++bi) { // PROBE-BLK1
+                            const Rd2DBatch &bb = b[bi]; // PROBE-BLK1
+                            float mnx = 1e30f, mny = 1e30f, mxx = -1e30f, mxy = -1e30f; // PROBE-BLK1
+                            for (uint32_t vi = bb.first; v && vi < bb.first + bb.count && vi < n; ++vi) { // PROBE-BLK1
+                                if (v[vi].pos[0] < mnx) mnx = v[vi].pos[0]; // PROBE-BLK1
+                                if (v[vi].pos[0] > mxx) mxx = v[vi].pos[0]; // PROBE-BLK1
+                                if (v[vi].pos[1] < mny) mny = v[vi].pos[1]; // PROBE-BLK1
+                                if (v[vi].pos[1] > mxy) mxy = v[vi].pos[1]; // PROBE-BLK1
+                            } // PROBE-BLK1
+                            ::ps2xSafeLog("[blkdump] b%zu first=%u count=%u primtype=%u prim=0x%llx tbp0=0x%x tex_psm=0x%x fbp=0x%x fb_psm=0x%x alpha=0x%llx abe=%u tex0=0x%llx frame=0x%llx x=[%.1f,%.1f] y=[%.1f,%.1f]\n", // PROBE-BLK1
+                                          bi, bb.first, bb.count, static_cast<unsigned>(bb.prim & 7ull), static_cast<unsigned long long>(bb.prim), // PROBE-BLK1
+                                          static_cast<unsigned>(bb.tex0 & 0x3FFFull), static_cast<unsigned>((bb.tex0 >> 20) & 0x3Full), // PROBE-BLK1
+                                          static_cast<unsigned>(bb.frame & 0x1FFull), static_cast<unsigned>((bb.frame >> 24) & 0x3Full), // PROBE-BLK1
+                                          static_cast<unsigned long long>(bb.alpha), static_cast<unsigned>((bb.prim >> 6) & 1ull), // PROBE-BLK1
+                                          static_cast<unsigned long long>(bb.tex0), static_cast<unsigned long long>(bb.frame), // PROBE-BLK1
+                                          mnx, mxx, mny, mxy); // PROBE-BLK1
+                        } // PROBE-BLK1
+                    } // PROBE-BLK1
+                } else { // PROBE-STALL2
+                    ++s_blkFrames; // PROBE-STALL2
+                } // PROBE-STALL2
+            } else if (s_blkInRun) { // PROBE-STALL2
+                if (s_blkFrames <= 120u) { // PROBE-STALL2
+                    ::ps2xSafeLog("[blk] t=%.0f frames=%u 2d=%zu\n", s_blkStartMs, s_blkFrames, s_blkFirst2d); // PROBE-STALL2
+                } else { // PROBE-STALL2
+                    ::ps2xSafeLog("[blk] long t=%.0f frames=%u\n", s_blkStartMs, s_blkFrames); // PROBE-STALL2
+                } // PROBE-STALL2
+                s_blkInRun = false; // PROBE-STALL2
+                s_blkFrames = 0u; // PROBE-STALL2
+            } // PROBE-STALL2
+        } // PROBE-STALL2
+    } // PROBE-STALL2
     std::swap(g_rd2dFrames[1], g_rd2dFrames[0]); // FEAT-RD13: previous <- newest
     g_rd2dFrames[0].verts.swap(t_staging2d);
     g_rd2dFrames[0].batches.swap(t_batchStaging2d);
@@ -2968,6 +3225,8 @@ bool isRd3dBatchDrawable(const RdBatch &batch, const RdGpuSlot &slot, float fbW,
     constexpr uint64_t kPrimAbeTmeMask = (1ull << 6) | (1ull << 4);
     const uint64_t prim = (batch.prim & ~kPrimAbeTmeMask) | (gsPrim & kPrimAbeTmeMask);
     if (((prim >> 4) & 1ull) && ps2xRdIsFbFeedback(batch.kickSerial))
+        return false;
+    if (rdDofSkipOn() && rdIsDofSkipBatch(prim, gsTex0, frame, gsAlpha, gsTest)) // T144 // FIX-T146
         return false;
     const uint32_t ate = static_cast<uint32_t>(gsTest & 1ull);
     const uint32_t atst = ate ? static_cast<uint32_t>((gsTest >> 1) & 7ull) : 1u;
@@ -3329,6 +3588,19 @@ void ps2xRdOrderToggle() // FIX-T88
 
 bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
 {
+    bool texTicked = false; // FIX-MEM1
+    struct RdTexTickGuard // FIX-MEM1
+    { // FIX-MEM1
+        bool &ticked; // FIX-MEM1
+        ~RdTexTickGuard() // FIX-MEM1
+        { // FIX-MEM1
+            if (!ticked) // FIX-MEM1
+            { // FIX-MEM1
+                ticked = true; // FIX-MEM1
+                ps2xRdTexTickFrame(); // FIX-MEM1
+            } // FIX-MEM1
+        } // FIX-MEM1
+    } texTickGuard{texTicked}; // FIX-MEM1
     const bool orderOn = ps2xRdOrderGet(); // FIX-T88
     enum { kPicWhyNew = 0, kPicWhyPrev = 1, kPicWhyPartial = 2, kPicWhyKeep = 3, kPicWhyEmpty = 4 }; // FIX-T88
     static uint64_t s_drawn2dSeq = 0; // FIX-T88
@@ -4461,7 +4733,9 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                     const float bw = maxX - minX;
                     const float bh = maxY - minY;
                     const float dc = 0.5f * (minX + maxX) - 0.5f * fbW;
-                    if (bw >= 0.35f * fbW && bh >= 0.2f * fbH && bh < 0.9f * fbH && dc >= -0.1f * fbW && dc <= 0.1f * fbW) // FIX-RD65b
+                    static const bool s_t220NoAdd = []() { const char *e = std::getenv("PS2X_RD_MENU_NOADD"); return !(e && e[0] == '0'); }(); // FIX-T220
+                    const bool t220Additive = s_t220NoAdd && ((b.prim >> 6) & 1ull) && (((b.alpha >> 2) & 3ull) == 2ull) && (((b.alpha >> 6) & 3ull) == 1ull); // FIX-T220: Cs*Ad + Cd flare, not a panel
+                    if (!t220Additive && bw >= 0.35f * fbW && bh >= 0.2f * fbH && bh < 0.9f * fbH && dc >= -0.1f * fbW && dc <= 0.1f * fbW) // FIX-RD65b // FIX-T220
                     {
                         tallHit = true;
                         triggerIdx = bi;
@@ -4612,6 +4886,8 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
             float layoutSunRect[4]{}; // FIX-SUN4
             for (Rd2DBatch &b : g_rdGpu.local2dBatches)
             {
+                if (ps2xRdHasDisplayFbp() && !ps2xRdIsDisplayFbp(static_cast<uint32_t>(b.frame & 0x1FFull))) // FIX-T183
+                    continue;
                 float tvBx0 = 0.0f, tvBy0 = 0.0f, tvBx1 = 0.0f, tvBy1 = 0.0f; // FIX-TV
                 if (rdTvFxOn() && rdIsNonFullE00Batch(b, g_rdGpu.local2dScratch, fbW, fbH, true, tvBx0, tvBy0, tvBx1, tvBy1))
                 {
@@ -4752,10 +5028,35 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                         if (anchor == 2) return fbW - m - (fbW - v) * scaleToShader;
                         return c + (v - c) * scaleToShader;
                     };
+                    static const bool s_cutinStretch = []{ const char *e = std::getenv("PS2X_RD_CUTIN_STRETCH"); return !(e && e[0] == '0'); }(); // FIX-T217
+                    bool t217L = false, t217R = false; // FIX-T217
+                    if (s_cutinStretch && uiTag == 21u && scaleToShader < 0.999f && b.count > 0u && !isSunItem) // FIX-T217
+                    {
+                        const bool t217Tex = ((b.prim >> 4) & 1ull) != 0ull; // FIX-T217
+                        const uint8_t *t217c = g_rdGpu.local2dScratch[b.first].rgba; // FIX-T217
+                        const bool t217Black = t217Tex ? (!ps2xRdIsFbFeedback(b.texSerial) && ps2xRdIsUniformBlackTex(b.texSerial))
+                                                       : (t217c[0] == 0u && t217c[1] == 0u && t217c[2] == 0u); // FIX-T217
+                        if (t217Black && (maxX - minX) >= 300.0f) // FIX-T217b: wide tiles only (not the ~103 wide jagged join tile)
+                        {
+                            t217L = minX <= 1.5f && maxX > 0.0f; // FIX-T217b: edge at or past the 4:3 left edge
+                            t217R = maxX >= fbW - 1.5f && minX < fbW; // FIX-T217b
+                        }
+                    }
                     for (uint32_t k = 0u; k < b.count; ++k)
                     {
                         float &vx2 = g_rdGpu.local2dScratch[b.first + k].pos[0];
-                        vx2 = mapX(vx2 + lselOffset); // FIX-LSEL3
+                        if (t217L && std::fabs(vx2 - minX) < 0.01f) vx2 = 0.0f; // FIX-T217
+                        else if (t217R && std::fabs(vx2 - maxX) < 0.01f) vx2 = fbW; // FIX-T217
+                        else vx2 = mapX(vx2 + lselOffset); // FIX-LSEL3
+                    }
+                    if (t217L || t217R) // FIX-T217
+                    {
+                        if (b.scissor != 0ull) // FIX-T217: scissor spans whole frame so the stretched edge is not clipped
+                        {
+                            const float n1 = std::max(0.0f, std::min(2047.0f, fbW - 1.0f)); // FIX-T217
+                            b.scissor = (b.scissor & ~(0x7FFull | (0x7FFull << 16))) | (static_cast<uint64_t>(n1) << 16); // FIX-T217
+                        }
+                        continue; // FIX-T217: skip per-item scissor mapping below
                     }
                     if (isSunItem && b.scissor != 0ull) // FIX-SUN5: sun/flare scissor spans whole widened view (x: 0..fbW-1, y unchanged)
                     {
@@ -4878,7 +5179,11 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
     }
 
     rdgfx::flushBatch(); // RDG1
-    ps2xRdTexTickFrame(); // FEAT-RD3
+    if (!texTicked) // FIX-MEM1
+    { // FIX-MEM1
+        texTicked = true; // FIX-MEM1
+        ps2xRdTexTickFrame(); // FEAT-RD3 // FIX-MEM1
+    } // FIX-MEM1
 
     int rw = 0, rh = 0;
     rdgfx::getBackbufferSize(rw, rh); // RDG1
@@ -5183,6 +5488,16 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
             ps2xSafeLog("[pano-shader] finalColor = vec4(rgb, (uFixAlpha >= 0.0) ? min(uFixAlpha, 1.0) : min(a_ps2 / 128.0, 1.0));\n");
         }
     }
+    static const bool s_rdBarsOn = []() { // FIX-T199b // FIX-T201c
+        extern void ps2xLoadConfig();
+        ps2xLoadConfig();
+        const char *e = std::getenv("PS2X_RD_BARS");
+        return !e || e[0] != '0';
+    }();
+    const uint8_t *const rdram = ps2xEeRdram(); // FIX-T201e
+    const uint8_t cutByte = rdram ? *reinterpret_cast<const volatile uint8_t *>(rdram + 0x74B226u) : 0u; // FIX-T201e
+    const uint8_t cutByte2 = rdram ? *reinterpret_cast<const volatile uint8_t *>(rdram + 0x6493C0u) : 0u; // FIX-T201f
+    const bool cutsceneActive = (rdram != nullptr && cutByte != 0u && cutByte2 != 0u); // FIX-T201f
     if ((!g_rdGpu.drawBatches.empty() || g_rdGpu.gpu2dVertCount > 0) && g_rdGpu.shaderReady) // FEAT-RD8 // FEAT-RD14 // RDG1
     {
         rdgfx::enableShader(); // RDG1
@@ -5353,6 +5668,12 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
             const char *e = std::getenv("PS2X_RD_NFTRIM");
             return !e || e[0] != '0';
         }();
+        static const bool s_nfDirOn = []() { // FIX-T216
+            extern void ps2xLoadConfig(); // FIX-T216
+            ps2xLoadConfig(); // FIX-T216
+            const char *e = std::getenv("PS2X_RD_NFTRIM_DIR"); // FIX-T216
+            return !e || e[0] != '0'; // FIX-T216
+        }(); // FIX-T216
         static const bool s_nfStartOn = []() { // FIX-RD88B // FIX-RD88C
             extern void ps2xLoadConfig();
             ps2xLoadConfig();
@@ -5406,7 +5727,15 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                         break;
                     }
                 }
-                if (prevCopy < lastCopy)
+                bool dirOk = true; // FIX-T216
+                if (s_nfDirOn && prevCopy < lastCopy) // FIX-T216
+                {
+                    const Rd2DBatch &bl = g_rdGpu.local2dBatches[lastCopy]; // FIX-T216
+                    const Rd2DBatch &bp = g_rdGpu.local2dBatches[prevCopy]; // FIX-T216
+                    dirOk = ((bl.frame & 0x1FFull) == (bp.frame & 0x1FFull)) && // FIX-T216
+                            (((bl.tex0 & 0x3FFFull) / 32u) == ((bp.tex0 & 0x3FFFull) / 32u)); // FIX-T216
+                } // FIX-T216
+                if (prevCopy < lastCopy && dirOk) // FIX-T216
                 {
                     n2d = lastCopy;
                     ++s_nextFrameTrim;
@@ -5537,6 +5866,30 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                         static_cast<unsigned long long>(b.zbuf), static_cast<unsigned long long>(b.prim),
                         zte, ztst, zmsk,
                         drawn3dThisFrame ? min3dSerial : 0u, drawn3dThisFrame ? max3dSerial : 0u, fate);
+        };
+        bool barsHaveBand = false; // FIX-T199b
+        float barsY0 = 0.0f, barsY1 = 0.0f;
+        auto record3dBarScissor = [&](uint64_t packed, bool have) { // FIX-T199b
+            if (!s_rdBarsOn || !have || packed == 0ull || fbSize[0] <= 0.0f || fbSize[1] <= 0.0f)
+                return;
+            const float x0 = static_cast<float>(packed & 0x7FFull);
+            const float x1 = static_cast<float>((packed >> 16) & 0x7FFull);
+            const float y0 = static_cast<float>((packed >> 32) & 0x7FFull);
+            const float y1 = static_cast<float>((packed >> 48) & 0x7FFull);
+            if (x0 <= 8.0f && x1 >= fbSize[0] - 9.0f && (y0 >= 8.0f || y1 <= fbSize[1] - 9.0f))
+            {
+                if (!barsHaveBand)
+                {
+                    barsHaveBand = true;
+                    barsY0 = y0;
+                    barsY1 = y1;
+                }
+                else
+                {
+                    barsY0 = std::min(barsY0, y0);
+                    barsY1 = std::max(barsY1, y1);
+                }
+            }
         };
         bool scisOn = false; // FEAT-RD22
         int scisRect[4] = {0, 0, 0, 0};
@@ -5691,6 +6044,207 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                 return false;
             return true;
         };
+        bool frameHasDofComposite = false; // FIX-T193
+        if (rdDofNative2dOn()) // FIX-T193
+        {
+            for (const Rd2DBatch &b : g_rdGpu.local2dBatches)
+            {
+                if (b.count != 0u && rdClassifyDofBatch(b.prim, b.tex0, b.frame, b.alpha, b.test) == kDofComposite)
+                {
+                    frameHasDofComposite = true;
+                    break;
+                }
+            }
+        }
+        static const bool s_dofZLog = []() { // DOF_ZLOG
+            const char *e = std::getenv("PS2X_DOF_ZLOG");
+            return e && e[0] == '1';
+        }();
+        static const float s_dofZScale = []() { // FIX-T198
+            const char *e = std::getenv("PS2X_DOF_ZSCALE");
+            if (!e || !e[0])
+                return 16.0f;
+            char *end = nullptr;
+            const float v = std::strtof(e, &end);
+            return (end != e && std::isfinite(v)) ? v : 16.0f;
+        }();
+        struct ZLogOp { const char *kind; float gsZ; float dVal; float val; uint8_t always; }; // DOF_ZLOG
+        struct HybridDofState // FIX-T191 // FIX-T196
+        {
+            std::vector<float> opDepths;
+            std::vector<float> opVals;
+            std::vector<uint8_t> opPacked; // bit0=always, bits1..2=kind (0=MASK, 1=C44, 2=FIX)
+            std::vector<ZLogOp> zlogOps; // DOF_ZLOG
+            int levels = 0;
+            bool hasAnyComposite = false;
+            bool ranThisFrame = false;
+        } hybridDof;
+        static double s_dofPerfCurFrameUs = 0.0; // DOF_ZLOG
+        static double s_dofPerfSumUs = 0.0; // DOF_ZLOG
+        static double s_dofPerfMaxUs = 0.0; // DOF_ZLOG
+        static uint32_t s_dofPerfFrames = 0u; // DOF_ZLOG
+        static uint32_t s_dofPerfRuns = 0u; // DOF_ZLOG
+        if (s_dofZLog) // DOF_ZLOG
+        {
+            if (s_dofPerfFrames > 0u)
+            {
+                s_dofPerfSumUs += s_dofPerfCurFrameUs;
+                if (s_dofPerfCurFrameUs > s_dofPerfMaxUs)
+                    s_dofPerfMaxUs = s_dofPerfCurFrameUs;
+                if ((s_dofPerfFrames % 60u) == 0u)
+                {
+                    ps2xSafeLog("[dofperf] frames=%u dofRuns=%u meanUs=%.1f maxUs=%.1f\n",
+                                s_dofPerfFrames, s_dofPerfRuns, s_dofPerfSumUs / 60.0, s_dofPerfMaxUs);
+                    s_dofPerfSumUs = 0.0;
+                    s_dofPerfMaxUs = 0.0;
+                    s_dofPerfRuns = 0u;
+                }
+            }
+            s_dofPerfCurFrameUs = 0.0;
+            ++s_dofPerfFrames;
+        }
+        const auto tDofCollect0 = s_dofZLog ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}; // DOF_ZLOG
+        if (rdDofNative2dOn() && n2d > startIdx) // FIX-T191
+        {
+            struct CopyLvlKey { uint8_t fromV; int wq; int hq; };
+            CopyLvlKey lvlKeys[8]{};
+            int lvlCount = 0;
+            for (size_t k = startIdx; k < n2d; ++k)
+            {
+                if (!allow2dIdx(k))
+                    continue;
+                const Rd2DBatch &b = g_rdGpu.local2dBatches[k];
+                if (b.count == 0u)
+                    continue;
+                const RdDofKind dk = rdClassifyDofBatch(b.prim, b.tex0, b.frame, b.alpha, b.test);
+                if (dk == kDofMask)
+                {
+                    const uint32_t zte = static_cast<uint32_t>((b.test >> 16) & 1ull);
+                    const uint32_t ztst = static_cast<uint32_t>((b.test >> 17) & 3ull);
+                    if (zte && ztst == 0u)
+                        continue;
+                    const uint8_t isAlways = (!zte || ztst == 1u) ? 1u : 0u;
+                    const uint8_t aByte = (b.first < g_rdGpu.local2dScratch.size()) ? g_rdGpu.local2dScratch[b.first].rgba[3] : 0u;
+                    const float aVal = std::min(static_cast<float>(aByte) / 128.0f, 1.0f);
+                    const float gsZ = (b.first < g_rdGpu.local2dScratch.size()) ? g_rdGpu.local2dScratch[b.first].pos[2] : 0.0f;
+                    const float dVal = rdGsZToDepth(gsZ, g_rdGpu.vpScaleZ * s_dofZScale, g_rdGpu.vpOffsetZ * s_dofZScale, g_rdGpu.flip[2]); // FIX-T198
+                    hybridDof.opDepths.push_back(dVal); // FIX-T196
+                    hybridDof.opVals.push_back(aVal);
+                    hybridDof.opPacked.push_back(static_cast<uint8_t>((0u << 1) | (isAlways ? 1u : 0u)));
+                    if (s_dofZLog) // DOF_ZLOG
+                        hybridDof.zlogOps.push_back(ZLogOp{"M", gsZ, dVal, aVal, isAlways});
+                }
+                else if (dk == kDofCopy)
+                {
+                    float bx0 = 0.0f, by0 = 0.0f, bx1 = 0.0f, by1 = 0.0f;
+                    if (get2dBbox(b, bx0, by0, bx1, by1))
+                    {
+                        const uint8_t fromV = (static_cast<uint32_t>(b.tex0 & 0x3FFFull) == 0x2A00u) ? 1u : 0u;
+                        const int wq = static_cast<int>(std::lround((bx1 - bx0) * 0.25f));
+                        const int hq = static_cast<int>(std::lround((by1 - by0) * 0.25f));
+                        bool seen = false;
+                        for (int li = 0; li < lvlCount; ++li)
+                        {
+                            if (lvlKeys[li].fromV == fromV && lvlKeys[li].wq == wq && lvlKeys[li].hq == hq)
+                            {
+                                seen = true;
+                                break;
+                            }
+                        }
+                        if (!seen && lvlCount < 8)
+                            lvlKeys[lvlCount++] = CopyLvlKey{fromV, wq, hq};
+                    }
+                }
+                else if (dk == kDofComposite)
+                {
+                    hybridDof.hasAnyComposite = true;
+                    if ((b.alpha & 0xFFull) == 0x44ull)
+                    {
+                        const uint32_t zte = static_cast<uint32_t>((b.test >> 16) & 1ull); // FIX-T194
+                        const uint32_t ztst = static_cast<uint32_t>((b.test >> 17) & 3ull); // FIX-T194
+                        if (!(zte && ztst == 0u))
+                        {
+                            const uint8_t isAlways = (!zte || ztst == 1u) ? 1u : 0u; // DOF_ZLOG
+                            const uint8_t aByte = (b.first < g_rdGpu.local2dScratch.size()) ? g_rdGpu.local2dScratch[b.first].rgba[3] : 0u;
+                            const float aVal = std::clamp(static_cast<float>(aByte) / 128.0f, 0.0f, 1.0f);
+                            const float gsZ = (b.first < g_rdGpu.local2dScratch.size()) ? g_rdGpu.local2dScratch[b.first].pos[2] : 0.0f; // DOF_ZLOG
+                            const float dVal = rdGsZToDepth(gsZ, g_rdGpu.vpScaleZ * s_dofZScale, g_rdGpu.vpOffsetZ * s_dofZScale, g_rdGpu.flip[2]); // DOF_ZLOG // FIX-T198
+                            hybridDof.opDepths.push_back(dVal); // FIX-T196
+                            hybridDof.opVals.push_back(aVal);
+                            hybridDof.opPacked.push_back(static_cast<uint8_t>((1u << 1) | (isAlways ? 1u : 0u)));
+                            if (s_dofZLog) // DOF_ZLOG
+                                hybridDof.zlogOps.push_back(ZLogOp{"C44", gsZ, dVal, aVal, isAlways});
+                        }
+                    }
+                    else if ((b.alpha & 0xFFull) == 0x64ull)
+                    {
+                        const uint32_t zte = static_cast<uint32_t>((b.test >> 16) & 1ull);
+                        const uint32_t ztst = static_cast<uint32_t>((b.test >> 17) & 3ull);
+                        if (!(zte && ztst == 0u))
+                        {
+                            const uint8_t isAlways = (!zte || ztst == 1u) ? 1u : 0u;
+                            const float fixVal = std::min(static_cast<float>((b.alpha >> 32) & 0xFFull) / 128.0f, 1.0f);
+                            const float gsZ = (b.first < g_rdGpu.local2dScratch.size()) ? g_rdGpu.local2dScratch[b.first].pos[2] : 0.0f;
+                            const float dVal = rdGsZToDepth(gsZ, g_rdGpu.vpScaleZ * s_dofZScale, g_rdGpu.vpOffsetZ * s_dofZScale, g_rdGpu.flip[2]); // FIX-T198
+                            hybridDof.opDepths.push_back(dVal); // FIX-T196
+                            hybridDof.opVals.push_back(fixVal);
+                            hybridDof.opPacked.push_back(static_cast<uint8_t>((2u << 1) | (isAlways ? 1u : 0u)));
+                            if (s_dofZLog) // DOF_ZLOG
+                                hybridDof.zlogOps.push_back(ZLogOp{"F", gsZ, dVal, fixVal, isAlways});
+                        }
+                    }
+                }
+            }
+            hybridDof.levels = std::min(3, lvlCount);
+        }
+        if (s_dofZLog) // DOF_ZLOG
+            s_dofPerfCurFrameUs += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - tDofCollect0).count();
+        auto runHybridDofIfFirst = [&]() { // FIX-T191
+            if (hybridDof.ranThisFrame)
+                return;
+            hybridDof.ranThisFrame = true;
+            const auto tRun0 = s_dofZLog ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}; // DOF_ZLOG
+            const bool zLessEq = (g_rdGpu.vpScaleZ * g_rdGpu.flip[2] < 0.0f);
+            if (s_dofZLog) // DOF_ZLOG
+            {
+                static uint32_t s_dofZFrame = 0u;
+                static uint32_t s_dofZLines = 0u;
+                if ((s_dofZFrame < 3u || (s_dofZFrame % 120u) == 0u) && s_dofZLines < 60u)
+                {
+                    ++s_dofZLines;
+                    std::string opsStr;
+                    char buf[96];
+                    for (size_t oi = 0; oi < hybridDof.zlogOps.size() && oi < 32u; ++oi)
+                    {
+                        const ZLogOp &op = hybridDof.zlogOps[oi];
+                        std::snprintf(buf, sizeof(buf), " %s(gsZ=%.6g d=%.6g v=%.3f alw=%u)",
+                                      op.kind, op.gsZ, op.dVal, op.val, static_cast<unsigned>(op.always));
+                        opsStr += buf;
+                    }
+                    ps2xSafeLog("[dofz] frame=%u dofFrame=%u vpScaleZ=%.6g vpOffsetZ=%.6g flip2=%.3g zScale=%.6g zLessEq=%d ops=%zu%s\n",
+                                g_rdGpu.frames, s_dofZFrame, g_rdGpu.vpScaleZ, g_rdGpu.vpOffsetZ, g_rdGpu.flip[2],
+                                s_dofZScale, zLessEq ? 1 : 0, hybridDof.zlogOps.size(), opsStr.c_str()); // FIX-T198
+                }
+                ++s_dofZFrame;
+            }
+            const int effLevels = std::clamp(hybridDof.levels, 1, 3);
+            rdgfx::drawHybridDof( // FIX-T196
+                hybridDof.opDepths.data(), hybridDof.opVals.data(), hybridDof.opPacked.data(),
+                static_cast<uint32_t>(hybridDof.opDepths.size()),
+                nullptr, nullptr, nullptr, 0u,
+                0u, 0.0f, zLessEq, effLevels,
+                vx, vy, vw, vh);
+            rdgfx::enableShader();
+            rdgfx::bindVertexArray(g_rdGpu.vao2d);
+            prevBlend = -1;
+            curVao = g_rdGpu.vao2d;
+            g_rdc.bound = 0u;
+            if (s_dofZLog) // DOF_ZLOG
+            {
+                s_dofPerfCurFrameUs += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - tRun0).count();
+                ++s_dofPerfRuns;
+            }
+        };
         uint32_t copyTargets[32]; // FIX-PA5
         size_t copyTargetCount = 0; // FIX-PA5
         for (const auto &b : g_rdGpu.local2dBatches) // FIX-PA5
@@ -5734,6 +6288,101 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
             if (isPauseBlur(b)) hasPauseBlur = true; // FIX-PA5
         } // FIX-PA5
         pauseFrame = pauseBgOn && hasPauseTint && hasPauseBlur; // FIX-PA5
+        static unsigned int s_rdBars2dVao = 0u; // FIX-T199d // FIX-T200d
+        static unsigned int s_rdBars2dVbo = 0u; // FIX-T199d // FIX-T200d
+        auto drawLetterboxRects = [&](float y0, float y1, float fbW, float fbH) { // FIX-T199d // FIX-T200d
+            const float cy0 = std::max(0.0f, std::min(y0, fbH));
+            const float cy1 = std::max(0.0f, std::min(y1, fbH));
+            const float bt = static_cast<float>(vy) + (1.0f - cy1 / fbH) * static_cast<float>(vh);
+            const float tp = static_cast<float>(vy) + (1.0f - cy0 / fbH) * static_cast<float>(vh);
+            const int rBt = std::max(0, std::min(rh, static_cast<int>(std::floor(bt))));
+            const int rTp = std::max(0, std::min(rh, static_cast<int>(std::ceil(tp))));
+            const bool needTop = (cy0 >= 8.0f && rTp < rh);
+            const bool needBot = (cy1 <= fbH - 8.0f && rBt > 0);
+            if (!needTop && !needBot)
+            {
+                return;
+            }
+            if (s_rdBars2dVao == 0u)
+            {
+                s_rdBars2dVao = rdgfx::createVertexArray();
+                s_rdBars2dVbo = rdgfx::createVertexBuffer(nullptr, static_cast<int>(6 * sizeof(RdVert)), true);
+                rdgfx::bindVertexArray(s_rdBars2dVao);
+                rdgfx::bindVertexBuffer(s_rdBars2dVbo);
+                rdgfx::setVertexAttribute(0, 4, rdgfx::VertexAttrFormat::Float, false, sizeof(RdVert), 0);
+                rdgfx::enableVertexAttribute(0);
+                rdgfx::setVertexAttribute(1, 4, rdgfx::VertexAttrFormat::UnsignedByte, true, sizeof(RdVert), 16);
+                rdgfx::enableVertexAttribute(1);
+                rdgfx::setVertexAttribute(2, 2, rdgfx::VertexAttrFormat::Float, false, sizeof(RdVert), 20);
+                rdgfx::enableVertexAttribute(2);
+                rdgfx::setVertexAttribute(3, 1, rdgfx::VertexAttrFormat::Float, false, sizeof(RdVert), 28);
+                rdgfx::enableVertexAttribute(3);
+                rdgfx::bindVertexBuffer(0u);
+                rdgfx::bindVertexArray(0u);
+            }
+            const RdVert barVerts[6] = {
+                {{0.0f, 0.0f, 0.0f, 1.0f}, {0, 0, 0, 255}, {0.0f, 0.0f}, 0.0f},
+                {{fbW, 0.0f, 0.0f, 1.0f}, {0, 0, 0, 255}, {1.0f, 0.0f}, 0.0f},
+                {{0.0f, fbH, 0.0f, 1.0f}, {0, 0, 0, 255}, {0.0f, 1.0f}, 0.0f},
+                {{fbW, 0.0f, 0.0f, 1.0f}, {0, 0, 0, 255}, {1.0f, 0.0f}, 0.0f},
+                {{fbW, fbH, 0.0f, 1.0f}, {0, 0, 0, 255}, {1.0f, 1.0f}, 0.0f},
+                {{0.0f, fbH, 0.0f, 1.0f}, {0, 0, 0, 255}, {0.0f, 1.0f}, 0.0f},
+            };
+            rdgfx::updateVertexBuffer(s_rdBars2dVbo, barVerts, static_cast<int>(sizeof(barVerts)), 0);
+            rdgfx::setViewport(0, 0, rw, rh);
+            rdgfx::setScissorTest(true);
+            rdDepthTest(false);
+            rdDepthMask(false);
+            rdgfx::setBlend(false);
+            prevBlend = -1;
+            rdgfx::setColorMask(true, true, true, true);
+            g_rdMaskCur = 15;
+            if (rdgfx::hasUniform(rdgfx::Uniform::Tex)) rdSetUniformInt(rdgfx::Uniform::Tex, 0);
+            if (rdgfx::hasUniform(rdgfx::Uniform::Atst)) rdSetUniformInt(rdgfx::Uniform::Atst, 1);
+            if (rdgfx::hasUniform(rdgfx::Uniform::FixAlpha)) rdSetUniformFloat(rdgfx::Uniform::FixAlpha, -1.0f);
+            rdSetFog(0.0f, 0.0f, 0.0f, 0.0f);
+            mode2d = 1;
+            if (rdgfx::hasUniform(rdgfx::Uniform::Mode2d)) rdSetUniformInt(rdgfx::Uniform::Mode2d, 1);
+            rdgfx::bindVertexArray(s_rdBars2dVao);
+            if (needTop)
+            {
+                rdgfx::setScissorRect(0, rTp, rw, rh - rTp);
+                rdgfx::drawArrays(rdgfx::PrimitiveTopology::Triangles, 0, 6);
+            }
+            if (needBot)
+            {
+                rdgfx::setScissorRect(0, 0, rw, rBt);
+                rdgfx::drawArrays(rdgfx::PrimitiveTopology::Triangles, 0, 6);
+            }
+            rdgfx::bindVertexArray(g_rdGpu.vao2d);
+            curVao = g_rdGpu.vao2d;
+            rdgfx::setViewport(vx, vy, vw, vh);
+            if (boxClipped)
+                rdgfx::setScissorRect(vx, vy, vw, vh);
+            else
+                rdgfx::setScissorTest(false);
+            scisOn = false;
+        };
+        auto drawLetterboxBarsIfCopy = [&](const Rd2DBatch &b) { // FIX-T199d // FIX-T199e
+            if (!s_rdBarsOn || !cutsceneActive || rw <= 0 || rh <= 0 || fbSize[1] <= 0.0f) // FIX-T201d
+                return;
+            if ((b.prim & 7ull) != 6ull || ((b.prim >> 4) & 1ull) == 0ull || ((b.tex0 >> 20) & 0x3Full) != 0ull) // FIX-T200c
+                return;
+            const uint32_t dstFbp = static_cast<uint32_t>(b.frame & 0x1FFull);
+            const uint32_t tbp0 = static_cast<uint32_t>(b.tex0 & 0x3FFFull);
+            if ((tbp0 >> 5) == dstFbp)
+                return;
+            const float fbW = (fbSize[0] > 0.0f) ? fbSize[0] : 512.0f;
+            const float fbH = fbSize[1];
+            float x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f;
+            if (!get2dBbox(b, x0, y0, x1, y1))
+                return;
+            if (x0 > 1.0f || x1 < fbW - 1.0f)
+                return;
+            if (y0 < 8.0f || y0 > 96.0f || y1 > fbH - 8.0f || y1 < fbH - 96.0f) // FIX-T200c
+                return;
+            drawLetterboxRects(y0, y1, fbW, fbH);
+        };
         auto emit2dBatch = [&](size_t idx, const Rd2DBatch &b0, uint32_t totalCount, size_t jEnd, bool forceNoZ, bool logReason) // FIX-RD63
         {
             if (!allow2dIdx(idx)) // PROBE-RD83
@@ -5791,16 +6440,18 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                 rdDepthMask(false);
             }
 #ifdef _WIN32
-            if (g_rdAlwaysFunc != zAlways2d) // FEAT-RD20
+            const int wantFunc2d = zAlways2d ? 1 : ((use2dZ && ztst == 3u && rdT221GreaterOn()) ? 2 : 0); // FIX-T221
+            if (g_rdAlwaysFunc != wantFunc2d) // FEAT-RD20
             {
-                rdgfx::setDepthFunc(zAlways2d ? rdgfx::DepthFunc::Always : rdgfx::DepthFunc::Lequal); // RDG1
-                g_rdAlwaysFunc = zAlways2d;
+                rdgfx::setDepthFunc(wantFunc2d == 1 ? rdgfx::DepthFunc::Always : (wantFunc2d == 2 ? rdgfx::DepthFunc::Less : rdgfx::DepthFunc::Lequal)); // RDG1 // FIX-T221
+                g_rdAlwaysFunc = wantFunc2d;
             }
 #endif
             applyRdFbmsk(b0.frame, true, partialMask); // FEAT-RD9
             const bool alphaOnlyFix0 = (((b0.prim >> 6) & 1ull) != 0ull) &&
-                                       ((b0.alpha & 0xFFull) == 0x68ull) &&
-                                       (((b0.alpha >> 32) & 0xFFull) == 0ull); // FIX-SUN3
+                                       (((b0.alpha & 0xFFull) == 0x68ull) ||
+                                        (rdDofNative2dOn() && (b0.alpha & 0xFFull) == 0x64ull)) &&
+                                       (((b0.alpha >> 32) & 0xFFull) == 0ull); // FIX-SUN3 // FIX-T181
             const int savedMaskFix0 = g_rdMaskCur; // FIX-SUN3
             float fixAlpha = -1.0f;
             int blendState = computeRdBlend(b0.prim, b0.alpha, unsupBlend, approxAd, fixAlpha);
@@ -5808,7 +6459,10 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
             if (alphaOnlyFix0) // FIX-SUN3: colour provably unchanged (Cd + (Cs - 0)*0); write As/128 to alpha only
             {
                 rdSetMaskPacked(savedMaskFix0 & 8);
-                fixAlpha = -1.0f;
+                if (rdDofNative2dOn() && (b0.alpha & 0xFFull) == 0x64ull && b0.first < g_rdGpu.local2dScratch.size()) // FIX-T181
+                    fixAlpha = std::min(static_cast<float>(g_rdGpu.local2dScratch[b0.first].rgba[3]) / 128.0f, 1.0f);
+                else
+                    fixAlpha = -1.0f;
                 blendState = 0;
             }
             else if (blendState >= 1 + 6 * 128 && g_rdMaskCur != (g_rdMaskCur & 7)) // FEAT-RD25: no alpha write
@@ -6087,6 +6741,13 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
             while (i2d < n2d && (drawAll || (g_rdGpu.local2dBatches[i2d].afterSerial & 0x3FFFFFFFu) < maxS))
             {
                 const Rd2DBatch &b0 = g_rdGpu.local2dBatches[i2d];
+                drawLetterboxBarsIfCopy(b0); // FIX-T199e
+                if (((b0.prim >> 57) & 1ull) != 0ull) // FIX-T199e: kept only for bar detection; skip drawing copy
+                {
+                    ++i2d;
+                    continue;
+                }
+                const int dofKindRaw = static_cast<int>(rdClassifyDofBatch(b0.prim, b0.tex0, b0.frame, b0.alpha, b0.test)); // FIX-T181
                 // PROBE-E5a: fade-quad probe // PROBE-E7a
                 if (s_fadeLog)
                 {
@@ -6146,7 +6807,8 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                     ++i2d;
                     continue;
                 }
-                if (isRdSwirlMask(b0)) // FEAT-E4a
+                const bool exclDofSwirl = rdDofNative2dOn() && frameHasDofComposite && (dofKindRaw == kDofMask); // FIX-T193
+                if (isRdSwirlMask(b0) && !exclDofSwirl) // FEAT-E4a // FIX-T193
                 {
                     if (allow2dIdx(i2d))
                         swirlMask2d.push_back(i2d);
@@ -6198,11 +6860,25 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                 float tvFbX0 = 0.0f, tvFbY0 = 0.0f, tvFbX1 = 0.0f, tvFbY1 = 0.0f; // FIX-TV
                 const bool isTvBatch0 = rdTvFxOn() && s_tvSnapFilled && s_tvSnapTexId != 0u &&
                                         rdIsNonFullE00Batch(b0, g_rdGpu.local2dScratch, fbSize[0], fbSize[1], true, tvFbX0, tvFbY0, tvFbX1, tvFbY1);
-                if (!isTvBatch0 && ((b0.prim >> 4) & 1ull) && ps2xRdIsFbFeedback(b0.texSerial) && !isRdFbTexDisplayBatch(b0)) // FEAT-RD28b // FIX-RD79 // FIX-TV
+                const RdDofKind dofKind0 = rdDofNative2dOn() ? static_cast<RdDofKind>(dofKindRaw) : kDofNone; // FIX-T181
+                if (!isTvBatch0 && dofKind0 == kDofNone && ((b0.prim >> 4) & 1ull) && ps2xRdIsFbFeedback(b0.texSerial) && !isRdFbTexDisplayBatch(b0)) // FEAT-RD28b // FIX-RD79 // FIX-TV // FIX-T181
                 {
                     if (rdbDump) rdb2d(b0, 1, b0.count); // PROBE-RD29
                     log2dReason(i2d, b0, "skip-fbFeedback"); // PROBE-RD62
                     ++s_fbFeedbackSkipped;
+                    ++i2d;
+                    continue;
+                }
+                if (rdDofSkipOn() && !rdDofNative2dOn() && rdIsDofSkipBatch(b0.prim, b0.tex0, b0.frame, b0.alpha, b0.test)) // FIX-T146 // FIX-T181
+                {
+                    log2dReason(i2d, b0, "skip-dof");
+                    ++i2d;
+                    continue;
+                }
+                if (dofKind0 != kDofNone) // FIX-T191: PS2X_RD_DOF!=0 skips MASK/COPY/COMPOSITE; runs blur at first COMPOSITE
+                {
+                    if (dofKind0 == kDofComposite)
+                        runHybridDofIfFirst();
                     ++i2d;
                     continue;
                 }
@@ -6288,7 +6964,8 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                     float tvMx0 = 0.0f, tvMy0 = 0.0f, tvMx1 = 0.0f, tvMy1 = 0.0f; // FIX-TV
                     const bool isTvBatchN = rdTvFxOn() && s_tvSnapFilled && s_tvSnapTexId != 0u &&
                                             rdIsNonFullE00Batch(bn, g_rdGpu.local2dScratch, fbSize[0], fbSize[1], true, tvMx0, tvMy0, tvMx1, tvMy1);
-                    if (!isTvBatchN && ((bn.prim >> 4) & 1ull) && ps2xRdIsFbFeedback(bn.texSerial) && !isRdFbTexDisplayBatch(bn)) // FIX-RD79 // FIX-TV
+                    const RdDofKind dofKindN = rdDofNative2dOn() ? rdClassifyDofBatch(bn.prim, bn.tex0, bn.frame, bn.alpha, bn.test) : kDofNone; // FIX-T181
+                    if (!isTvBatchN && dofKindN == kDofNone && ((bn.prim >> 4) & 1ull) && ps2xRdIsFbFeedback(bn.texSerial) && !isRdFbTexDisplayBatch(bn)) // FIX-RD79 // FIX-TV // FIX-T181
                         break;
                     if (texId0 != 0u && resolve2dTexId(bn) != texId0) // PROBE-BT2 // FIX-RD79
                         break;
@@ -6324,7 +7001,7 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
             if (g_rdAlwaysFunc) // FEAT-RD20: restore LEQUAL
             {
                 rdgfx::setDepthFunc(rdgfx::DepthFunc::Lequal); // RDG1
-                g_rdAlwaysFunc = false;
+                g_rdAlwaysFunc = 0; // FIX-T221
             }
 #endif
 
@@ -6553,6 +7230,7 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                     {
                         const int64_t fg5ScT0 = drawProfOn ? fg5QpcNow() : 0;
                         applyScissor(rec.scRaw, rec.scOk);
+                        record3dBarScissor(rec.scRaw, rec.scOk); // FIX-T199b
                         if (drawProfOn) g_fg5Prof.stateBindTicks += (fg5QpcNow() - fg5ScT0);
                     }
                     if (rdgfx::hasUniform(rdgfx::Uniform::VpA) && rdgfx::hasUniform(rdgfx::Uniform::VpB))
@@ -6848,6 +7526,8 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                 ++s_fbFeedbackSkipped;
                 continue;
             }
+            if (rdDofSkipOn() && rdIsDofSkipBatch(prim, tex0, frame, alpha, test)) // T144 // FIX-T146
+                continue;
             const uint64_t tex1 = gsOk ? gsTex1 : batch.tex1;
             const uint64_t clamp = gsOk ? gsClamp : batch.clamp;
             const uint64_t texa = gsOk ? gsTexa : batch.texa;
@@ -7009,6 +7689,7 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                 if (drawProfOn) g_fg5Prof.prepVertexFixTicks += (fg5QpcNow() - fg7VfT0); // PROBE-FG7
                 if (canMerge)
                 {
+                    record3dBarScissor(sc, scOk); // FIX-T199b
                     pending3d.count += batch.count;
                     ++pending3d.batchCount; // FEAT-FG10
                     if (drawProfOn)
@@ -7097,6 +7778,7 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                         ++s_scissorSkipped;
                         continue;
                     }
+                    record3dBarScissor(sc, scOk); // FIX-T199b
                 }
                 if (rdgfx::hasUniform(rdgfx::Uniform::VpA) && rdgfx::hasUniform(rdgfx::Uniform::VpB))
                 {
@@ -7395,6 +8077,7 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                     ++s_scissorSkipped;
                     continue;
                 }
+                record3dBarScissor(sc, scOk); // FIX-T199b
                 if (s_passLog)
                 {
                     uint64_t xo2 = 0ull;
@@ -8046,6 +8729,9 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                 if (writesNoColour(b.test, (b.frame >> 32) & 0xFFFFFFFFull)) // FIX-E8b
                     continue;
                 const bool abeOff = ((b.prim >> 6) & 1ull) == 0ull;
+                static const bool s_tailFadeFix = [] { const char *e = std::getenv("PS2X_RD_TAILFADE_FIX"); return !e || e[0] != '0'; }(); // FIX-T210
+                if (s_tailFadeFix && !abeOff) // FIX-T210
+                    continue;
                 const bool alphaReplace = (b.alpha & 0xFFull) == 0x44ull;
                 if (!abeOff && !alphaReplace)
                     continue;
@@ -8088,9 +8774,90 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                     if (hasTvQuadAfter)
                         continue;
                 }
+                const bool sparedByT210 = s_tailFadeFix && !abeOff; // FIX-T210
+                if (sparedByT210) // FIX-T210
+                    continue;
                 n2d = k;
                 ++s_tailClearsDropped;
                 break;
+            }
+        }
+        if (s_rdBarsOn && cutsceneActive && barsHaveBand && rw > 0 && rh > 0 && fbSize[1] > 0.0f) // FIX-T199b // FIX-T201d
+        {
+            const float ye = std::min(barsY1 + 1.0f, fbSize[1]);
+            const float bt = static_cast<float>(vy) + (1.0f - ye / fbSize[1]) * static_cast<float>(vh);
+            const float tp = static_cast<float>(vy) + (1.0f - barsY0 / fbSize[1]) * static_cast<float>(vh);
+            const int rBt = std::max(0, std::min(rh, static_cast<int>(std::floor(bt))));
+            const int rTp = std::max(0, std::min(rh, static_cast<int>(std::ceil(tp))));
+            const bool needTop = (barsY0 >= 8.0f && rTp < rh);
+            const bool needBot = (barsY1 <= fbSize[1] - 9.0f && rBt > 0);
+            if (needTop || needBot)
+            {
+                static unsigned int s_rdBarsVao = 0u;
+                static unsigned int s_rdBarsVbo = 0u;
+                if (s_rdBarsVao == 0u)
+                {
+                    s_rdBarsVao = rdgfx::createVertexArray();
+                    s_rdBarsVbo = rdgfx::createVertexBuffer(nullptr, static_cast<int>(6 * sizeof(RdVert)), true);
+                    rdgfx::bindVertexArray(s_rdBarsVao);
+                    rdgfx::bindVertexBuffer(s_rdBarsVbo);
+                    rdgfx::setVertexAttribute(0, 4, rdgfx::VertexAttrFormat::Float, false, sizeof(RdVert), 0);
+                    rdgfx::enableVertexAttribute(0);
+                    rdgfx::setVertexAttribute(1, 4, rdgfx::VertexAttrFormat::UnsignedByte, true, sizeof(RdVert), 16);
+                    rdgfx::enableVertexAttribute(1);
+                    rdgfx::setVertexAttribute(2, 2, rdgfx::VertexAttrFormat::Float, false, sizeof(RdVert), 20);
+                    rdgfx::enableVertexAttribute(2);
+                    rdgfx::setVertexAttribute(3, 1, rdgfx::VertexAttrFormat::Float, false, sizeof(RdVert), 28);
+                    rdgfx::enableVertexAttribute(3);
+                    rdgfx::bindVertexBuffer(0u);
+                    rdgfx::bindVertexArray(0u);
+                }
+                const float qw = (fbSize[0] > 0.0f) ? fbSize[0] : 512.0f;
+                const float qh = fbSize[1];
+                const RdVert barVerts[6] = {
+                    {{0.0f, 0.0f, 0.0f, 1.0f}, {0, 0, 0, 255}, {0.0f, 0.0f}, 0.0f},
+                    {{qw, 0.0f, 0.0f, 1.0f}, {0, 0, 0, 255}, {1.0f, 0.0f}, 0.0f},
+                    {{0.0f, qh, 0.0f, 1.0f}, {0, 0, 0, 255}, {0.0f, 1.0f}, 0.0f},
+                    {{qw, 0.0f, 0.0f, 1.0f}, {0, 0, 0, 255}, {1.0f, 0.0f}, 0.0f},
+                    {{qw, qh, 0.0f, 1.0f}, {0, 0, 0, 255}, {1.0f, 1.0f}, 0.0f},
+                    {{0.0f, qh, 0.0f, 1.0f}, {0, 0, 0, 255}, {0.0f, 1.0f}, 0.0f},
+                };
+                rdgfx::updateVertexBuffer(s_rdBarsVbo, barVerts, static_cast<int>(sizeof(barVerts)), 0);
+                rdgfx::setViewport(0, 0, rw, rh);
+                rdgfx::setScissorTest(true);
+                rdDepthTest(false);
+                rdDepthMask(false);
+                rdgfx::setBlend(false);
+                prevBlend = -1;
+                rdgfx::setColorMask(true, true, true, true);
+                g_rdMaskCur = 15;
+                if (rdgfx::hasUniform(rdgfx::Uniform::Tex)) rdSetUniformInt(rdgfx::Uniform::Tex, 0);
+                if (rdgfx::hasUniform(rdgfx::Uniform::Atst)) rdSetUniformInt(rdgfx::Uniform::Atst, 1);
+                if (rdgfx::hasUniform(rdgfx::Uniform::FixAlpha)) rdSetUniformFloat(rdgfx::Uniform::FixAlpha, -1.0f);
+                rdSetFog(0.0f, 0.0f, 0.0f, 0.0f);
+                mode2d = 1;
+                if (rdgfx::hasUniform(rdgfx::Uniform::Mode2d)) rdSetUniformInt(rdgfx::Uniform::Mode2d, 1);
+                rdgfx::bindVertexArray(s_rdBarsVao);
+                if (needTop)
+                {
+                    rdgfx::setScissorRect(0, rTp, rw, rh - rTp);
+                    rdgfx::drawArrays(rdgfx::PrimitiveTopology::Triangles, 0, 6);
+                }
+                if (needBot)
+                {
+                    rdgfx::setScissorRect(0, 0, rw, rBt);
+                    rdgfx::drawArrays(rdgfx::PrimitiveTopology::Triangles, 0, 6);
+                }
+                rdgfx::bindVertexArray(0u);
+                curVao = 0u;
+                mode2d = 0;
+                if (rdgfx::hasUniform(rdgfx::Uniform::Mode2d)) rdSetUniformInt(rdgfx::Uniform::Mode2d, 0);
+                rdgfx::setViewport(vx, vy, vw, vh);
+                if (boxClipped)
+                    rdgfx::setScissorRect(vx, vy, vw, vh);
+                else
+                    rdgfx::setScissorTest(false);
+                scisOn = false;
             }
         }
         if (g_rdZBias != 0.0f && rdgfx::hasUniform(rdgfx::Uniform::ZBias) && prevZBias != 0.0f) // PROBE-RD59 // RDG1
@@ -8112,8 +8879,22 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
             for (size_t idx : deferred2d)
             {
                 const Rd2DBatch &b0 = g_rdGpu.local2dBatches[idx];
+                drawLetterboxBarsIfCopy(b0); // FIX-T199e
+                if (((b0.prim >> 57) & 1ull) != 0ull) // FIX-T199e: kept only for bar detection; skip drawing copy
+                    continue;
                 if (!allow2dIdx(idx)) // PROBE-RD83
                     continue;
+                const RdDofKind dofKindDef = rdDofNative2dOn() ? rdClassifyDofBatch(b0.prim, b0.tex0, b0.frame, b0.alpha, b0.test) : kDofNone; // FIX-T181
+                if (rdDofSkipOn() && !rdDofNative2dOn() && rdIsDofSkipBatch(b0.prim, b0.tex0, b0.frame, b0.alpha, b0.test)) // FIX-T146 // FIX-T181
+                {
+                    continue;
+                }
+                if (dofKindDef != kDofNone) // FIX-T191: PS2X_RD_DOF!=0 skips MASK/COPY/COMPOSITE; runs blur at first COMPOSITE
+                {
+                    if (dofKindDef == kDofComposite)
+                        runHybridDofIfFirst();
+                    continue;
+                }
                 if (!applyScissor(b0.scissor, true))
                     continue;
                 emit2dBatch(idx, b0, b0.count, idx + 1, true, false);
@@ -8122,7 +8903,7 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
             if (g_rdAlwaysFunc)
             {
                 rdgfx::setDepthFunc(rdgfx::DepthFunc::Lequal); // RDG1
-                g_rdAlwaysFunc = false;
+                g_rdAlwaysFunc = 0; // FIX-T221
             }
 #endif
             mode2d = 0;
@@ -8132,7 +8913,16 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
         }
         swirlMask2d.clear(); // FIX-TR14: all masks of this frame, not only those already walked
         for (size_t k = 0; k < n2d; ++k) { const Rd2DBatch &b = g_rdGpu.local2dBatches[k];
-            if (b.count != 0u && allow2dIdx(k) && isRdSwirlMask(b)) swirlMask2d.push_back(k); }
+            if (b.count != 0u && allow2dIdx(k) && isRdSwirlMask(b)) // FIX-T193
+            {
+                if (rdDofNative2dOn() && frameHasDofComposite &&
+                    rdClassifyDofBatch(b.prim, b.tex0, b.frame, b.alpha, b.test) == kDofMask) // FIX-T193
+                {
+                    continue; // FIX-T193
+                }
+                swirlMask2d.push_back(k);
+            }
+        }
         if (!swirlMask2d.empty()) // FEAT-E4a
         {
             uint32_t numSprites = 0;
@@ -8305,6 +9095,7 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                 rdSetUniformInt(rdgfx::Uniform::Mode2d, mode2d);
             curVao = 0u;
         }
+        const bool csBlurNow = ps2xCsBlurWanted(); // FEAT-T222
         struct CamVote { uint32_t hash = 0; uint64_t sum = 0; size_t lastIdx = 0; }; // FIX-SCN21
         static std::vector<CamVote> s_camVotes; // FIX-SCN13 FIX-SCN21
         uint32_t chosenCamHash = 0u; // FIX-SCN21
@@ -8313,7 +9104,7 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
         uint32_t flashDistinctCams = 0u; // FIX-SCN19
         uint64_t flashTop1Sum = 0u; // FIX-SCN19
         uint64_t flashTop2Sum = 0u; // FIX-SCN19
-        if ((ps2xEnhanceOn() || ps2xEnhanceFgInputsOn()) && !g_rdGpu.drawBatches.empty()) // FIX-SCN21
+        if ((ps2xEnhanceOn() || ps2xEnhanceFgInputsOn() || csBlurNow) && !g_rdGpu.drawBatches.empty()) // FIX-SCN21 // FEAT-T222
         {
             s_camVotes.clear();
             for (size_t bi = 0; bi < g_rdGpu.drawBatches.size(); ++bi)
@@ -8473,7 +9264,17 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
         {
             ps2xScenerySetCasters(nullptr, 0u, true, false); // FIX-SCN14
         }
-        if ((ps2xEnhanceOn() || ps2xEnhanceFgInputsOn()) && !g_rdGpu.drawBatches.empty()) // FEAT-ENH1 FEAT-FSR1 FEAT-FSR2 FIX-SCN13
+        if (csBlurNow && g_rdGpu.drawBatches.empty()) // FIX-T222b
+        {
+            static auto s_nbLast = std::chrono::steady_clock::time_point{};
+            const auto nbNow = std::chrono::steady_clock::now();
+            if (s_nbLast == std::chrono::steady_clock::time_point{} || nbNow - s_nbLast >= std::chrono::seconds(1))
+            {
+                s_nbLast = nbNow;
+                ps2xSafeLog("[csblur] skip reason=nobatches\n");
+            }
+        }
+        if ((ps2xEnhanceOn() || ps2xEnhanceFgInputsOn() || csBlurNow) && !g_rdGpu.drawBatches.empty()) // FEAT-ENH1 FEAT-FSR1 FEAT-FSR2 FIX-SCN13 // FEAT-T222
         {
             RdEnhanceFrame f;
             f.vpScaleZ = g_rdGpu.vpScaleZ;
@@ -8497,9 +9298,14 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                     ps2xSceneryNoteCamFix(false, true);
                 }
             }
-            ps2xScenerySetFlashInputs(flashTotalCasterTris, flashLargestCasterTris, flashLargestCasterBbox,
-                                      flashDistinctCams, flashTop1Sum, flashTop2Sum); // FIX-SCN19
-            ps2xEnhanceApply(f);
+            if (ps2xEnhanceOn() || ps2xEnhanceFgInputsOn()) // FEAT-T222: the blur alone must not feed the Enhanced pipeline
+            {
+                ps2xScenerySetFlashInputs(flashTotalCasterTris, flashLargestCasterTris, flashLargestCasterBbox,
+                                          flashDistinctCams, flashTop1Sum, flashTop2Sum); // FIX-SCN19
+                ps2xEnhanceApply(f);
+            }
+            if (csBlurNow) // FEAT-T222
+                rdgfx::drawCsBlur(f);
         }
         draw2dUntil(0u, true); // FEAT-RD8
         if (drawProfOn) // PROBE-FG5
@@ -8814,6 +9620,105 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
         }
         if (drawProfOn) // PROBE-FG5
             g_fg5Prof.submitTicks += (fg5QpcNow() - fg5SubT0);
+    }
+
+    { // FIX-T201c // FIX-T201d: draw letterbox bars once per frame as the very last draw into the presented backbuffer
+        const bool lbSigActive = s_rdBarsOn && cutsceneActive; // FIX-T201d
+        static const uint32_t s_barsRows = []() -> uint32_t { // FIX-T201f
+            extern void ps2xLoadConfig();
+            ps2xLoadConfig();
+            const char *e = std::getenv("PS2X_BARS_ROWS");
+            if (!e || !e[0])
+                return 48u;
+            char *end = nullptr;
+            const long v = std::strtol(e, &end, 10);
+            if (end == e)
+                return 48u;
+            return static_cast<uint32_t>(std::clamp(v, 0L, 120L));
+        }();
+        const uint32_t lbSigY0 = s_barsRows; // FIX-T201f
+        const uint32_t lbSigY1 = 448u - s_barsRows; // FIX-T201f
+        if (lbSigActive && g_rdGpu.shaderReady && rw > 0 && rh > 0 && vh > 0)
+        {
+            const int presW = g_rdPresentW.load(std::memory_order_relaxed);
+            const float fbW = (presW > 0) ? static_cast<float>(presW) : 512.0f;
+            constexpr float fbH = 448.0f;
+            const float cy0 = std::max(0.0f, std::min(static_cast<float>(lbSigY0), fbH));
+            const float cy1 = std::max(0.0f, std::min(static_cast<float>(lbSigY1), fbH));
+            const float bt = static_cast<float>(vy) + (1.0f - cy1 / fbH) * static_cast<float>(vh);
+            const float tp = static_cast<float>(vy) + (1.0f - cy0 / fbH) * static_cast<float>(vh);
+            const int rBt = std::max(0, std::min(rh, static_cast<int>(std::floor(bt))));
+            const int rTp = std::max(0, std::min(rh, static_cast<int>(std::ceil(tp))));
+            const bool needTop = (cy0 > 0.0f && rTp < rh); // FIX-T201f
+            const bool needBot = (cy1 < fbH && rBt > 0); // FIX-T201f
+            if (needTop || needBot)
+            {
+                static unsigned int s_rdBarsFinalVao = 0u;
+                static unsigned int s_rdBarsFinalVbo = 0u;
+                if (s_rdBarsFinalVao == 0u)
+                {
+                    s_rdBarsFinalVao = rdgfx::createVertexArray();
+                    s_rdBarsFinalVbo = rdgfx::createVertexBuffer(nullptr, static_cast<int>(12 * sizeof(RdVert)), true);
+                    rdgfx::bindVertexArray(s_rdBarsFinalVao);
+                    rdgfx::bindVertexBuffer(s_rdBarsFinalVbo);
+                    rdgfx::setVertexAttribute(0, 4, rdgfx::VertexAttrFormat::Float, false, sizeof(RdVert), 0);
+                    rdgfx::enableVertexAttribute(0);
+                    rdgfx::setVertexAttribute(1, 4, rdgfx::VertexAttrFormat::UnsignedByte, true, sizeof(RdVert), 16);
+                    rdgfx::enableVertexAttribute(1);
+                    rdgfx::setVertexAttribute(2, 2, rdgfx::VertexAttrFormat::Float, false, sizeof(RdVert), 20);
+                    rdgfx::enableVertexAttribute(2);
+                    rdgfx::setVertexAttribute(3, 1, rdgfx::VertexAttrFormat::Float, false, sizeof(RdVert), 28);
+                    rdgfx::enableVertexAttribute(3);
+                    rdgfx::bindVertexBuffer(0u);
+                    rdgfx::bindVertexArray(0u);
+                }
+                RdVert barVerts[12]{};
+                int vCount = 0;
+                auto pushQuad = [&](float qy0, float qy1) {
+                    barVerts[vCount + 0] = {{0.0f, qy0, 0.0f, 1.0f}, {0, 0, 0, 255}, {0.0f, 0.0f}, 0.0f};
+                    barVerts[vCount + 1] = {{fbW, qy0, 0.0f, 1.0f}, {0, 0, 0, 255}, {1.0f, 0.0f}, 0.0f};
+                    barVerts[vCount + 2] = {{0.0f, qy1, 0.0f, 1.0f}, {0, 0, 0, 255}, {0.0f, 1.0f}, 0.0f};
+                    barVerts[vCount + 3] = {{fbW, qy0, 0.0f, 1.0f}, {0, 0, 0, 255}, {1.0f, 0.0f}, 0.0f};
+                    barVerts[vCount + 4] = {{fbW, qy1, 0.0f, 1.0f}, {0, 0, 0, 255}, {1.0f, 1.0f}, 0.0f};
+                    barVerts[vCount + 5] = {{0.0f, qy1, 0.0f, 1.0f}, {0, 0, 0, 255}, {0.0f, 1.0f}, 0.0f};
+                    vCount += 6;
+                };
+                if (needTop)
+                {
+                    const float topEndY = (1.0f - static_cast<float>(rTp) / static_cast<float>(rh)) * fbH;
+                    pushQuad(0.0f, topEndY);
+                }
+                if (needBot)
+                {
+                    const float botStartY = (1.0f - static_cast<float>(rBt) / static_cast<float>(rh)) * fbH;
+                    pushQuad(botStartY, fbH);
+                }
+                rdgfx::enableShader();
+                const float fbSizeVec[2] = { fbW, fbH };
+                if (rdgfx::hasUniform(rdgfx::Uniform::FbSize)) rdSetUniformVec2(rdgfx::Uniform::FbSize, fbSizeVec);
+                if (rdgfx::hasUniform(rdgfx::Uniform::Tex)) rdSetUniformInt(rdgfx::Uniform::Tex, 0);
+                if (rdgfx::hasUniform(rdgfx::Uniform::Atst)) rdSetUniformInt(rdgfx::Uniform::Atst, 1);
+                if (rdgfx::hasUniform(rdgfx::Uniform::FixAlpha)) rdSetUniformFloat(rdgfx::Uniform::FixAlpha, -1.0f);
+                rdSetFog(0.0f, 0.0f, 0.0f, 0.0f);
+                if (rdgfx::hasUniform(rdgfx::Uniform::Mode2d)) rdSetUniformInt(rdgfx::Uniform::Mode2d, 1);
+                rdgfx::setViewport(0, 0, rw, rh);
+                rdgfx::setScissorTest(false);
+                rdgfx::setDepthTest(false);
+                rdgfx::setDepthMask(false);
+                rdgfx::setBlend(false);
+                rdgfx::setColorMask(true, true, true, true);
+                g_rdMaskCur = 15;
+                rdgfx::setBackfaceCulling(false);
+                rdgfx::updateVertexBuffer(s_rdBarsFinalVbo, barVerts, static_cast<int>(vCount * sizeof(RdVert)), 0);
+                rdgfx::bindVertexArray(s_rdBarsFinalVao);
+                rdgfx::drawArrays(rdgfx::PrimitiveTopology::Triangles, 0, vCount);
+                rdgfx::bindVertexArray(0u);
+                rdgfx::disableShader();
+                rdgfx::setDepthMask(true);
+                rdgfx::setBlendAlpha();
+                rdgfx::setBackfaceCulling(true);
+            }
+        }
     }
 
     if (s_passLog) // FEAT-RD22

@@ -1,5 +1,7 @@
 #include <cstdint>
 #include <cstdlib>
+#include <atomic> // PROBE-STALL1
+#include <intrin.h> // PROBE-STALL1
 void ps2xSafeLog(const char *fmt, ...);
 void ps2xSpu2GuestVblank(); // FIX-AU4
 void ps2xCid1Vblank(); // FIX-AU5
@@ -23,6 +25,7 @@ namespace ps2x::iop
 class EeScheduler; // FIX-T3
 void ps2xRpcBlockCheckTimeout(EeScheduler *sched, uint64_t eeCycle); // FIX-T3
 extern bool g_ps2Ft2On; extern "C" void ps2_ft2_ev(uint32_t type, uint64_t arg); // PROBE-FT2
+extern std::atomic<uint64_t> g_stallTicks[8]; // PROBE-STALL1
 static inline bool isVerboseLog()
 {
     static int s_verbose = -1;
@@ -60,6 +63,31 @@ namespace ps2_syscalls {
 #include <limits>
 #include <stdexcept>
 #include <chrono>
+extern "C" uint64_t ps2x_ft2_waitTicks(int idx); // FIX-VBL1
+static const bool s_vblCatchupOn = []() { // FIX-VBL1
+    const char *e = std::getenv("PS2X_VBLANK_CATCHUP"); // FIX-VBL1
+    return !(e && std::strcmp(e, "0") == 0); // FIX-VBL1
+}(); // FIX-VBL1
+static const bool s_vblLogOn = []() { // FIX-VBL1
+    const char *e = std::getenv("PS2X_VBL_LOG"); // FIX-VBL1
+    return e && e[0] == '1'; // FIX-VBL1
+}(); // FIX-VBL1
+static std::atomic<int64_t> s_vblNextHostNs{0}; // FIX-VBL1
+static std::atomic<uint64_t> s_vblNextCycle{0}; // FIX-VBL1
+static std::atomic<uint64_t> s_vblCatchupCount{0}; // FIX-VBL1
+static std::atomic<uint64_t> s_vblCatchupCycles{0}; // FIX-VBL1
+static bool s_vblWinInit = false; // FIX-VBL1
+static int64_t s_vblWinStartNs = 0; // FIX-VBL1
+static uint64_t s_vblWinStartTsc = 0; // FIX-VBL1
+static uint64_t s_vblPrevFenceTicks = 0; // FIX-VBL1
+static uint64_t s_vblPrevCatchupCount = 0; // FIX-VBL1
+static uint64_t s_vblPrevCatchupCycles = 0; // FIX-VBL1
+static uint32_t s_vblWinN = 0; // FIX-VBL1
+static uint32_t s_vblWinLate2 = 0; // FIX-VBL1
+static uint32_t s_vblWinLate5 = 0; // FIX-VBL1
+static double s_vblWinLateMax = 0.0; // FIX-VBL1
+static uint64_t s_vblWinFenceTicksLate = 0; // FIX-VBL1
+static uint64_t s_vblWinFenceTicksOk = 0; // FIX-VBL1
 extern std::atomic<uint64_t> g_aw2Mark2000, g_aw2C5Raised, g_aw2C5Delivered; // PROBE-AW2
 extern std::atomic<uint32_t> g_vif1PublishedMark; // PROBE-AW2
 extern std::atomic<uint64_t> g_gsFrameKicks; // PROBE-AW2
@@ -238,7 +266,19 @@ namespace
     constexpr uint32_t kDebugPublishDispatchInterval = 4096u;
 }
 
-thread_local uint32_t g_currentExecutingFunction = 0u;
+constinit thread_local uint32_t g_currentExecutingFunction = 0u; // BIG1
+extern const bool g_profCounts; // BIG1 (moved up for checkpointDue)
+extern const bool g_ps2DcallSlowMode; // BIG1
+extern uint32_t g_ps2DcallSlots; // BIG1
+
+static inline void ps2CkptForce() noexcept // BIG1
+{
+    if (g_ckptLeft > 0)
+    {
+        g_ckptArmed -= g_ckptLeft;
+        g_ckptLeft = 0;
+    }
+}
 
 namespace
 {
@@ -428,6 +468,7 @@ std::string ps2xGetIntcSummary()
 
 static EeScheduler *s_activeScheduler = nullptr;
 static PS2Runtime *s_activeRuntime = nullptr;
+const uint8_t *ps2xEeRdram() { return s_activeRuntime ? s_activeRuntime->memory().getRDRAM() : nullptr; } // FIX-T201d
 static std::atomic<uint32_t> s_diagEnabledIntcMask{0xFFFFFFFFu};
 std::atomic<int> g_ps2xPause{0};      // FEAT-PA1
 std::atomic<int> g_ps2xStepTokens{0}; // FEAT-PA1
@@ -490,11 +531,16 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
     g_ps2xPause.store(0, std::memory_order_release);      // FEAT-PA1
     g_ps2xStepTokens.store(0, std::memory_order_release); // FEAT-PA1
     m_checkpointPending.store(false, std::memory_order_release);
+    g_ckptLeft = 0; // BIG1
+    g_ckptArmed = 0; // BIG1
+    g_ps2DcallSlots = g_ps2DcallSlowMode ? 0u : g_ps2RecompiledFunctionTableSlotCount; // BIG1
     m_debugPublishCountdown = 0u;
     {
         std::lock_guard lock(m_eventMutex);
         m_events.clear();
+        m_eventCount.store(0u, std::memory_order_seq_cst); // BIG1
         m_deadlines.clear();
+        updateNextDeadline(); // BIG1
         m_pendingInvocations.clear();
     }
     m_eventSequence = 0;
@@ -521,8 +567,12 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
     main.status = EeThreadStatus::Ready;
     m_threads.emplace(main.id, std::move(main));
     m_readyQueues[0].push_back(kMainThreadId);
-    scheduleEvent(m_eeCycle + kVBlankPeriodCycles,
-                  std::chrono::steady_clock::now() + kVBlankPeriod,
+    const uint64_t firstVblCycle = m_eeCycle + kVBlankPeriodCycles; // FIX-VBL1
+    const auto firstVblHost = std::chrono::steady_clock::now() + kVBlankPeriod; // FIX-VBL1
+    s_vblNextCycle.store(firstVblCycle, std::memory_order_release); // FIX-VBL1
+    s_vblNextHostNs.store(std::chrono::duration_cast<std::chrono::nanoseconds>(firstVblHost.time_since_epoch()).count(), std::memory_order_release); // FIX-VBL1
+    scheduleEvent(firstVblCycle, // FIX-VBL1
+                  firstVblHost, // FIX-VBL1
                   EeEvent{EeEventType::VBlankStart, 0, 0});
     publishSnapshot();
 }
@@ -786,8 +836,9 @@ void EeScheduler::run()
 
 void EeScheduler::requestStop()
 {
-    m_stopRequested.store(true, std::memory_order_release);
-    m_checkpointPending.store(true, std::memory_order_release);
+    m_stopRequested.store(true, std::memory_order_seq_cst); // BIG1
+    m_checkpointPending.store(true, std::memory_order_seq_cst); // BIG1
+    ps2CkptForce(); // BIG1
     m_eventCv.notify_all();
 }
 
@@ -802,23 +853,122 @@ void EeScheduler::postEvent(EeEvent event)
     {
         std::lock_guard lock(m_eventMutex);
         m_events.push_back(event);
-        m_checkpointPending.store(true, std::memory_order_release);
+        m_eventCount.fetch_add(1u, std::memory_order_seq_cst); // BIG1
+        m_checkpointPending.store(true, std::memory_order_seq_cst); // BIG1
     }
+    ps2CkptForce(); // BIG1
     m_eventCv.notify_one();
 }
 
-bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
+namespace // PERF-OPT1
 {
-    // PERF-EX1: pack checkpointDue TLS state into one struct to avoid multiple TLS lookups/guards.
-    struct CkptTlsCache
+    struct CkptTlsCache // PERF-OPT1
     {
         const GuestThread *cachedThread = nullptr;
         int cachedThreadId = -1;
         uint32_t cachedGen = ~0u;
         const EeScheduler *cachedOwner = nullptr;
-        uint32_t ckptAcc = 0;
     };
-    static thread_local CkptTlsCache s_ckptTls;
+
+    static const uint32_t kCkptBatch = []() -> uint32_t // PERF-OPT1
+    {
+        const char *e = std::getenv("PS2X_CKPT_BATCH");
+        return e ? static_cast<uint32_t>(std::strtoul(e, nullptr, 10)) : 1024u;
+    }();
+
+    __declspec(noinline) static void refreshCheckpointThreadCache(EeScheduler *sched, int threadId, CkptTlsCache &cache) noexcept // PERF-OPT1
+    {
+        cache.cachedThread = sched->currentThread();
+        cache.cachedThreadId = threadId;
+        cache.cachedGen = s_threadMapGen;
+        cache.cachedOwner = sched;
+    }
+} // namespace // PERF-OPT1
+
+bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
+{
+    // PERF-EX1: pack checkpointDue TLS state into one struct to avoid multiple TLS lookups/guards.
+    static thread_local CkptTlsCache s_ckptTls; // PERF-OPT1
+
+    struct CkptCold // PERF-OPT1
+    {
+        __declspec(noinline) static void handleMainLoop(EeScheduler &sched) noexcept // PERF-OPT1
+        {
+            sched.accountCycles(kVBlankPeriodCycles / 4);
+            sched.processPendingEvents();
+        }
+
+        __declspec(noinline) static bool slow(EeScheduler &sched, CkptTlsCache &tls, uint32_t cycles, uint32_t pc, bool hasThreadPc) noexcept // PERF-OPT1
+        {
+            sched.accountCycles(cycles);
+
+            bool due = false; // FIX-AU9
+            if (sched.m_checkpointPending.load(std::memory_order_acquire) ||
+                sched.m_stopRequested.load(std::memory_order_acquire))
+            {
+                due = true; // FIX-AU9
+            }
+            else // FIX-AU9
+            { // FIX-AU9
+                const uint64_t nextEventCycle = sched.m_nextDeadlineCycle.load(std::memory_order_acquire);
+                if (nextEventCycle != 0u && sched.m_eeCycle >= nextEventCycle)
+                {
+                    sched.m_checkpointPending.store(true, std::memory_order_release);
+                    due = true; // FIX-AU9
+                }
+                else if (sched.m_eeCycle >= sched.m_sliceEndCycle) // FIX-AU9
+                { // FIX-AU9
+                    // PERF-EX1: reuse cached GuestThread when valid instead of repeating currentThread() map lookup.
+                    const GuestThread *running = (sched.m_currentThreadId != 0 &&
+                                                  tls.cachedOwner == &sched &&
+                                                  tls.cachedThreadId == sched.m_currentThreadId &&
+                                                  tls.cachedGen == s_threadMapGen)
+                                                     ? tls.cachedThread
+                                                     : sched.currentThread();
+                    if (running != nullptr && sched.hasReadyAtOrAbovePriority(running->currentPriority))
+                    {
+                        sched.m_rescheduleRequested = true;
+                        sched.m_timeSliceExpired = true;
+                        due = true; // FIX-AU9
+                    }
+                    else // FIX-AU9
+                    { // FIX-AU9
+                        sched.renewTimeSlice();
+                    } // FIX-AU9
+                } // FIX-AU9
+            } // FIX-AU9
+
+            static thread_local uint64_t s_au9ConsecutiveDeferrals = 0; // FIX-AU9
+            if (due) [[unlikely]] // FIX-AU9
+            { // FIX-AU9
+                if (hasThreadPc && pc != 0u && pc == g_currentExecutingFunction && g_currentExecutingFunction != g_au9SchedulerEntry) // FIX-AU9
+                { // FIX-AU9
+                    ++s_au9ConsecutiveDeferrals; // FIX-AU9
+                    if ((s_au9ConsecutiveDeferrals % 10000000ull) == 0ull) // FIX-AU9
+                    { // FIX-AU9
+                        static std::atomic<uint32_t> s_au9LongLogCount{0}; // FIX-AU9
+                        if (s_au9LongLogCount.fetch_add(1u, std::memory_order_relaxed) < 50u) // FIX-AU9
+                        { // FIX-AU9
+                            ps2xSafeLog("[au9] LONG pc=0x%x n=%llu\n", pc, static_cast<unsigned long long>(s_au9ConsecutiveDeferrals)); // FIX-AU9
+                        } // FIX-AU9
+                    } // FIX-AU9
+                    static std::atomic<uint64_t> s_au9DeferTotal{0}; // FIX-AU9
+                    const uint64_t n = s_au9DeferTotal.fetch_add(1u, std::memory_order_relaxed) + 1u; // FIX-AU9
+                    static const bool s_au9Log = []() { const char *e = std::getenv("PS2X_AU9_LOG"); return e && e[0] == '1'; }(); // FIX-AU9
+                    if (s_au9Log && (n <= 20u || (n % 1000u) == 0u)) // FIX-AU9
+                    { // FIX-AU9
+                        ps2xSafeLog("[au9] deferred=%llu pc=0x%x\n", static_cast<unsigned long long>(n), pc); // FIX-AU9
+                    } // FIX-AU9
+                    return false; // FIX-AU9
+                } // FIX-AU9
+                s_au9ConsecutiveDeferrals = 0u; // FIX-AU9
+            } // FIX-AU9
+            return due; // FIX-AU9
+        }
+    };
+
+    const int32_t elapsed = g_ckptArmed - g_ckptLeft; // BIG1
+    const int32_t carried = elapsed - static_cast<int32_t>(cycles); // BIG1
 
     uint32_t pc = g_currentExecutingFunction;
     bool hasThreadPc = false; // FIX-AU9
@@ -827,10 +977,7 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
         // PERF-KM: cached record of the running guest thread (was an unordered_map lookup on every checkpoint, ~4.5M/s)
         if (s_ckptTls.cachedOwner != this || s_ckptTls.cachedThreadId != m_currentThreadId || s_ckptTls.cachedGen != s_threadMapGen) [[unlikely]]
         {
-            s_ckptTls.cachedThread = currentThread();
-            s_ckptTls.cachedThreadId = m_currentThreadId;
-            s_ckptTls.cachedGen = s_threadMapGen;
-            s_ckptTls.cachedOwner = this;
+            refreshCheckpointThreadCache(this, m_currentThreadId, s_ckptTls); // PERF-OPT1
         }
         const GuestThread *running = s_ckptTls.cachedThread;
         if (running != nullptr) [[likely]]
@@ -848,107 +995,51 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
         static thread_local uint32_t s_throttleCount = 0;
         if ((++s_throttleCount & 0x3FFu) != 0)
         {
+            g_ckptArmed = carried; // BIG1
+            g_ckptLeft = 0; // BIG1
             return false;
         }
     }
 
     if (m_currentThreadId == kMainThreadId && (pc == 0x0010384Cu || (g_currentExecutingFunction == 0x001037E8u && pc >= 0x00103960u))) [[unlikely]]
     {
-        accountCycles(kVBlankPeriodCycles / 4);
-        processPendingEvents();
-
+        g_ckptArmed = carried; // BIG1
+        g_ckptLeft = 0; // BIG1
+        CkptCold::handleMainLoop(*this); // PERF-OPT1
         return false;
     }
 
     // PERF-KM: apply the cycle accounting (EE timers, IOP, deadline/time-slice checks) in steps of >= kBatch cycles instead of at every checkpoint
     // (~4.5M calls/s). Total emulated cycles are unchanged; timers, deadlines and preemption fire up to kBatch cycles (~3.5 us at 1024) late.
     // A pending cross-thread event or stop request still takes the normal path immediately. PS2X_CKPT_BATCH=<cycles> overrides (0 = old behaviour).
-    static const uint32_t kCkptBatch = []() -> uint32_t
+    if (kCkptBatch > cycles && !g_profCounts && // BIG1
+        elapsed < static_cast<int32_t>(kCkptBatch) &&
+        !m_checkpointPending.load(std::memory_order_acquire) &&
+        !m_stopRequested.load(std::memory_order_acquire)) [[likely]]
     {
-        const char *e = std::getenv("PS2X_CKPT_BATCH");
-        return e ? static_cast<uint32_t>(std::strtoul(e, nullptr, 10)) : 1024u;
-    }();
-    if (kCkptBatch > cycles) [[likely]]
-    {
-        s_ckptTls.ckptAcc += cycles;
-        if (s_ckptTls.ckptAcc < kCkptBatch && !m_checkpointPending.load(std::memory_order_acquire) && !m_stopRequested.load(std::memory_order_acquire)) [[likely]]
-        {
-            return false;
-        }
-        cycles = s_ckptTls.ckptAcc;
-        s_ckptTls.ckptAcc = 0;
+        g_ckptArmed = static_cast<int32_t>(kCkptBatch); // BIG1
+        g_ckptLeft = static_cast<int32_t>(kCkptBatch) - elapsed; // BIG1
+        return false;
     }
 
-    accountCycles(cycles);
-
-    bool due = false; // FIX-AU9
-    if (m_checkpointPending.load(std::memory_order_acquire) ||
-        m_stopRequested.load(std::memory_order_acquire))
+    g_ckptArmed = 0; // BIG1
+    g_ckptLeft = 0; // BIG1
+    const bool due = CkptCold::slow(*this, s_ckptTls, static_cast<uint32_t>(elapsed), pc, hasThreadPc); // PERF-OPT1 // BIG1
+    if (!due &&
+        !m_checkpointPending.load(std::memory_order_acquire) &&
+        !m_stopRequested.load(std::memory_order_acquire) &&
+        kCkptBatch > cycles &&
+        !g_profCounts)
     {
-        due = true; // FIX-AU9
+        g_ckptArmed = static_cast<int32_t>(kCkptBatch); // BIG1
+        g_ckptLeft = static_cast<int32_t>(kCkptBatch); // BIG1
     }
-    else // FIX-AU9
-    { // FIX-AU9
-        const uint64_t nextEventCycle = m_nextDeadlineCycle.load(std::memory_order_acquire);
-        if (nextEventCycle != 0u && m_eeCycle >= nextEventCycle)
-        {
-            m_checkpointPending.store(true, std::memory_order_release);
-            due = true; // FIX-AU9
-        }
-        else if (m_eeCycle >= m_sliceEndCycle) // FIX-AU9
-        { // FIX-AU9
-            // PERF-EX1: reuse cached GuestThread when valid instead of repeating currentThread() map lookup.
-            const GuestThread *running = (m_currentThreadId != 0 &&
-                                          s_ckptTls.cachedOwner == this &&
-                                          s_ckptTls.cachedThreadId == m_currentThreadId &&
-                                          s_ckptTls.cachedGen == s_threadMapGen)
-                                             ? s_ckptTls.cachedThread
-                                             : currentThread();
-            if (running != nullptr && hasReadyAtOrAbovePriority(running->currentPriority))
-            {
-                m_rescheduleRequested = true;
-                m_timeSliceExpired = true;
-                due = true; // FIX-AU9
-            }
-            else // FIX-AU9
-            { // FIX-AU9
-                renewTimeSlice();
-            } // FIX-AU9
-        } // FIX-AU9
-    } // FIX-AU9
-
-    static thread_local uint64_t s_au9ConsecutiveDeferrals = 0; // FIX-AU9
-    if (due) [[unlikely]] // FIX-AU9
-    { // FIX-AU9
-        if (hasThreadPc && pc != 0u && pc == g_currentExecutingFunction && g_currentExecutingFunction != g_au9SchedulerEntry) // FIX-AU9
-        { // FIX-AU9
-            ++s_au9ConsecutiveDeferrals; // FIX-AU9
-            if ((s_au9ConsecutiveDeferrals % 10000000ull) == 0ull) // FIX-AU9
-            { // FIX-AU9
-                static std::atomic<uint32_t> s_au9LongLogCount{0}; // FIX-AU9
-                if (s_au9LongLogCount.fetch_add(1u, std::memory_order_relaxed) < 50u) // FIX-AU9
-                { // FIX-AU9
-                    ps2xSafeLog("[au9] LONG pc=0x%x n=%llu\n", pc, static_cast<unsigned long long>(s_au9ConsecutiveDeferrals)); // FIX-AU9
-                } // FIX-AU9
-            } // FIX-AU9
-            static std::atomic<uint64_t> s_au9DeferTotal{0}; // FIX-AU9
-            const uint64_t n = s_au9DeferTotal.fetch_add(1u, std::memory_order_relaxed) + 1u; // FIX-AU9
-            static const bool s_au9Log = []() { const char *e = std::getenv("PS2X_AU9_LOG"); return e && e[0] == '1'; }(); // FIX-AU9
-            if (s_au9Log && (n <= 20u || (n % 1000u) == 0u)) // FIX-AU9
-            { // FIX-AU9
-                ps2xSafeLog("[au9] deferred=%llu pc=0x%x\n", static_cast<unsigned long long>(n), pc); // FIX-AU9
-            } // FIX-AU9
-            return false; // FIX-AU9
-        } // FIX-AU9
-        s_au9ConsecutiveDeferrals = 0u; // FIX-AU9
-    } // FIX-AU9
-    return due; // FIX-AU9
+    return due;
 }
 
-extern const bool g_profCounts;                                     // PROBE-IJ (ps2_runtime.cpp)
 extern uint64_t g_pcAcctCalls, g_pcAcctTicks, g_pcIopTicks;          // PROBE-IJ
 
-extern thread_local uint32_t g_acctPending; // PERF-LM: dispatch cycles batched by ps2_runtime.cpp (PS2X_ACCT_BATCH)
+extern constinit thread_local uint32_t g_acctPending; // BIG1 // PERF-LM: dispatch cycles batched by ps2_runtime.cpp (PS2X_ACCT_BATCH)
 
 void EeScheduler::accountCycles(uint32_t cycles) noexcept
 {
@@ -973,6 +1064,7 @@ void EeScheduler::accountCycles(uint32_t cycles) noexcept
     if (m_pendingEeTimerInterrupts != 0u) [[unlikely]]
     {
         m_checkpointPending.store(true, std::memory_order_release);
+        ps2CkptForce(); // BIG1
     }
 }
 
@@ -1851,6 +1943,7 @@ void EeScheduler::queueInvocation(GuestInvocation invocation)
     invocation.sequence = ++m_invocationSequence;
     m_pendingInvocations.push_back(std::move(invocation));
     m_checkpointPending.store(true, std::memory_order_release);
+    ps2CkptForce(); // BIG1
 }
 
 [[noreturn]] void EeScheduler::invokeCurrent(GuestInvocation invocation)
@@ -2535,6 +2628,7 @@ void EeScheduler::requestPreemptionIfHigher(const GuestThread &readyThread, bool
     if (interruptSafe || m_insideInterrupt)
     {
         m_checkpointPending.store(true, std::memory_order_release);
+        ps2CkptForce(); // BIG1
     }
 }
 
@@ -2576,6 +2670,7 @@ void EeScheduler::processPendingEvents()
     std::vector<EeEvent> local; // PERF-SA
     auto &pending = outer ? s_pendingEventsScratch : local; // PERF-SA
     pending.clear(); // PERF-SA
+    if (m_eventCount.load(std::memory_order_acquire) != 0u) // BIG1
     {
         std::lock_guard lock(m_eventMutex);
         while (!m_events.empty()) // PERF-SA
@@ -2583,18 +2678,31 @@ void EeScheduler::processPendingEvents()
             pending.push_back(m_events.front()); // PERF-SA
             m_events.pop_front(); // PERF-SA
         } // PERF-SA
+        m_eventCount.store(0u, std::memory_order_seq_cst); // BIG1
     }
     for (const EeEvent &event : pending)
     {
         processEvent(event);
     }
 
+    const uint64_t nextEventCycle = m_nextDeadlineCycle.load(std::memory_order_seq_cst); // BIG1
+    const bool cycleEventDue = nextEventCycle != 0u && m_eeCycle >= nextEventCycle;
+    bool pendingWork = (m_eventCount.load(std::memory_order_seq_cst) != 0u) ||
+                       cycleEventDue ||
+                       m_stopRequested.load(std::memory_order_seq_cst);
+    m_checkpointPending.store(pendingWork, std::memory_order_seq_cst);
+    if (!pendingWork)
     {
-        std::lock_guard lock(m_eventMutex);
-        const uint64_t nextEventCycle = m_nextDeadlineCycle.load(std::memory_order_acquire);
-        const bool cycleEventDue = nextEventCycle != 0u && m_eeCycle >= nextEventCycle;
-        const bool pendingWork = !m_events.empty() || cycleEventDue || m_stopRequested.load(std::memory_order_acquire);
-        m_checkpointPending.store(pendingWork, std::memory_order_release);
+        if (m_eventCount.load(std::memory_order_seq_cst) != 0u ||
+            m_stopRequested.load(std::memory_order_seq_cst))
+        {
+            pendingWork = true;
+            m_checkpointPending.store(true, std::memory_order_seq_cst);
+        }
+    }
+    if (pendingWork)
+    {
+        ps2CkptForce();
     }
     applyPendingPreemption();
 }
@@ -2602,6 +2710,38 @@ void EeScheduler::processPendingEvents()
 void EeScheduler::processDueDeadlines()
 {
     ps2xRpcBlockCheckTimeout(this, m_eeCycle); // FIX-T3
+    const uint64_t nextDeadline = m_nextDeadlineCycle.load(std::memory_order_acquire); // BIG1
+    if (nextDeadline == 0u || nextDeadline > m_eeCycle)
+    {
+        if (!s_vblCatchupOn || nextDeadline == 0u) // FIX-VBL1
+        { // FIX-VBL1
+            return; // FIX-VBL1
+        } // FIX-VBL1
+        static thread_local uint32_t t_vblPollCtr = 0u; // FIX-VBL1
+        if ((++t_vblPollCtr & 63u) != 0u) // FIX-VBL1
+        { // FIX-VBL1
+            return; // FIX-VBL1
+        } // FIX-VBL1
+        const int64_t vblHostNs = s_vblNextHostNs.load(std::memory_order_acquire); // FIX-VBL1
+        const uint64_t vblCycle = s_vblNextCycle.load(std::memory_order_acquire); // FIX-VBL1
+        const int64_t nowNs = std::chrono::duration_cast<std::chrono::nanoseconds>( // FIX-VBL1
+                                  std::chrono::steady_clock::now().time_since_epoch()) // FIX-VBL1
+                                  .count(); // FIX-VBL1
+        if (vblHostNs <= 0 || nowNs < vblHostNs + 1000000LL || m_eeCycle >= vblCycle) // FIX-VBL1
+        { // FIX-VBL1
+            return; // FIX-VBL1
+        } // FIX-VBL1
+        const uint64_t missing = vblCycle - m_eeCycle; // FIX-VBL1
+        uint64_t remaining = missing; // FIX-VBL1
+        while (remaining > 0u) // FIX-VBL1
+        { // FIX-VBL1
+            const uint32_t step = static_cast<uint32_t>(std::min<uint64_t>(remaining, std::numeric_limits<uint32_t>::max())); // FIX-VBL1
+            accountCycles(step); // FIX-VBL1
+            remaining -= step; // FIX-VBL1
+        } // FIX-VBL1
+        s_vblCatchupCount.fetch_add(1u, std::memory_order_relaxed); // FIX-VBL1
+        s_vblCatchupCycles.fetch_add(missing, std::memory_order_relaxed); // FIX-VBL1
+    }
     static const bool s_hostLock = []() { // FIX-E8d
         const char *e = std::getenv("PS2X_VBLANK_HOSTLOCK"); // FIX-E8d
         const bool on = !(e && std::strcmp(e, "0") == 0); // FIX-E8d
@@ -2749,16 +2889,90 @@ void EeScheduler::processDueDeadlines()
                 const auto now = std::chrono::steady_clock::now();
                 const double lateMs = std::chrono::duration<double, std::milli>(now - scheduled.hostDeadline).count();
                 probe_ae::onDc2VBlankStart(lateMs);
+                if (s_vblLogOn) // FIX-VBL1
+                { // FIX-VBL1
+                    const int64_t nowNs = std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count(); // FIX-VBL1
+                    const uint64_t nowTsc = __rdtsc(); // FIX-VBL1
+                    const uint64_t fenceTicks = ps2x_ft2_waitTicks(0); // FIX-VBL1
+                    if (!s_vblWinInit) // FIX-VBL1
+                    { // FIX-VBL1
+                        s_vblWinInit = true; // FIX-VBL1
+                        s_vblWinStartNs = nowNs; // FIX-VBL1
+                        s_vblWinStartTsc = nowTsc; // FIX-VBL1
+                        s_vblPrevFenceTicks = fenceTicks; // FIX-VBL1
+                        s_vblPrevCatchupCount = s_vblCatchupCount.load(std::memory_order_relaxed); // FIX-VBL1
+                        s_vblPrevCatchupCycles = s_vblCatchupCycles.load(std::memory_order_relaxed); // FIX-VBL1
+                    } // FIX-VBL1
+                    else // FIX-VBL1
+                    { // FIX-VBL1
+                        const uint64_t dFence = (fenceTicks >= s_vblPrevFenceTicks) ? (fenceTicks - s_vblPrevFenceTicks) : 0ull; // FIX-VBL1
+                        s_vblPrevFenceTicks = fenceTicks; // FIX-VBL1
+                        ++s_vblWinN; // FIX-VBL1
+                        if (lateMs > 2.0) // FIX-VBL1
+                        { // FIX-VBL1
+                            ++s_vblWinLate2; // FIX-VBL1
+                            s_vblWinFenceTicksLate += dFence; // FIX-VBL1
+                        } // FIX-VBL1
+                        else // FIX-VBL1
+                        { // FIX-VBL1
+                            s_vblWinFenceTicksOk += dFence; // FIX-VBL1
+                        } // FIX-VBL1
+                        if (lateMs > 5.0) // FIX-VBL1
+                        { // FIX-VBL1
+                            ++s_vblWinLate5; // FIX-VBL1
+                        } // FIX-VBL1
+                        if (lateMs > s_vblWinLateMax) // FIX-VBL1
+                        { // FIX-VBL1
+                            s_vblWinLateMax = lateMs; // FIX-VBL1
+                        } // FIX-VBL1
+                        const int64_t winNs = nowNs - s_vblWinStartNs; // FIX-VBL1
+                        if (winNs >= 1000000000LL) // FIX-VBL1
+                        { // FIX-VBL1
+                            const uint64_t winTsc = (nowTsc > s_vblWinStartTsc) ? (nowTsc - s_vblWinStartTsc) : 1ull; // FIX-VBL1
+                            const double winMs = static_cast<double>(winNs) / 1000000.0; // FIX-VBL1
+                            const double tscToMs = winMs / static_cast<double>(winTsc); // FIX-VBL1
+                            const uint64_t curCatchupCount = s_vblCatchupCount.load(std::memory_order_relaxed); // FIX-VBL1
+                            const uint64_t curCatchupCycles = s_vblCatchupCycles.load(std::memory_order_relaxed); // FIX-VBL1
+                            const uint32_t catchups = static_cast<uint32_t>(curCatchupCount - s_vblPrevCatchupCount); // FIX-VBL1
+                            const double catchupMs = static_cast<double>(curCatchupCycles - s_vblPrevCatchupCycles) / 294912.0; // FIX-VBL1
+                            const double fenceMsLate = static_cast<double>(s_vblWinFenceTicksLate) * tscToMs; // FIX-VBL1
+                            const double fenceMsOk = static_cast<double>(s_vblWinFenceTicksOk) * tscToMs; // FIX-VBL1
+                            ps2xSafeLog("[vbl] n=%u late2=%u late5=%u lateMax=%.1f catchups=%u catchupMs=%.1f fenceMsLate=%.1f fenceMsOk=%.1f\n", // FIX-VBL1
+                                        s_vblWinN, s_vblWinLate2, s_vblWinLate5, s_vblWinLateMax, // FIX-VBL1
+                                        catchups, catchupMs, fenceMsLate, fenceMsOk); // FIX-VBL1
+                            s_vblWinStartNs = nowNs; // FIX-VBL1
+                            s_vblWinStartTsc = nowTsc; // FIX-VBL1
+                            s_vblPrevCatchupCount = curCatchupCount; // FIX-VBL1
+                            s_vblPrevCatchupCycles = curCatchupCycles; // FIX-VBL1
+                            s_vblWinN = 0u; // FIX-VBL1
+                            s_vblWinLate2 = 0u; // FIX-VBL1
+                            s_vblWinLate5 = 0u; // FIX-VBL1
+                            s_vblWinLateMax = 0.0; // FIX-VBL1
+                            s_vblWinFenceTicksLate = 0ull; // FIX-VBL1
+                            s_vblWinFenceTicksOk = 0ull; // FIX-VBL1
+                        } // FIX-VBL1
+                    } // FIX-VBL1
+                } // FIX-VBL1
                 if (g_ps2Ft2On) ps2_ft2_ev(0, m_vsyncTick); // PROBE-FT2: VBLANK
                 auto nextHost = scheduled.hostDeadline + kVBlankPeriod;
-                if (nextHost < now || nextHost > now + kVBlankPeriod * 2)
+                if (s_vblCatchupOn) // FIX-VBL1
+                { // FIX-VBL1
+                    if (nextHost < now - std::chrono::milliseconds(100)) // FIX-VBL1
+                    { // FIX-VBL1
+                        nextHost = now + kVBlankPeriod; // FIX-VBL1
+                    } // FIX-VBL1
+                } // FIX-VBL1
+                else if (nextHost < now || nextHost > now + kVBlankPeriod * 2) // FIX-VBL1
                 {
                     nextHost = now + kVBlankPeriod;
                 }
                 scheduleEvent(scheduled.deadlineCycle + kVBlankDurationCycles,
                               nextHost - kVBlankPeriod + kVBlankDuration,
                               EeEvent{EeEventType::VBlankEnd, 0, m_vsyncTick + 1u});
-                scheduleEvent(scheduled.deadlineCycle + kVBlankPeriodCycles,
+                const uint64_t nextVblCycle = scheduled.deadlineCycle + kVBlankPeriodCycles; // FIX-VBL1
+                s_vblNextCycle.store(nextVblCycle, std::memory_order_release); // FIX-VBL1
+                s_vblNextHostNs.store(std::chrono::duration_cast<std::chrono::nanoseconds>(nextHost.time_since_epoch()).count(), std::memory_order_release); // FIX-VBL1
+                scheduleEvent(nextVblCycle, // FIX-VBL1
                               nextHost,
                               EeEvent{EeEventType::VBlankStart, 0, 0});
             }
@@ -3186,8 +3400,10 @@ void EeScheduler::waitForEvent()
     if (m_deadlines.empty() && !hasTimerDeadline)
     {
         auto tWait0 = std::chrono::steady_clock::now();
+        const uint64_t stallT0 = __rdtsc(); // PROBE-STALL1
         m_eventCv.wait(lock, [this]()
                        { return !m_events.empty() || m_stopRequested.load(std::memory_order_acquire); });
+        g_stallTicks[4].fetch_add(__rdtsc() - stallT0, std::memory_order_relaxed); // PROBE-STALL1
         auto tWait1 = std::chrono::steady_clock::now();
         uint64_t wUs = std::chrono::duration_cast<std::chrono::microseconds>(tWait1 - tWait0).count();
         probe_ae::onBhSchedWait(wUs);
@@ -3222,9 +3438,11 @@ void EeScheduler::waitForEvent()
     }
 
     auto tWaitUntil0 = std::chrono::steady_clock::now();
+    const uint64_t stallT0 = __rdtsc(); // PROBE-STALL1
     const bool signaled = m_eventCv.wait_until(lock, hostDeadline, [this]()
                                                { return !m_events.empty() ||
                                                         m_stopRequested.load(std::memory_order_acquire); });
+    g_stallTicks[4].fetch_add(__rdtsc() - stallT0, std::memory_order_relaxed); // PROBE-STALL1
     auto tWaitUntil1 = std::chrono::steady_clock::now();
     uint64_t wUntilUs = std::chrono::duration_cast<std::chrono::microseconds>(tWaitUntil1 - tWaitUntil0).count();
     probe_ae::onBhSchedWait(wUntilUs);
@@ -3241,6 +3459,7 @@ void EeScheduler::waitForEvent()
             remaining -= step;
         }
         m_checkpointPending.store(true, std::memory_order_release);
+        ps2CkptForce(); // BIG1
     }
 }
 

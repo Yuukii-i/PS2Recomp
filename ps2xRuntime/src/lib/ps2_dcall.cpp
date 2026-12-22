@@ -15,7 +15,16 @@ extern uint32_t g_fnReplayStopPc; // PROBE-FR3
 extern bool g_fnReplayBlocked; // PROBE-FR3
 extern bool ps2xFnReplayTrySkip(R5900Context *ctx, uint32_t targetPc); // PROBE-FR5
 
+extern const bool g_callRecEnabled = []() { // DEV-REC1
+    const char *e = std::getenv("PS2X_CALLREC");
+    return e && std::strcmp(e, "1") == 0;
+}();
+
 extern const bool g_ps2DcallSlowMode = []() {
+    if (g_callRecEnabled) // DEV-REC1
+    {
+        return true;
+    }
     const char *dcall = std::getenv("PS2X_DCALL");
     if (dcall && dcall[0] == '0')
     {
@@ -50,6 +59,19 @@ extern const bool g_ps2DcallSlowMode = []() {
     }
     return false;
 }();
+
+uint32_t g_ps2DcallSlots = 0u; // BIG1
+
+PS2_NOINLINE bool ps2DcallSlow(uint8_t *rdram, // BIG1
+                               R5900Context *ctx,
+                               PS2Runtime *runtime,
+                               uint32_t target,
+                               uint32_t fallthrough)
+{
+    return runtime->dispatchGuestBranch(
+        rdram, ctx, target, fallthrough - 8u, fallthrough,
+        PS2Runtime::GuestBranchKind::DirectCall, "JAL");
+}
 
 void ps2DcallFlushAcct(PS2Runtime *runtime)
 {

@@ -9,7 +9,7 @@ layout(std140, set = 0, binding = 0) uniform DofUniforms {
     vec4 uHalfTarget;
     vec4 uParams;
     vec4 uFocusParam;
-    vec4 uExtra;
+    vec4 uExtra;      // x = highlights
 };
 
 layout(set = 0, binding = 1) uniform sampler2D uGatherTex;

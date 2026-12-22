@@ -27,6 +27,7 @@ const uint16_t *ExportPageTable(int idx, size_t *entries); // FIX-RD73
 #include <intrin.h>    // FEAT-RD45
 
 extern void ps2xSafeLog(const char *fmt, ...); // FEAT-RD3
+extern void rdForgetTexParams(unsigned int texId); // FIX-MEM2b
 extern bool ps2xRdSceneryStageName(char *out, size_t cap); // PROBE-T93
 extern void ps2xRdVkLogMemStats(); // PROBE-T93
 extern void ps2xRdMemProbeLogProc(); // PROBE-T94
@@ -125,10 +126,12 @@ struct RdContentEntry // FEAT-RD5
     uint32_t h = 0;
     uint32_t psm = 0; // FEAT-RD6
     uint32_t lastFrame = 0; // FIX-T95
+    uint64_t noteSeq = 0; // FIX-MEM1b
     std::vector<uint8_t> rgba;
 };
 std::mutex g_contentMutex;                                // FEAT-RD5
 std::unordered_map<uint64_t, RdContentEntry> g_contentMap;   // FEAT-RD5
+uint64_t g_contentNoteSeq = 0ull;                         // FIX-MEM1b (guarded by g_contentMutex)
 static const uint64_t g_contentBudgetBytes = []() { // FIX-T95
     const char *e = std::getenv("PS2X_RD_CONTENT_MB");
     if (e && *e)
@@ -144,11 +147,25 @@ std::atomic<uint64_t> g_contentEraseEpoch{0ull};   // FIX-T95
 std::vector<uint64_t> g_erasedContentIds;          // FIX-T95 (guarded by g_contentMutex)
 bool g_erasedContentOverflow = false;              // FIX-T95 (guarded by g_contentMutex)
 std::atomic<uint64_t> g_contentErasedTotal{0ull};  // FIX-T95
+static const uint32_t g_texOneShotAge = []() {     // FIX-MEM2
+    const char *e = std::getenv("PS2X_TEX_ONESHOT_AGE");
+    if (e && *e)
+    {
+        char *end = nullptr;
+        const unsigned long v = std::strtoul(e, &end, 10);
+        if (end != e)
+            return static_cast<uint32_t>(v);
+    }
+    return 60u;
+}();
+std::atomic<uint64_t> g_texOneshotFreedTotal{0ull}; // FIX-MEM2
 
 struct RdContentGl // FEAT-RD5
 {
     unsigned int glId = 0;
     uint32_t lastFrame = 0;
+    uint32_t firstFrame = 0; // FIX-MEM2
+    uint32_t useFrames = 1;  // FIX-MEM2
 };
 std::unordered_map<uint64_t, RdContentGl> g_glByContentId; // FEAT-RD5 (main thread only)
 uint32_t g_texFramesSinceLog = 0;                          // FEAT-RD5
@@ -210,6 +227,7 @@ void freeOwnedTexture(unsigned int glId) // FIX-T84
             std::lock_guard<std::mutex> lk(g_texMetaMutex);
             g_texMetaByGlId.erase(glId);
         }
+        rdForgetTexParams(glId); // FIX-MEM2b
         rdgfx::freeTexture(glId); // RDG1
     }
 }
@@ -678,6 +696,8 @@ struct RdTexEntry // FEAT-RD3
     uint32_t lastFrame = 0;
     uint32_t lastCheckFrame = 0;
     uint64_t clutHash = 0; // FEAT-RD3c
+    uint32_t firstFrame = 0; // FIX-MEM2
+    uint32_t useFrames = 1;  // FIX-MEM2
 };
 
 struct RdClutKey // FEAT-RD3c
@@ -1666,12 +1686,13 @@ static void probeLogMemBlock() // PROBE-T93 / PROBE-T94
     for (const auto &kv : g_regionsBySize)
         otherBytes += kv.second.capacity() * sizeof(size_t);
 
-    ps2xSafeLog("[mem] tex: texCache=%zu(%.1fKB) glCid=%zu(%.1fKB) texUses=%zu(%.1fKB) contentMap=%zu(%.1fMB) erased=%llu clutNotes=%zu(%.1fKB) other=%zu(%.1fKB)\n",
+    ps2xSafeLog("[mem] tex: texCache=%zu(%.1fKB) glCid=%zu(%.1fKB) texUses=%zu(%.1fKB) contentMap=%zu(%.1fMB) erased=%llu oneshotFreed=%llu clutNotes=%zu(%.1fKB) other=%zu(%.1fKB)\n", // FIX-MEM2
                 tcCnt, static_cast<double>(tcBytes) / 1024.0,
                 gcCnt, static_cast<double>(gcBytes) / 1024.0,
                 tuCnt, static_cast<double>(tuBytes) / 1024.0,
                 cmCnt, static_cast<double>(cmBytes) / (1024.0 * 1024.0),
                 static_cast<unsigned long long>(g_contentErasedTotal.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(g_texOneshotFreedTotal.load(std::memory_order_relaxed)), // FIX-MEM2
                 cnCnt, static_cast<double>(cnBytes) / 1024.0,
                 otherCnt, static_cast<double>(otherBytes) / 1024.0);
 
@@ -1684,6 +1705,69 @@ static void probeLogMemBlock() // PROBE-T93 / PROBE-T94
     ps2xRdMemProbeLogVm(); // PROBE-T94
 }
 
+void ps2xRdTexTickClassicFrame() // FIX-MEM1b
+{
+    static uint32_t s_classicCalls = 0u; // FIX-MEM1b
+    if ((++s_classicCalls & 15u) != 0u) // FIX-MEM1b
+        return; // FIX-MEM1b
+    if (g_contentBudgetBytes == 0ull) // FIX-MEM1b
+        return; // FIX-MEM1b
+    const uint64_t highWater = g_contentBudgetBytes + g_contentBudgetBytes / 4ull; // FIX-MEM1b
+    std::vector<uint64_t> erasedNow; // FIX-MEM1b
+    {
+        std::lock_guard<std::mutex> lk(g_contentMutex); // FIX-MEM1b
+        uint64_t totalRgbaBytes = 0ull; // FIX-MEM1b
+        for (const auto &kv : g_contentMap) // FIX-MEM1b
+            totalRgbaBytes += static_cast<uint64_t>(kv.second.rgba.capacity()); // FIX-MEM1b
+        if (totalRgbaBytes > highWater) // FIX-MEM1b
+        {
+            struct EvictCand { uint64_t cid; uint64_t noteSeq; uint64_t bytes; }; // FIX-MEM1b
+            std::vector<EvictCand> cands; // FIX-MEM1b
+            cands.reserve(g_contentMap.size()); // FIX-MEM1b
+            for (const auto &kv : g_contentMap) // FIX-MEM1b
+            {
+                if (g_glByContentId.find(kv.first) == g_glByContentId.end()) // FIX-MEM1b
+                    cands.push_back(EvictCand{kv.first, kv.second.noteSeq, static_cast<uint64_t>(kv.second.rgba.capacity())}); // FIX-MEM1b
+            }
+            if (cands.size() > 64u) // FIX-MEM1b
+            {
+                std::sort(cands.begin(), cands.end(), [](const EvictCand &a, const EvictCand &b) { // FIX-MEM1b
+                    return a.noteSeq < b.noteSeq; // FIX-MEM1b
+                }); // FIX-MEM1b
+                const size_t maxErase = cands.size() - 64u; // FIX-MEM1b
+                for (size_t i = 0u; i < maxErase; ++i) // FIX-MEM1b
+                {
+                    if (totalRgbaBytes <= g_contentBudgetBytes) // FIX-MEM1b
+                        break; // FIX-MEM1b
+                    const EvictCand &c = cands[i]; // FIX-MEM1b
+                    g_contentMap.erase(c.cid); // FIX-MEM1b
+                    totalRgbaBytes = (totalRgbaBytes > c.bytes) ? (totalRgbaBytes - c.bytes) : 0ull; // FIX-MEM1b
+                    erasedNow.push_back(c.cid); // FIX-MEM1b
+                }
+            }
+            if (!erasedNow.empty()) // FIX-MEM1b
+            {
+                if (g_erasedContentIds.size() + erasedNow.size() > 65536u) // FIX-MEM1b
+                {
+                    g_erasedContentIds.clear(); // FIX-MEM1b
+                    g_erasedContentOverflow = true; // FIX-MEM1b
+                }
+                else
+                {
+                    g_erasedContentIds.insert(g_erasedContentIds.end(), erasedNow.begin(), erasedNow.end()); // FIX-MEM1b
+                }
+                g_contentErasedTotal.fetch_add(erasedNow.size(), std::memory_order_relaxed); // FIX-MEM1b
+                g_contentEraseEpoch.fetch_add(1ull, std::memory_order_release); // FIX-MEM1b
+            }
+        }
+    }
+    for (const uint64_t cid : erasedNow) // FIX-MEM1b
+    {
+        g_regionCidCache.erase(cid); // FIX-MEM1b
+        g_replaceFailed.erase(cid); // FIX-MEM1b
+    }
+}
+
 void ps2xRdTexTickFrame() // FEAT-RD3
 {
     const uint32_t curFrame = g_texFrame.fetch_add(1u, std::memory_order_relaxed) + 1u;
@@ -1692,8 +1776,13 @@ void ps2xRdTexTickFrame() // FEAT-RD3
     {
         for (auto it = g_texCache.begin(); it != g_texCache.end();)
         {
-            if ((curFrame - it->second.lastFrame) >= 600u)
+            const uint32_t age = curFrame - it->second.lastFrame; // FIX-MEM2
+            const bool expired = (age >= 600u); // FIX-MEM2
+            const bool oneShot = (g_texOneShotAge > 0u) && (it->second.useFrames <= 2u) && (age >= g_texOneShotAge); // FIX-MEM2
+            if (expired || oneShot) // FIX-MEM2
             {
+                if (!expired) // FIX-MEM2
+                    g_texOneshotFreedTotal.fetch_add(1ull, std::memory_order_relaxed); // FIX-MEM2
                 freeOwnedTexture(it->second.glId); // FIX-T84
                 it = g_texCache.erase(it);
             }
@@ -1702,10 +1791,18 @@ void ps2xRdTexTickFrame() // FEAT-RD3
                 ++it;
             }
         }
+        std::vector<uint64_t> oneShotErasedCids; // FIX-MEM2
         for (auto it = g_glByContentId.begin(); it != g_glByContentId.end();) // FEAT-RD5
         {
-            if ((curFrame - it->second.lastFrame) >= 600u)
+            const uint32_t age = curFrame - it->second.lastFrame; // FIX-MEM2
+            const bool expired = (age >= 600u); // FIX-MEM2
+            const bool oneShot = (g_texOneShotAge > 0u) && (it->second.useFrames <= 2u) && (age >= g_texOneShotAge); // FIX-MEM2
+            if (expired || oneShot) // FIX-MEM2
             {
+                if (!expired) // FIX-MEM2
+                    g_texOneshotFreedTotal.fetch_add(1ull, std::memory_order_relaxed); // FIX-MEM2
+                if (oneShot && g_contentBudgetBytes > 0ull) // FIX-MEM2
+                    oneShotErasedCids.push_back(it->first); // FIX-MEM2
                 freeOwnedTexture(it->second.glId); // FIX-T84
                 it = g_glByContentId.erase(it);
             }
@@ -1719,6 +1816,11 @@ void ps2xRdTexTickFrame() // FEAT-RD3
             std::vector<uint64_t> erasedNow;
             {
                 std::lock_guard<std::mutex> lk(g_contentMutex);
+                for (const uint64_t cid : oneShotErasedCids) // FIX-MEM2
+                {
+                    if (g_contentMap.erase(cid) > 0u) // FIX-MEM2
+                        erasedNow.push_back(cid); // FIX-MEM2
+                }
                 for (const auto &gkv : g_glByContentId)
                 {
                     auto cit = g_contentMap.find(gkv.first);
@@ -1732,36 +1834,42 @@ void ps2xRdTexTickFrame() // FEAT-RD3
                 {
                     struct EvictCand { uint64_t cid; uint32_t lastFrame; uint64_t bytes; };
                     std::vector<EvictCand> cands;
-                    for (const auto &kv : g_contentMap)
-                    {
-                        if ((curFrame - kv.second.lastFrame) >= 600u)
-                            cands.push_back(EvictCand{kv.first, kv.second.lastFrame, static_cast<uint64_t>(kv.second.rgba.capacity())});
-                    }
-                    std::sort(cands.begin(), cands.end(), [](const EvictCand &a, const EvictCand &b) {
-                        return static_cast<int32_t>(a.lastFrame - b.lastFrame) < 0;
-                    });
-                    for (const EvictCand &c : cands)
-                    {
-                        if (totalRgbaBytes <= g_contentBudgetBytes)
-                            break;
-                        g_contentMap.erase(c.cid);
-                        totalRgbaBytes = (totalRgbaBytes > c.bytes) ? (totalRgbaBytes - c.bytes) : 0ull;
-                        erasedNow.push_back(c.cid);
-                    }
-                    if (!erasedNow.empty())
-                    {
-                        if (g_erasedContentIds.size() + erasedNow.size() > 65536u)
+                    auto evictUnused = [&](uint32_t minAge) { // FIX-MEM1
+                        cands.clear(); // FIX-MEM1
+                        for (const auto &kv : g_contentMap)
                         {
-                            g_erasedContentIds.clear();
-                            g_erasedContentOverflow = true;
+                            if ((curFrame - kv.second.lastFrame) >= minAge) // FIX-MEM1
+                                cands.push_back(EvictCand{kv.first, kv.second.lastFrame, static_cast<uint64_t>(kv.second.rgba.capacity())});
                         }
-                        else
+                        std::sort(cands.begin(), cands.end(), [](const EvictCand &a, const EvictCand &b) {
+                            return static_cast<int32_t>(a.lastFrame - b.lastFrame) < 0;
+                        });
+                        for (const EvictCand &c : cands)
                         {
-                            g_erasedContentIds.insert(g_erasedContentIds.end(), erasedNow.begin(), erasedNow.end());
+                            if (totalRgbaBytes <= g_contentBudgetBytes)
+                                break;
+                            g_contentMap.erase(c.cid);
+                            totalRgbaBytes = (totalRgbaBytes > c.bytes) ? (totalRgbaBytes - c.bytes) : 0ull;
+                            erasedNow.push_back(c.cid);
                         }
-                        g_contentErasedTotal.fetch_add(erasedNow.size(), std::memory_order_relaxed);
-                        g_contentEraseEpoch.fetch_add(1ull, std::memory_order_release);
+                    }; // FIX-MEM1
+                    evictUnused(600u); // FIX-MEM1
+                    if (totalRgbaBytes > g_contentBudgetBytes && totalRgbaBytes > (g_contentBudgetBytes + g_contentBudgetBytes / 4ull)) // FIX-MEM1
+                        evictUnused(120u); // FIX-MEM1
+                }
+                if (!erasedNow.empty()) // FIX-MEM2
+                {
+                    if (g_erasedContentIds.size() + erasedNow.size() > 65536u)
+                    {
+                        g_erasedContentIds.clear();
+                        g_erasedContentOverflow = true;
                     }
+                    else
+                    {
+                        g_erasedContentIds.insert(g_erasedContentIds.end(), erasedNow.begin(), erasedNow.end());
+                    }
+                    g_contentErasedTotal.fetch_add(erasedNow.size(), std::memory_order_relaxed);
+                    g_contentEraseEpoch.fetch_add(1ull, std::memory_order_release);
                 }
             }
             for (const uint64_t cid : erasedNow)
@@ -1975,6 +2083,8 @@ unsigned int ps2xRdGetTexture(uint64_t tex0, uint64_t texa) // FEAT-RD3
         }
         if (!s_checkEveryFrame && (curFrame - it->second.lastCheckFrame) < 30u)
         {
+            if (it->second.lastFrame != curFrame) // FIX-MEM2
+                ++it->second.useFrames; // FIX-MEM2
             it->second.lastFrame = curFrame;
             bt1Reuse(); // PROBE-BT1
             noteTexUse(it->second.contentHash, tex0); // PROBE-E3c
@@ -2156,6 +2266,8 @@ unsigned int ps2xRdGetTexture(uint64_t tex0, uint64_t texa) // FEAT-RD3
 
     if (it != g_texCache.end())
     {
+        if (it->second.lastFrame != curFrame) // FIX-MEM2
+            ++it->second.useFrames; // FIX-MEM2
         it->second.lastFrame = curFrame;
         it->second.lastCheckFrame = curFrame;
         if (it->second.contentHash != hash)
@@ -2177,7 +2289,7 @@ unsigned int ps2xRdGetTexture(uint64_t tex0, uint64_t texa) // FEAT-RD3
     }
 
     const unsigned int glId = rd6Upload(hash, w, h, psm, s_rgba, false); // FEAT-T70
-    g_texCache.emplace(key, RdTexEntry{glId, hash, curFrame, curFrame, curClutHash}); // FEAT-RD3c
+    g_texCache.emplace(key, RdTexEntry{glId, hash, curFrame, curFrame, curClutHash, curFrame, 1u}); // FIX-MEM2
     if (g_probeBt1 && w >= 16u && h >= 16u) // PROBE-BT1
     {
         std::lock_guard<std::mutex> lk(g_bt1Mutex);
@@ -2372,6 +2484,7 @@ void ps2xRdNoteDraw(uint32_t serial, uint64_t tex0, uint64_t texa, const uint8_t
                 return false;
             }
             cit->second.lastFrame = curFrame;
+            cit->second.noteSeq = ++g_contentNoteSeq; // FIX-MEM1b
         }
         if (s_gsLastRefresh.size() > 65536u)
             s_gsLastRefresh.clear();
@@ -2612,6 +2725,7 @@ void ps2xRdNoteDraw(uint32_t serial, uint64_t tex0, uint64_t texa, const uint8_t
                 entry.h = h;
                 entry.psm = psm; // FEAT-RD6
                 entry.lastFrame = curFrame; // FIX-T95
+                entry.noteSeq = ++g_contentNoteSeq; // FIX-MEM1b
                 entry.rgba.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
                 auto *dst = reinterpret_cast<uint32_t *>(entry.rgba.data());
                 for (size_t i = 0; i < t_raw.size(); ++i)
@@ -2626,6 +2740,7 @@ void ps2xRdNoteDraw(uint32_t serial, uint64_t tex0, uint64_t texa, const uint8_t
             else
             {
                 itContent->second.lastFrame = curFrame; // FIX-T95
+                itContent->second.noteSeq = ++g_contentNoteSeq; // FIX-MEM1b
             }
         }
         if (s_gsLastRefresh.size() > 65536u)
@@ -2693,6 +2808,30 @@ uint64_t ps2xRdLookupContentId(uint32_t serial) // FEAT-RD5
     return cid;
 }
 
+bool ps2xRdIsUniformBlackTex(uint32_t serial) // FIX-T217: every texel RGB == 0 (alpha ignored); cached per content id
+{
+    const uint64_t cid = ps2xRdLookupContentId(serial);
+    if (cid == 0ull)
+        return false;
+    static std::unordered_map<uint64_t, bool> s_blackCache;
+    std::lock_guard<std::mutex> lk(g_contentMutex);
+    const auto hit = s_blackCache.find(cid);
+    if (hit != s_blackCache.end())
+        return hit->second;
+    const auto cit = g_contentMap.find(cid);
+    if (cit == g_contentMap.end() || cit->second.rgba.empty())
+        return false; // (not cached: content may arrive later)
+    const auto *px = reinterpret_cast<const uint32_t *>(cit->second.rgba.data());
+    const size_t total = cit->second.rgba.size() / 4u;
+    bool black = true;
+    for (size_t i = 0u; i < total && black; ++i)
+        black = (px[i] & 0x00FFFFFFu) == 0u;
+    if (s_blackCache.size() > 4096u)
+        s_blackCache.clear();
+    s_blackCache[cid] = black;
+    return black;
+}
+
 unsigned int ps2xRdGetTextureForBatch(uint32_t serial, uint64_t tex0, uint64_t texa) // FEAT-RD5
 {
     const uint32_t curFrame = g_texFrame.load(std::memory_order_relaxed);
@@ -2702,6 +2841,8 @@ unsigned int ps2xRdGetTextureForBatch(uint32_t serial, uint64_t tex0, uint64_t t
         auto it = g_glByContentId.find(cid);
         if (it != g_glByContentId.end())
         {
+            if (it->second.lastFrame != curFrame) // FIX-MEM2
+                ++it->second.useFrames; // FIX-MEM2
             it->second.lastFrame = curFrame;
             ++g_exactSinceLog;
             if (g_probeBt1) // PROBE-BT1
@@ -2766,7 +2907,7 @@ unsigned int ps2xRdGetTextureForBatch(uint32_t serial, uint64_t tex0, uint64_t t
                 ip2MaybeTexSave(tbp0, tbw, static_cast<uint8_t>(cpsmFeat), w, h, cbp, rgbaCopy.data(), g_rdVram.load(std::memory_order_acquire));
             }
             const unsigned int glId = rd6Upload(cid, w, h, cpsmFeat, rgbaCopy); // FEAT-RD6
-            g_glByContentId.emplace(cid, RdContentGl{glId, curFrame});
+            g_glByContentId.emplace(cid, RdContentGl{glId, curFrame, curFrame, 1u}); // FIX-MEM2
             ++g_decodesSinceLog;
             ++g_exactSinceLog;
             noteTexUse(cid, tex0); // PROBE-E3c

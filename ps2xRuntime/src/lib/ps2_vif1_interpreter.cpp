@@ -27,6 +27,7 @@ extern "C" void ps2_fe_recordUnpack(uint32_t qw, uint32_t ev, uint8_t cmd, uint1
 #include <array>
 
 extern void ps2xSafeLog(const char *fmt, ...);
+extern std::atomic<uint64_t> g_stallTicks[8]; // PROBE-STALL1
 extern bool ps2xVxOn(); extern void ps2xVxMarkThread(); extern void ps2xVxIdle(uint64_t); extern void ps2xVxEv(uint32_t, uint64_t); // PROBE-VX
 extern void ps2xVu1Path1Batch(bool); extern void ps2xVu1FlushPath1(); // PERF-V1I
 extern bool ps2xAxActive(); // FIX-AX
@@ -449,6 +450,8 @@ std::atomic<bool> g_aw3SawMark2000{false}; // PROBE-AW3
 extern std::atomic<uint32_t> g_vif1PublishedMark;     // PERF-V1K
 extern std::atomic<uint32_t> g_vif1PublishedStatBits; // PERF-V1K
 extern std::atomic<bool> g_vif1PendingStc;         // PERF-V1K
+extern std::atomic<uint32_t> g_vif1PendingMark;       // PERF-MK1
+extern std::atomic<bool> g_vif1PendingMarkSet;     // PERF-MK1
 
 static inline void publishVif1MarkAndStat(uint32_t mark, uint32_t stat) // PERF-V1K
 {
@@ -2272,6 +2275,7 @@ namespace
         {
         const uint64_t vwT = vw::on() ? __rdtsc() : 0ull; // PROBE-VW
         std::unique_lock<std::mutex> lock(vpFlushMutex);
+        const uint64_t stallT0 = __rdtsc(); // PROBE-STALL1
         vpFlushCv.wait(lock, [seq, dual]() {
             const bool idle0 = static_cast<int32_t>(vpIdleSeq.load(std::memory_order_acquire) - seq) >= 0;
             if (!dual)
@@ -2279,6 +2283,7 @@ namespace
             const bool idle1 = static_cast<int32_t>(vpIdleSeq1.load(std::memory_order_acquire) - seq) >= 0;
             return idle0 && idle1;
         });
+        g_stallTicks[2].fetch_add(__rdtsc() - stallT0, std::memory_order_relaxed); // PROBE-STALL1
         if (vwT) vwBlk(true, vwT); // PROBE-VW
         }
         if (dual)
@@ -2814,6 +2819,15 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
         {
             vif1_regs.stat &= ~((1u << 8) | (1u << 9) | (1u << 10) | (1u << 11) | (1u << 12) | (1u << 13));
         }
+        if (g_vif1PendingMarkSet.load(std::memory_order_relaxed) && // PERF-MK1
+            g_vif1PendingMarkSet.exchange(false, std::memory_order_acq_rel)) // PERF-MK1
+        { // PERF-MK1
+            const uint32_t pending = g_vif1PendingMark.load(std::memory_order_acquire) & 0xFFFFu; // PERF-MK1
+            vif1_regs.mark = pending; // PERF-MK1
+            if (!ps2_vif1_on_worker()) // PERF-MK1
+                m_ioRegisters[0x10003C30u] = pending; // PERF-MK1
+            vif1_regs.stat &= ~(1u << 6); // PERF-MK1
+        } // PERF-MK1
 
         if (statOn)
             ++g_vs.codes;
@@ -2972,6 +2986,7 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
         }
         else if (opcode == VIF_MARK)
         {
+            g_vif1PendingMarkSet.store(false, std::memory_order_release); // PERF-MK1
             vif1_regs.mark = imm;
             vif1_regs.stat |= (1u << 6); // MRK
             if (!ps2_vif1_on_worker()) // PERF-HN: m_ioRegisters is an unsynchronised map; the MARK read uses vif1_regs.mark

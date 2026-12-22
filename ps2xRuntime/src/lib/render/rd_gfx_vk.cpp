@@ -57,6 +57,8 @@ double ps2xSdlVkLastBeginWaitMs(); // PROBE-RDG4P
 VkImageView ps2xSdlVkCurrentSwapView();
 bool ps2xSdlImGuiRecord(VkCommandBuffer cb, VkImage swapImage, VkImageView swapView, uint32_t w, uint32_t h);
 extern int ps2xGfxGetAspectMode(); // FIX-P2
+extern bool ps2xCsBlurWanted(); // FEAT-T222 (rd_view.cpp)
+extern void ps2xLoadConfig(); // FEAT-T222
 extern void ps2xSafeLog(const char *fmt, ...); // FEAT-ENH1: raw stderr is redirected to NUL
 extern bool ps2xRdLookupTexMeta(uint32_t glId, uint64_t &outContentHash, uint32_t &outW, uint32_t &outH); // FEAT-T112
 extern bool ps2xReadyLogEnabled(); // PROBE-T100
@@ -156,8 +158,16 @@ struct ProbeVkMemInfo // PROBE-T93
     const char *file = "";
 };
 
+struct ProbeVkSiteTotals // FIX-MEM2
+{
+    uint64_t bytes = 0;
+    uint32_t count = 0;
+    uint64_t devBytes = 0;
+};
+
 std::mutex s_probeVkMemMtx; // PROBE-T93
 std::unordered_map<VkDeviceMemory, ProbeVkMemInfo> s_probeVkMemMap; // PROBE-T93
+std::unordered_map<std::string, ProbeVkSiteTotals> s_probeVkSiteTotals; // FIX-MEM2
 
 inline const char *probeBaseName(const char *path) // PROBE-T93
 {
@@ -197,10 +207,17 @@ VkResult probeVkAlloc(VkDevice dev, const VkMemoryAllocateInfo *pAllocInfo,
                 devLocal = (s_memProps.memoryTypes[pAllocInfo->memoryTypeIndex].propertyFlags &
                             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
             }
+            const char *site = probeBaseName(file); // FIX-MEM2
+            const uint64_t allocBytes = static_cast<uint64_t>(pAllocInfo->allocationSize); // FIX-MEM2
             s_probeVkMemMap[*pMem] = ProbeVkMemInfo{
-                static_cast<uint64_t>(pAllocInfo->allocationSize),
+                allocBytes,
                 devLocal,
-                probeBaseName(file)};
+                site}; // FIX-MEM2
+            auto &siteTot = s_probeVkSiteTotals[site]; // FIX-MEM2
+            siteTot.bytes += allocBytes; // FIX-MEM2
+            ++siteTot.count; // FIX-MEM2
+            if (devLocal) // FIX-MEM2
+                siteTot.devBytes += allocBytes; // FIX-MEM2
         }
     }
     return res;
@@ -211,12 +228,29 @@ void probeVkFree(VkDevice dev, VkDeviceMemory mem, const VkAllocationCallbacks *
     if (probeMemLogOn() && mem != VK_NULL_HANDLE)
     {
         std::lock_guard<std::mutex> lk(s_probeVkMemMtx);
-        s_probeVkMemMap.erase(mem);
+        auto it = s_probeVkMemMap.find(mem); // FIX-MEM2
+        if (it != s_probeVkMemMap.end()) // FIX-MEM2
+        {
+            auto sit = s_probeVkSiteTotals.find(it->second.file); // FIX-MEM2
+            if (sit != s_probeVkSiteTotals.end()) // FIX-MEM2
+            {
+                sit->second.bytes = (sit->second.bytes > it->second.bytes) ? (sit->second.bytes - it->second.bytes) : 0ull; // FIX-MEM2
+                if (sit->second.count > 0u) // FIX-MEM2
+                    --sit->second.count; // FIX-MEM2
+                if (it->second.deviceLocal) // FIX-MEM2
+                    sit->second.devBytes = (sit->second.devBytes > it->second.bytes) ? (sit->second.devBytes - it->second.bytes) : 0ull; // FIX-MEM2
+                if (sit->second.count == 0u) // FIX-MEM2
+                    s_probeVkSiteTotals.erase(sit); // FIX-MEM2
+            }
+            s_probeVkMemMap.erase(it); // FIX-MEM2
+        }
     }
     vkFreeMemory(dev, mem, pAlloc);
 }
 
-#define vkAllocateMemory(dev, pAi, pCb, pMem) probeVkAlloc((dev), (pAi), (pCb), (pMem), __FILE__) // PROBE-T93
+#define PS2X_MEM2_STR_INNER(x) #x // FIX-MEM2
+#define PS2X_MEM2_STR(x) PS2X_MEM2_STR_INNER(x) // FIX-MEM2
+#define vkAllocateMemory(dev, pAi, pCb, pMem) probeVkAlloc((dev), (pAi), (pCb), (pMem), __FILE__ ":" PS2X_MEM2_STR(__LINE__)) // FIX-MEM2
 #define vkFreeMemory(dev, mem, pCb) probeVkFree((dev), (mem), (pCb)) // PROBE-T93
 
 VkResult probeVkCreateGraphicsPipelines(VkDevice dev, VkPipelineCache cache, uint32_t count,
@@ -319,9 +353,9 @@ struct PipelineKey
         k |= (static_cast<uint64_t>(colorMask) & 0xFull) << 17;
         k |= (depthTest ? 1ull : 0ull) << 21;
         k |= (depthMask ? 1ull : 0ull) << 22;
-        k |= (static_cast<uint64_t>(depthFunc) & 1ull) << 23;
-        k |= (cull ? 1ull : 0ull) << 24;
-        k |= (static_cast<uint64_t>(samples) & 0x7Full) << 25; // RDG2B
+        k |= (static_cast<uint64_t>(depthFunc) & 3ull) << 23; // FIX-T221: 2 bits (23-24)
+        k |= (cull ? 1ull : 0ull) << 25; // FIX-T221
+        k |= (static_cast<uint64_t>(samples) & 0x7Full) << 26; // RDG2B // FIX-T221 (26-32)
         return k;
     }
 };
@@ -1151,6 +1185,7 @@ void enhanceDestroyTargets(); // FEAT-ENH1 (rd_enhance_vk.inc)
 void sceneryDestroy(); // FEAT-SCN2 (rd_scenery_vk.inc)
 void reliefDestroy(); // FEAT-RELIEF (rd_relief_vk.inc)
 void dofDestroy(); // FEAT-DOF1 (rd_dof_vk.inc)
+void csBlurDestroy(); // FEAT-T222 (rd_csblur_vk.inc)
 void waterDestroy(); // FEAT-WATER1 (rd_water_vk.inc)
 bool waterCopyShoreGrid(float outBounds[4], uint32_t &outSize, std::vector<float> &outDist); // FEAT-T14 FEAT-T15 (rd_water_vk.inc)
 void enhanceVerifyCollect(uint32_t frameIdx); // PROBE-ENH1
@@ -1605,6 +1640,7 @@ void destroyTargets()
     sceneryDestroy(); // FEAT-SCN2
     reliefDestroy(); // FEAT-RELIEF
     dofDestroy(); // FEAT-DOF1
+    csBlurDestroy(); // FEAT-T222
     waterDestroy(); // FEAT-WATER1
     if (s_vk.colorView != VK_NULL_HANDLE)
     {
@@ -2021,7 +2057,8 @@ VkPipeline getOrCreatePipeline(const PipelineKey &key, bool *outMiss = nullptr) 
     ds.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
     ds.depthTestEnable = key.depthTest ? VK_TRUE : VK_FALSE;
     ds.depthWriteEnable = key.depthMask ? VK_TRUE : VK_FALSE;
-    ds.depthCompareOp = (key.depthFunc == rdgfx::DepthFunc::Always) ? VK_COMPARE_OP_ALWAYS : VK_COMPARE_OP_LESS_OR_EQUAL;
+    ds.depthCompareOp = (key.depthFunc == rdgfx::DepthFunc::Always) ? VK_COMPARE_OP_ALWAYS
+                      : (key.depthFunc == rdgfx::DepthFunc::Less) ? VK_COMPARE_OP_LESS : VK_COMPARE_OP_LESS_OR_EQUAL; // FIX-T221
 
     VkPipelineColorBlendAttachmentState cbAtt{};
     cbAtt.blendEnable = key.blendEnable ? VK_TRUE : VK_FALSE;
@@ -3049,7 +3086,7 @@ void beginFrame()
     s_vk.firstPassInFrame = true;
     s_vk.enhEmitPick = s_emitPickOn.load(std::memory_order_relaxed); // FEAT-T112
     s_vk.enhEmitRuntime = ps2xEnhanceOn() && ps2xEmittersHasEnabled(); // FEAT-T115
-    s_vk.enhTrack = ps2xEnhanceOn() || ps2xEnhanceFgInputsOn() || s_vk.enhEmitPick || s_vk.enhEmitRuntime; // FEAT-ENH2 FEAT-ENH4 FEAT-FSR1 FEAT-T112 FEAT-T115
+    s_vk.enhTrack = ps2xEnhanceOn() || ps2xEnhanceFgInputsOn() || s_vk.enhEmitPick || s_vk.enhEmitRuntime || ps2xCsBlurWanted(); // FEAT-ENH2 FEAT-ENH4 FEAT-FSR1 FEAT-T112 FEAT-T115 // FEAT-T222
     s_vk.seeThroughDraws.clear(); // FEAT-T60
     s_vk.additiveDraws.clear(); // FEAT-T62
     if (s_vk.enhEmitPick || s_vk.enhEmitRuntime || !s_vk.emitDraws.empty()) // FEAT-T112 FEAT-T115
@@ -5639,6 +5676,11 @@ VkImageView reliefView(); // FEAT-RELIEF
 VkImageView reliefGeoView(); // FEAT-RELIEF2
 void reliefDraw(const RdEnhanceFrame &frame, bool needed, float depth, float distance, float smooth, float flat); // FEAT-RELIEF FEAT-RELIEF2b FEAT-RELIEF2d
 void dofDraw(const RdEnhanceFrame &frame, bool useMsaa, bool debugFocus); // FEAT-DOF1
+bool dofDrawHybrid(const float *maskDepths, const float *maskAlphas, const uint8_t *maskAlways, uint32_t maskCount,
+                   const float *compDepths, const float *compFixes, const uint8_t *compAlways, uint32_t compCount,
+                   uint32_t comp44Count, float comp44Alpha, bool zLessEqual, int levels,
+                   int vx, int vy, int vw, int vh); // FIX-T191
+bool csBlurDraw(const RdEnhanceFrame &frame); // FEAT-T222
 void waterDraw(const RdEnhanceFrame &frame, bool useMsaa); // FEAT-WATER2
 void waterDrawDebug(const RdEnhanceFrame &frame, bool useMsaa); // FEAT-WATER1
 } // namespace // FIX-SCN3
@@ -5646,6 +5688,7 @@ void waterDrawDebug(const RdEnhanceFrame &frame, bool useMsaa); // FEAT-WATER1
 #include "rd_scenery_vk.inc" // FEAT-SCN2
 #include "rd_relief_vk.inc" // FEAT-RELIEF
 #include "rd_dof_vk.inc" // FEAT-DOF1
+#include "rd_csblur_vk.inc" // FEAT-T222
 #include "rd_water_vk.inc" // FEAT-WATER1
 
 #undef vkAllocateMemory // PROBE-T93
@@ -5661,8 +5704,7 @@ void logVkMemStatsInternal() // PROBE-T93
     uint64_t devBytes = 0;
     uint64_t hostBytes = 0;
     size_t totalCount = 0;
-    struct FileAgg { uint64_t bytes = 0; uint32_t count = 0; };
-    std::unordered_map<std::string, FileAgg> byFile;
+    std::vector<std::pair<std::string, ProbeVkSiteTotals>> sortedSites; // FIX-MEM2
     {
         std::lock_guard<std::mutex> lk(s_probeVkMemMtx);
         totalCount = s_probeVkMemMap.size();
@@ -5674,24 +5716,23 @@ void logVkMemStatsInternal() // PROBE-T93
                 devBytes += info.bytes;
             else
                 hostBytes += info.bytes;
-            auto &agg = byFile[info.file];
-            agg.bytes += info.bytes;
-            ++agg.count;
         }
+        sortedSites.assign(s_probeVkSiteTotals.begin(), s_probeVkSiteTotals.end()); // FIX-MEM2
     }
-    std::vector<std::pair<std::string, FileAgg>> sorted(byFile.begin(), byFile.end());
-    std::sort(sorted.begin(), sorted.end(), [](const auto &a, const auto &b) {
-        return a.second.bytes > b.second.bytes;
-    });
+    std::sort(sortedSites.begin(), sortedSites.end(), [](const auto &a, const auto &b) { // FIX-MEM2
+        return a.second.bytes > b.second.bytes; // FIX-MEM2
+    }); // FIX-MEM2
     std::string detail;
-    for (const auto &kv : sorted)
+    const size_t maxSites = sortedSites.size() < 6u ? sortedSites.size() : 6u; // FIX-MEM2
+    for (size_t i = 0u; i < maxSites; ++i) // FIX-MEM2
     {
-        char buf[96];
-        std::snprintf(buf, sizeof(buf), " %s=%.2fMB(%u)",
-                      kv.first.c_str(),
-                      static_cast<double>(kv.second.bytes) / (1024.0 * 1024.0),
-                      kv.second.count);
-        detail += buf;
+        const auto &kv = sortedSites[i]; // FIX-MEM2
+        char buf[128]; // FIX-MEM2
+        std::snprintf(buf, sizeof(buf), " site=%s:%.2fMB(%u)", // FIX-MEM2
+                      kv.first.c_str(), // FIX-MEM2
+                      static_cast<double>(kv.second.bytes) / (1024.0 * 1024.0), // FIX-MEM2
+                      kv.second.count); // FIX-MEM2
+        detail += buf; // FIX-MEM2
     }
     ps2xSafeLog("[mem] vk: total=%.2fMB dev=%.2fMB host=%.2fMB cnt=%zu%s\n",
                 static_cast<double>(totalBytes) / (1024.0 * 1024.0),
@@ -5928,6 +5969,23 @@ void ps2xEmitLightsStats(int &outActive, int &outCandidates) // FEAT-T115
     outCandidates = rdgfx_vk::s_emitCandidateCount.load(std::memory_order_relaxed);
 }
 
+namespace rdgfx // FIX-T191
+{
+bool drawHybridDof(const float *maskDepths, const float *maskAlphas, const uint8_t *maskAlways, uint32_t maskCount,
+                   const float *compDepths, const float *compFixes, const uint8_t *compAlways, uint32_t compCount,
+                   uint32_t comp44Count, float comp44Alpha, bool zLessEqual, int levels,
+                   int vx, int vy, int vw, int vh) // FIX-T191 // FIX-T194
+{
+    return rdgfx_vk::dofDrawHybrid(maskDepths, maskAlphas, maskAlways, maskCount,
+                                   compDepths, compFixes, compAlways, compCount,
+                                   comp44Count, comp44Alpha, zLessEqual, levels, vx, vy, vw, vh);
+}
+bool drawCsBlur(const RdEnhanceFrame &frame) // FEAT-T222
+{
+    return rdgfx_vk::csBlurDraw(frame);
+}
+} // namespace rdgfx
+
 #else
 void ps2xRdVkLogMemStats() {} // PROBE-T93
 void ps2xLevelHoldQueryWaterDiag(uint64_t &outHoldAppliedGen, bool &outHasSeabedView) { outHoldAppliedGen = 0; outHasSeabedView = false; } // FEAT-T108
@@ -5940,4 +5998,10 @@ void ps2xEmitPickClick(float, float) {} // FEAT-T112
 std::string ps2xEmitPickLastText() { return {}; } // FEAT-T112
 RdEmitClickInfo ps2xEmitPickLastClick() { return {}; } // FEAT-T115
 void ps2xEmitLightsStats(int &outActive, int &outCandidates) { outActive = 0; outCandidates = 0; } // FEAT-T115
+namespace rdgfx // FIX-T191
+{
+bool drawHybridDof(const float *, const float *, const uint8_t *, uint32_t,
+                   const float *, const float *, const uint8_t *, uint32_t,
+                   uint32_t, float, bool, int, int, int, int, int) { return false; } // FIX-T191 // FIX-T194
+} // namespace rdgfx
 #endif // PS2X_HAS_SDL3

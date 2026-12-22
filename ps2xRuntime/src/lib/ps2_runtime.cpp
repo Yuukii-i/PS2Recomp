@@ -1,5 +1,7 @@
 #include <functional>
 #include <atomic>
+#include <intrin.h> // PROBE-STALL1
+extern std::atomic<uint64_t> g_stallTicks[8]; // PROBE-STALL1
 std::atomic<uint16_t> g_hostPadButtons{0};
 extern bool g_ps2Ft2On; extern "C" void ps2_ft2_ev(uint32_t type, uint64_t arg); // PROBE-FT2
 #ifdef _WIN32
@@ -14,11 +16,13 @@ extern bool g_ps2Ft2On; extern "C" void ps2_ft2_ev(uint32_t type, uint64_t arg);
 #include "ps2_runtime.h"
 void ps2xAn1DumpAll(); // PROBE-AN1c
 extern void ps2xEeGfxDecompInstall(PS2Runtime &); // DECOMP-BM
+extern void ps2xNativeModelInstall(PS2Runtime &); // NATIVE-SKIN1B
 extern void ps2xDevConsoleInstall(PS2Runtime &); // FEAT-DF
 extern bool ps2xRdViewOn(); // FEAT-RD1
 extern bool ps2xRdActive(); // FEAT-RD49
 extern bool ps2xRdTakeoverOn(); // FEAT-RD12
 extern bool ps2xRdDraw(float x, float y, float w, float h); // FEAT-RD1
+extern void ps2xRdTexTickClassicFrame(); // FIX-MEM1b
 extern bool ps2xRdInterpActive(); // FEAT-FG4
 extern void ps2xRdInterpSetT(float t); // FEAT-FG4
 extern bool ps2xRdInterpCanExtraPresent(const char **reasonOut); // FEAT-FG4
@@ -2451,6 +2455,8 @@ void PS2Runtime::setDebugUiCallbacks(DebugUiCallback initCallback,
     m_debugUiUserData = userData;
 }
 
+static void stopIopWorker(); // PERF-IOP1
+
 PS2Runtime::~PS2Runtime()
 {
     s_activeRuntime.store(nullptr, std::memory_order_release); // PROBE-E8a
@@ -2459,6 +2465,7 @@ PS2Runtime::~PS2Runtime()
         extern void ps2xLevelHoldShutdown(); // FEAT-T104
     ps2xLevelHoldShutdown(); // FEAT-T104
     requestStop();
+        stopIopWorker(); // PERF-IOP1
         m_iopSubsystem.reset();
         m_iopHost.reset();
 #if defined(PLATFORM_VITA)
@@ -2504,36 +2511,160 @@ PS2Runtime::~PS2Runtime()
     }
 }
 
+enum class IopClock // PERF-IOP1
+{ // PERF-IOP1
+    Ee, // PERF-IOP1
+    RealTime // PERF-IOP1
+}; // PERF-IOP1
+
+static bool isIopThreadEnabled() noexcept // PERF-IOP1
+{ // PERF-IOP1
+    static const bool enabled = []() -> bool { // PERF-IOP1
+        const char *env = std::getenv("PS2X_IOP_THREAD"); // PERF-IOP1
+        return !env || env[0] == '\0' || std::strcmp(env, "0") != 0; // PERF-IOP1
+    }(); // PERF-IOP1
+    return enabled; // PERF-IOP1
+} // PERF-IOP1
+
+static IopClock getIopClockMode() noexcept // PERF-IOP1
+{ // PERF-IOP1
+    static const IopClock mode = []() -> IopClock { // PERF-IOP1
+        const char *env = std::getenv("PS2X_IOP_CLOCK"); // PERF-IOP1
+        return (env && std::strcmp(env, "realtime") == 0) ? IopClock::RealTime : IopClock::Ee; // PERF-IOP1
+    }(); // PERF-IOP1
+    return mode; // PERF-IOP1
+} // PERF-IOP1
+
+struct IopWorker // PERF-IOP1
+{ // PERF-IOP1
+    std::thread th; // PERF-IOP1
+    std::recursive_mutex mtx; // PERF-IOP1
+    std::condition_variable_any cv; // PERF-IOP1
+    std::atomic<uint64_t> credit{0}; // PERF-IOP1
+    std::atomic<bool> stop{false}; // PERF-IOP1
+    bool started = false; // PERF-IOP1
+}; // PERF-IOP1
+static IopWorker s_iopWorker; // PERF-IOP1
+
+static void startIopWorker(ps2x::iop::IopSubsystem *iop) // PERF-IOP1
+{ // PERF-IOP1
+    if (s_iopWorker.started || !iop) // PERF-IOP1
+        return; // PERF-IOP1
+    s_iopWorker.stop.store(false, std::memory_order_relaxed); // PERF-IOP1
+    s_iopWorker.started = true; // PERF-IOP1
+    s_iopWorker.th = std::thread([iop]() { // PERF-IOP1
+        ThreadNaming::SetCurrentThreadName("IOP"); // PERF-IOP1
+        const IopClock clockMode = getIopClockMode(); // PERF-IOP1
+        auto lastTime = std::chrono::steady_clock::now(); // PERF-IOP1
+        while (!s_iopWorker.stop.load(std::memory_order_acquire)) // PERF-IOP1
+        { // PERF-IOP1
+            { // PERF-IOP1
+                std::unique_lock<std::recursive_mutex> lk(s_iopWorker.mtx); // PERF-IOP1
+                const uint64_t stallT0 = __rdtsc(); // PROBE-STALL1
+                s_iopWorker.cv.wait_for(lk, std::chrono::milliseconds(1), [&]() { // PERF-IOP1
+                    return s_iopWorker.stop.load(std::memory_order_acquire) || // PERF-IOP1
+                           (clockMode == IopClock::Ee && s_iopWorker.credit.load(std::memory_order_relaxed) >= 16384ull); // PERF-IOP1
+                }); // PERF-IOP1
+                g_stallTicks[3].fetch_add(__rdtsc() - stallT0, std::memory_order_relaxed); // PROBE-STALL1
+            } // PERF-IOP1
+            if (s_iopWorker.stop.load(std::memory_order_acquire)) // PERF-IOP1
+                break; // PERF-IOP1
+            uint64_t c = 0; // PERF-IOP1
+            if (clockMode == IopClock::RealTime) // PERF-IOP1
+            { // PERF-IOP1
+                s_iopWorker.credit.store(0, std::memory_order_relaxed); // PERF-IOP1
+                const auto now = std::chrono::steady_clock::now(); // PERF-IOP1
+                const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now - lastTime).count(); // PERF-IOP1
+                lastTime = now; // PERF-IOP1
+                if (ns > 0) // PERF-IOP1
+                { // PERF-IOP1
+                    c = static_cast<uint64_t>((static_cast<double>(ns) * 294912000.0) / 1e9); // PERF-IOP1
+                } // PERF-IOP1
+            } // PERF-IOP1
+            else // PERF-IOP1
+            { // PERF-IOP1
+                c = s_iopWorker.credit.exchange(0, std::memory_order_acq_rel); // PERF-IOP1
+            } // PERF-IOP1
+            constexpr uint64_t kChunk = 16384ull; // PERF-IOP1
+            while (c > 0 && !s_iopWorker.stop.load(std::memory_order_acquire)) // PERF-IOP1
+            { // PERF-IOP1
+                const uint64_t step = (c > kChunk) ? kChunk : c; // PERF-IOP1
+                c -= step; // PERF-IOP1
+                std::lock_guard<std::recursive_mutex> lk(s_iopWorker.mtx); // PERF-IOP1
+                iop->runEeCycles(step); // PERF-IOP1
+            } // PERF-IOP1
+        } // PERF-IOP1
+    }); // PERF-IOP1
+} // PERF-IOP1
+
+static void stopIopWorker() // PERF-IOP1
+{ // PERF-IOP1
+    if (!s_iopWorker.started) // PERF-IOP1
+        return; // PERF-IOP1
+    { // PERF-IOP1
+        std::lock_guard<std::recursive_mutex> lk(s_iopWorker.mtx); // PERF-IOP1
+        s_iopWorker.stop.store(true, std::memory_order_release); // PERF-IOP1
+    } // PERF-IOP1
+    s_iopWorker.cv.notify_all(); // PERF-IOP1
+    if (s_iopWorker.th.joinable()) // PERF-IOP1
+    { // PERF-IOP1
+        s_iopWorker.th.join(); // PERF-IOP1
+    } // PERF-IOP1
+    s_iopWorker.credit.store(0, std::memory_order_relaxed); // PERF-IOP1
+    s_iopWorker.stop.store(false, std::memory_order_relaxed); // PERF-IOP1
+    s_iopWorker.started = false; // PERF-IOP1
+} // PERF-IOP1
+
 ps2x::iop::ModuleLoadResult PS2Runtime::loadIopModule(std::string_view path, const void *arguments, uint32_t argumentSize)
 {
+    std::unique_lock<std::recursive_mutex> iopLock(s_iopWorker.mtx, std::defer_lock); // PERF-IOP1
+    if (isIopThreadEnabled()) iopLock.lock(); // PERF-IOP1
     auto scope = m_iopHost->enterCall(nullptr, m_memory.getRDRAM());
     return m_iopSubsystem->loadModule(path, arguments, argumentSize);
 }
 
 ps2x::iop::ModuleLoadResult PS2Runtime::loadIopModuleBuffer(uint32_t guestAddress, const void *arguments, uint32_t argumentSize)
 {
+    std::unique_lock<std::recursive_mutex> iopLock(s_iopWorker.mtx, std::defer_lock); // PERF-IOP1
+    if (isIopThreadEnabled()) iopLock.lock(); // PERF-IOP1
     auto scope = m_iopHost->enterCall(nullptr, m_memory.getRDRAM());
     return m_iopSubsystem->loadModuleBuffer(guestAddress, arguments, argumentSize);
 }
 
 bool PS2Runtime::stopIopModule(int32_t moduleId, int32_t *result)
 {
+    std::unique_lock<std::recursive_mutex> iopLock(s_iopWorker.mtx, std::defer_lock); // PERF-IOP1
+    if (isIopThreadEnabled()) iopLock.lock(); // PERF-IOP1
     auto scope = m_iopHost->enterCall(nullptr, m_memory.getRDRAM());
     return m_iopSubsystem->stopModule(moduleId, result);
 }
 
 ps2x::iop::RpcAbi PS2Runtime::selectIopRpcAbi(const ps2x::iop::RpcAbiRequest &request) const
 {
+    std::unique_lock<std::recursive_mutex> iopLock(s_iopWorker.mtx, std::defer_lock); // PERF-IOP1
+    if (isIopThreadEnabled()) iopLock.lock(); // PERF-IOP1
     return m_iopSubsystem->selectRpcAbi(request);
 }
 
 bool PS2Runtime::canBindIopRpc(uint32_t sid) const noexcept
 {
+    std::unique_lock<std::recursive_mutex> iopLock(s_iopWorker.mtx, std::defer_lock); // PERF-IOP1
+    if (isIopThreadEnabled()) iopLock.lock(); // PERF-IOP1
     return m_iopSubsystem->canBindRpc(sid);
 }
 
 ps2x::iop::RpcResult PS2Runtime::handleIopRpc(uint8_t *rdram, R5900Context *ctx, ps2x::iop::RpcRequest request)
 {
+    std::unique_lock<std::recursive_mutex> iopLock(s_iopWorker.mtx, std::defer_lock); // PERF-IOP1
+    if (isIopThreadEnabled()) // PERF-IOP1
+    { // PERF-IOP1
+        iopLock.lock(); // PERF-IOP1
+        const uint64_t pending = s_iopWorker.credit.exchange(0, std::memory_order_acq_rel); // PERF-IOP1
+        if (pending > 0 && m_iopSubsystem) // PERF-IOP1
+        { // PERF-IOP1
+            m_iopSubsystem->runEeCycles(pending); // PERF-IOP1
+        } // PERF-IOP1
+    } // PERF-IOP1
     auto scope = m_iopHost->enterCall(ctx, rdram);
     request.callToken = scope.token();
     return m_iopSubsystem->handleRpc(request);
@@ -2541,52 +2672,92 @@ ps2x::iop::RpcResult PS2Runtime::handleIopRpc(uint8_t *rdram, R5900Context *ctx,
 
 void PS2Runtime::notifyIopSifTransfer(uint8_t *rdram, const ps2x::iop::SifTransfer &transfer)
 {
+    std::unique_lock<std::recursive_mutex> iopLock(s_iopWorker.mtx, std::defer_lock); // PERF-IOP1
+    if (isIopThreadEnabled()) // PERF-IOP1
+    { // PERF-IOP1
+        iopLock.lock(); // PERF-IOP1
+        const uint64_t pending = s_iopWorker.credit.exchange(0, std::memory_order_acq_rel); // PERF-IOP1
+        if (pending > 0 && m_iopSubsystem) // PERF-IOP1
+        { // PERF-IOP1
+            m_iopSubsystem->runEeCycles(pending); // PERF-IOP1
+        } // PERF-IOP1
+    } // PERF-IOP1
     auto scope = m_iopHost->enterCall(nullptr, rdram);
     m_iopSubsystem->onSifTransfer(transfer);
 }
 
 void PS2Runtime::advanceIopEeCycles(uint64_t eeCycles) noexcept
 {
-    m_iopSubsystem->runEeCycles(eeCycles);
+    if (!isIopThreadEnabled()) // PERF-IOP1
+    { // PERF-IOP1
+        m_iopSubsystem->runEeCycles(eeCycles); // PERF-IOP1
+        return; // PERF-IOP1
+    } // PERF-IOP1
+    if (!s_iopWorker.started) // PERF-IOP1
+    { // PERF-IOP1
+        startIopWorker(m_iopSubsystem.get()); // PERF-IOP1
+    } // PERF-IOP1
+    const uint64_t prev = s_iopWorker.credit.fetch_add(eeCycles, std::memory_order_relaxed); // PERF-IOP1
+    if (prev < 16384ull && prev + eeCycles >= 16384ull) // PERF-IOP1
+    { // PERF-IOP1
+        s_iopWorker.cv.notify_one(); // PERF-IOP1
+    } // PERF-IOP1
 }
 
 void PS2Runtime::resetIop()
 {
+    stopIopWorker(); // PERF-IOP1
+    std::unique_lock<std::recursive_mutex> iopLock(s_iopWorker.mtx, std::defer_lock); // PERF-IOP1
+    if (isIopThreadEnabled()) iopLock.lock(); // PERF-IOP1
     m_iopSubsystem->reset();
 }
 
 ps2x::iop::DebugSnapshot PS2Runtime::iopDebugSnapshot() const
 {
+    std::unique_lock<std::recursive_mutex> iopLock(s_iopWorker.mtx, std::defer_lock); // PERF-IOP1
+    if (isIopThreadEnabled()) iopLock.lock(); // PERF-IOP1
     return m_iopSubsystem->debugSnapshot();
 }
 
 uint32_t PS2Runtime::allocateIopMemory(uint32_t size, uint32_t alignment)
 {
+    std::unique_lock<std::recursive_mutex> iopLock(s_iopWorker.mtx, std::defer_lock); // PERF-IOP1
+    if (isIopThreadEnabled()) iopLock.lock(); // PERF-IOP1
     return m_iopSubsystem ? m_iopSubsystem->allocateMemory(size, alignment) : 0u;
 }
 
 bool PS2Runtime::freeIopMemory(uint32_t address)
 {
+    std::unique_lock<std::recursive_mutex> iopLock(s_iopWorker.mtx, std::defer_lock); // PERF-IOP1
+    if (isIopThreadEnabled()) iopLock.lock(); // PERF-IOP1
     return m_iopSubsystem && m_iopSubsystem->freeMemory(address);
 }
 
 bool PS2Runtime::readIopMemory(uint32_t address, void *destination, size_t size) const
 {
+    std::unique_lock<std::recursive_mutex> iopLock(s_iopWorker.mtx, std::defer_lock); // PERF-IOP1
+    if (isIopThreadEnabled()) iopLock.lock(); // PERF-IOP1
     return m_iopSubsystem && m_iopSubsystem->readMemory(address, destination, size);
 }
 
 bool PS2Runtime::writeIopMemory(uint32_t address, const void *source, size_t size)
 {
+    std::unique_lock<std::recursive_mutex> iopLock(s_iopWorker.mtx, std::defer_lock); // PERF-IOP1
+    if (isIopThreadEnabled()) iopLock.lock(); // PERF-IOP1
     return m_iopSubsystem && m_iopSubsystem->writeMemory(address, source, size);
 }
 
 bool PS2Runtime::zeroIopMemory(uint32_t address, size_t size)
 {
+    std::unique_lock<std::recursive_mutex> iopLock(s_iopWorker.mtx, std::defer_lock); // PERF-IOP1
+    if (isIopThreadEnabled()) iopLock.lock(); // PERF-IOP1
     return m_iopSubsystem && m_iopSubsystem->zeroMemory(address, size);
 }
 
 bool PS2Runtime::isIopMemoryRange(uint32_t address, size_t size) const
 {
+    std::unique_lock<std::recursive_mutex> iopLock(s_iopWorker.mtx, std::defer_lock); // PERF-IOP1
+    if (isIopThreadEnabled()) iopLock.lock(); // PERF-IOP1
     return m_iopSubsystem && m_iopSubsystem->isMemoryRange(address, size);
 }
 
@@ -3305,6 +3476,7 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
         return false;
     }
 
+    stopIopWorker(); // PERF-IOP1
     m_iopSubsystem->reset();
 
     ps2_game_overrides::applyMatching(*this,
@@ -3392,6 +3564,7 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
     }
 
     ps2xEeGfxDecompInstall(*this); // DECOMP-BM
+    ps2xNativeModelInstall(*this); // NATIVE-SKIN1B
     ps2xFreeCamInstall(*this); // FEAT-FREECAM
 
     // FEAT-SCN5: skip game's drawn shadow overlays while our scenery shadows are active
@@ -4602,6 +4775,11 @@ namespace
     };
 
     static std::unordered_map<uint32_t, BoundConfigStub> s_boundConfigStubs;
+    static std::vector<const BoundConfigStub *> s_boundConfigStubTable; // PERF-OPT1
+    static const bool s_tracePrintf = []() { // PERF-OPT1
+        const char *env = std::getenv("PS2X_TRACE_PRINTF");
+        return env && (std::strcmp(env, "1") == 0 || std::strcmp(env, "true") == 0);
+    }();
 
     static const std::unordered_map<std::string, void (*)(uint8_t*, R5900Context*, PS2Runtime*)> &getAvailableRuntimeStubs()
     {
@@ -4623,16 +4801,27 @@ namespace
         const uint32_t pc = ctx->pc;
         const uint32_t ra = getRegU32(ctx, 31);
         ctx->pc = ra;
-        auto it = s_boundConfigStubs.find(pc);
-        if (it != s_boundConfigStubs.end())
+        const BoundConfigStub *stub = nullptr; // PERF-OPT1
+        if ((pc & 3u) == 0u && pc >= 0x100000u && pc < PS2_RAM_SIZE) [[likely]] // PERF-OPT1
         {
-            static const bool s_tracePrintf = []() {
-                const char *env = std::getenv("PS2X_TRACE_PRINTF");
-                return env && (std::strcmp(env, "1") == 0 || std::strcmp(env, "true") == 0);
-            }();
-
-            it->second.handler(rdram, ctx, runtime);
-            if (s_tracePrintf && it->second.traceNewline) [[unlikely]]
+            const size_t idx = (pc - 0x100000u) >> 2;
+            if (idx < s_boundConfigStubTable.size()) [[likely]]
+            {
+                stub = s_boundConfigStubTable[idx];
+            }
+        }
+        else // PERF-OPT1
+        {
+            auto it = s_boundConfigStubs.find(pc);
+            if (it != s_boundConfigStubs.end())
+            {
+                stub = &it->second;
+            }
+        }
+        if (stub != nullptr) // PERF-OPT1
+        {
+            stub->handler(rdram, ctx, runtime); // PERF-OPT1
+            if (s_tracePrintf && stub->traceNewline) [[unlikely]] // PERF-OPT1
             {
                 std::lock_guard<std::mutex> lock(s_logMutex);
                 std::fputc('\n', stderr);
@@ -4753,6 +4942,13 @@ static void registerConfigStubs(PS2Runtime &runtime, const std::string &configPa
                                        name == "sprintf" || name == "_sprintf_r" ||
                                        name == "printf" || name == "_printf_r");
             s_boundConfigStubs[addr] = {name, it->second, traceNewline};
+            if ((addr & 3u) == 0u && addr >= 0x100000u && addr < PS2_RAM_SIZE) // PERF-OPT1
+            {
+                const size_t idx = (addr - 0x100000u) >> 2;
+                if (idx >= s_boundConfigStubTable.size())
+                    s_boundConfigStubTable.resize(idx + 1u, nullptr);
+                s_boundConfigStubTable[idx] = &s_boundConfigStubs[addr];
+            }
             runtime.replaceFunction(addr, genericConfigStubThunk);
             ++matchedCount;
         }
@@ -5321,7 +5517,8 @@ struct EeProfilerScope {
 // PERF-LM (PS2X_ACCT_BATCH=1): guest-call dispatch cycles are accumulated and applied via EeScheduler::accountCycles in steps of >= 256.
 // EeScheduler::accountCycles merges g_acctPending into every other caller's count (so checkpoint/preemption, syscalls always see exact time);
 // the slow Load/Store paths flush before any IO-region access (timers, INTC, DMAC...).
-thread_local uint32_t g_acctPending = 0;
+constinit thread_local uint32_t g_acctPending = 0; // BIG1
+constinit thread_local int32_t g_ckptLeft = 0, g_ckptArmed = 0; // BIG1
 bool g_fnReplayActive = false; // PROBE-FR1d
 bool g_fnReplaySuppressDcall = false; // PROBE-FR2
 uint32_t g_fnReplayStopPc = 0u; // PROBE-FR3
@@ -5694,24 +5891,331 @@ __declspec(noinline) static void dispatchGuestBranchProbes(uint8_t *rdram, R5900
     }
 }
 
-bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
-                                     R5900Context *ctx,
-                                     uint32_t targetPc,
-                                     uint32_t sourcePc,
-                                     uint32_t fallthroughPc,
-                                     GuestBranchKind kind,
-                                     const char *debugName)
+extern const bool g_callRecEnabled; // DEV-REC1
+
+namespace // DEV-REC1
 {
-    EeProfilerScope eeScope;
+constexpr size_t kCallRecMaxEntries = 400000u;
+
+struct CallRecSample
+{
+    uint32_t src = 0u;
+    uint32_t ra = 0u;
+    uint32_t a0 = 0u;
+    uint32_t a1 = 0u;
+    uint32_t a2 = 0u;
+    uint32_t a3 = 0u;
+    uint32_t vt = 0u;
+    bool hasVt = false;
+};
+
+struct CallRecFnEntry
+{
+    uint64_t count = 0u;
+    uint64_t firstOrder = 0u;
+    int kind = 0;
+    uint8_t sampleCount = 0u;
+    CallRecSample samples[6]{};
+};
+
+struct CallRecEdgeEntry
+{
+    uint64_t count = 0u;
+    uint64_t firstOrder = 0u;
+};
+
+std::atomic<bool> s_callRecStartPending{false};
+std::atomic<bool> s_callRecStopPending{false};
+std::mutex s_callRecNameMutex;
+std::string s_callRecStopName;
+
+bool s_callRecActive = false;
+uint64_t s_callRecTotalCalls = 0u;
+bool s_callRecFnCapLogged = false;
+bool s_callRecEdgeCapLogged = false;
+std::unordered_map<uint32_t, CallRecFnEntry> s_callRecFns;
+std::unordered_map<uint64_t, CallRecEdgeEntry> s_callRecEdges;
+
+std::thread s_callRecWriterThread;
+struct CallRecWriterGuard
+{
+    ~CallRecWriterGuard()
+    {
+        if (s_callRecWriterThread.joinable())
+        {
+            s_callRecWriterThread.join();
+        }
+    }
+};
+CallRecWriterGuard s_callRecWriterGuard;
+
+void ps2xCallRecWriteFiles(std::string name,
+                           std::unordered_map<uint32_t, CallRecFnEntry> fns,
+                           std::unordered_map<uint64_t, CallRecEdgeEntry> edges)
+{
+    std::error_code ec;
+    std::filesystem::create_directories("logs/callrec", ec);
+
+    std::vector<std::pair<uint32_t, CallRecFnEntry>> fnList;
+    fnList.reserve(fns.size());
+    for (auto &kv : fns)
+    {
+        fnList.emplace_back(kv.first, kv.second);
+    }
+    std::sort(fnList.begin(), fnList.end(),
+              [](const auto &a, const auto &b) {
+                  return a.second.firstOrder < b.second.firstOrder;
+              });
+
+    std::vector<std::pair<uint64_t, CallRecEdgeEntry>> edgeList;
+    edgeList.reserve(edges.size());
+    for (auto &kv : edges)
+    {
+        edgeList.emplace_back(kv.first, kv.second);
+    }
+    std::sort(edgeList.begin(), edgeList.end(),
+              [](const auto &a, const auto &b) {
+                  return a.second.firstOrder < b.second.firstOrder;
+              });
+
+    const std::string fnPath = "logs/callrec/" + name + "_fn.csv";
+    if (FILE *f = std::fopen(fnPath.c_str(), "wb"))
+    {
+        std::fprintf(f,
+                     "target,count,first_order,kind"
+                     ",src1,ra1,a0_1,a1_1,a2_1,a3_1,vt_1"
+                     ",src2,ra2,a0_2,a1_2,a2_2,a3_2,vt_2"
+                     ",src3,ra3,a0_3,a1_3,a2_3,a3_3,vt_3"
+                     ",src4,ra4,a0_4,a1_4,a2_4,a3_4,vt_4"
+                     ",src5,ra5,a0_5,a1_5,a2_5,a3_5,vt_5"
+                     ",src6,ra6,a0_6,a1_6,a2_6,a3_6,vt_6\n");
+        for (const auto &kv : fnList)
+        {
+            const uint32_t target = kv.first;
+            const CallRecFnEntry &e = kv.second;
+            std::fprintf(f, "%08x,%llu,%llu,%d",
+                         target,
+                         static_cast<unsigned long long>(e.count),
+                         static_cast<unsigned long long>(e.firstOrder),
+                         e.kind);
+            for (uint8_t i = 0u; i < 6u; ++i)
+            {
+                if (i < e.sampleCount)
+                {
+                    const CallRecSample &s = e.samples[i];
+                    if (s.hasVt)
+                    {
+                        std::fprintf(f, ",%08x,%08x,%08x,%08x,%08x,%08x,%08x",
+                                     s.src, s.ra, s.a0, s.a1, s.a2, s.a3, s.vt);
+                    }
+                    else
+                    {
+                        std::fprintf(f, ",%08x,%08x,%08x,%08x,%08x,%08x,",
+                                     s.src, s.ra, s.a0, s.a1, s.a2, s.a3);
+                    }
+                }
+                else
+                {
+                    std::fputs(",,,,,,,", f);
+                }
+            }
+            std::fputc('\n', f);
+        }
+        std::fclose(f);
+        ps2xSafeLog("[rec] written %s\n", fnPath.c_str());
+    }
+    else
+    {
+        ps2xSafeLog("[rec] failed to open %s\n", fnPath.c_str());
+    }
+
+    const std::string edgePath = "logs/callrec/" + name + "_edge.csv";
+    if (FILE *f = std::fopen(edgePath.c_str(), "wb"))
+    {
+        std::fprintf(f, "source,target,count,first_order\n");
+        for (const auto &kv : edgeList)
+        {
+            const uint32_t src = static_cast<uint32_t>(kv.first >> 32);
+            const uint32_t tgt = static_cast<uint32_t>(kv.first & 0xFFFFFFFFu);
+            const CallRecEdgeEntry &e = kv.second;
+            std::fprintf(f, "%08x,%08x,%llu,%llu\n",
+                         src, tgt,
+                         static_cast<unsigned long long>(e.count),
+                         static_cast<unsigned long long>(e.firstOrder));
+        }
+        std::fclose(f);
+        ps2xSafeLog("[rec] written %s\n", edgePath.c_str());
+    }
+    else
+    {
+        ps2xSafeLog("[rec] failed to open %s\n", edgePath.c_str());
+    }
+}
+
+void ps2xCallRecProcessPending()
+{
+    if (s_callRecStartPending.exchange(false, std::memory_order_acq_rel))
+    {
+        s_callRecFns.clear();
+        s_callRecFns.reserve(65536u);
+        s_callRecEdges.clear();
+        s_callRecEdges.reserve(65536u);
+        s_callRecTotalCalls = 0u;
+        s_callRecFnCapLogged = false;
+        s_callRecEdgeCapLogged = false;
+        s_callRecActive = true;
+        ps2xSafeLog("[rec] started\n");
+    }
+
+    if (s_callRecStopPending.exchange(false, std::memory_order_acq_rel))
+    {
+        std::string name;
+        {
+            std::lock_guard<std::mutex> lock(s_callRecNameMutex);
+            name = s_callRecStopName;
+        }
+        if (name.empty())
+        {
+            name = "rec";
+        }
+        s_callRecActive = false;
+        const uint64_t calls = s_callRecTotalCalls;
+        const size_t fnCount = s_callRecFns.size();
+        const size_t edgeCount = s_callRecEdges.size();
+        ps2xSafeLog("[rec] stopped name=%s calls=%llu functions=%zu edges=%zu\n",
+                    name.c_str(),
+                    static_cast<unsigned long long>(calls),
+                    fnCount,
+                    edgeCount);
+
+        if (s_callRecWriterThread.joinable())
+        {
+            s_callRecWriterThread.join();
+        }
+        auto movedFns = std::move(s_callRecFns);
+        auto movedEdges = std::move(s_callRecEdges);
+        s_callRecFns.clear();
+        s_callRecEdges.clear();
+        s_callRecWriterThread = std::thread(ps2xCallRecWriteFiles,
+                                            std::move(name),
+                                            std::move(movedFns),
+                                            std::move(movedEdges));
+    }
+}
+
+void ps2xCallRecNote(uint32_t targetPc, uint32_t sourcePc, int kind, const R5900Context *ctx, const uint8_t *rdram)
+{
+    const uint64_t order = ++s_callRecTotalCalls;
+
+    auto makeSample = [&]() -> CallRecSample {
+        CallRecSample s{};
+        s.src = sourcePc;
+        if (ctx)
+        {
+            s.ra = getRegU32(ctx, 31);
+            s.a0 = getRegU32(ctx, 4);
+            s.a1 = getRegU32(ctx, 5);
+            s.a2 = getRegU32(ctx, 6);
+            s.a3 = getRegU32(ctx, 7);
+            if (rdram && s.a0 != 0u && (s.a0 & 3u) == 0u)
+            {
+                const uint32_t phys = s.a0 & 0x1FFFFFFFu;
+                if (phys < 0x02000000u)
+                {
+                    std::memcpy(&s.vt, rdram + phys, sizeof(s.vt));
+                    s.hasVt = true;
+                }
+            }
+        }
+        return s;
+    };
+
+    auto it = s_callRecFns.find(targetPc);
+    if (it != s_callRecFns.end())
+    {
+        CallRecFnEntry &e = it->second;
+        if (e.sampleCount < 6u)
+        {
+            e.samples[e.sampleCount++] = makeSample();
+        }
+        ++e.count;
+    }
+    else if (s_callRecFns.size() < kCallRecMaxEntries)
+    {
+        CallRecFnEntry e{};
+        e.count = 1u;
+        e.firstOrder = order;
+        e.kind = kind;
+        e.sampleCount = 1u;
+        e.samples[0] = makeSample();
+        s_callRecFns.emplace(targetPc, e);
+    }
+    else if (!s_callRecFnCapLogged)
+    {
+        s_callRecFnCapLogged = true;
+        ps2xSafeLog("[rec] function map cap (%zu) hit\n", kCallRecMaxEntries);
+    }
+
+    const uint64_t edgeKey = (static_cast<uint64_t>(sourcePc) << 32) | static_cast<uint64_t>(targetPc);
+    auto eit = s_callRecEdges.find(edgeKey);
+    if (eit != s_callRecEdges.end())
+    {
+        ++eit->second.count;
+    }
+    else if (s_callRecEdges.size() < kCallRecMaxEntries)
+    {
+        s_callRecEdges.emplace(edgeKey, CallRecEdgeEntry{1u, order});
+    }
+    else if (!s_callRecEdgeCapLogged)
+    {
+        s_callRecEdgeCapLogged = true;
+        ps2xSafeLog("[rec] edge map cap (%zu) hit\n", kCallRecMaxEntries);
+    }
+}
+} // namespace
+
+void ps2xCallRecRequestStart() // DEV-REC1
+{
+    s_callRecStartPending.store(true, std::memory_order_release);
+}
+
+void ps2xCallRecRequestStop(const std::string &name) // DEV-REC1
+{
+    {
+        std::lock_guard<std::mutex> lock(s_callRecNameMutex);
+        s_callRecStopName = name;
+    }
+    s_callRecStopPending.store(true, std::memory_order_release);
+}
+
+__declspec(noinline) static bool dispatchGuestBranchRare(uint8_t *rdram, // PERF-OPT1
+                                                       R5900Context *ctx,
+                                                       uint32_t targetPc,
+                                                       uint32_t sourcePc,
+                                                       uint32_t fallthroughPc,
+                                                       PS2Runtime::GuestBranchKind kind,
+                                                       bool isCall,
+                                                       bool &outRet)
+{
+    if (g_callRecEnabled) [[unlikely]] // DEV-REC1
+    {
+        ps2xCallRecProcessPending();
+        if (s_callRecActive)
+        {
+            ps2xCallRecNote(targetPc, sourcePc, static_cast<int>(kind), ctx, rdram);
+        }
+    }
     if (g_profCounts) [[unlikely]] // PROBE-IJ, PERF-EX2
         ++g_pcDispatch[static_cast<int>(kind) % 5];
-    ctx->pc = targetPc;
     if (g_fnReplayActive) [[unlikely]] // PROBE-FR3
     {
         if (g_fnReplayBlocked || (g_fnReplayStopPc != 0u && targetPc == g_fnReplayStopPc))
-            return false;
+        {
+            outRet = false;
+            return true;
+        }
         ++g_fnReplaySteps;
-        if (g_fnReplayCurrentIter == 1u && g_fr7EntryCount < 8u && (kind == GuestBranchKind::DirectCall || kind == GuestBranchKind::IndirectCall)) // PROBE-FR7
+        if (g_fnReplayCurrentIter == 1u && g_fr7EntryCount < 8u && isCall) // PROBE-FR7
         {
             bool seen = false;
             for (uint32_t q = 0u; q < g_fr7EntryCount; ++q)
@@ -5725,15 +6229,19 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
         {
             g_fnReplayBlocked = true;
             g_fnReplayBlockedPc = targetPc;
-            return false;
+            outRet = false;
+            return true;
         }
     }
-    const bool isCall = (kind == GuestBranchKind::DirectCall || kind == GuestBranchKind::IndirectCall);
     if (g_fnReplayActive && ps2xFnReplayTrySkip(ctx, targetPc)) [[unlikely]] // PROBE-FR5
     {
         if (g_fnReplayStopPc != 0u && ctx->pc == g_fnReplayStopPc)
-            return false;
-        return isCall && (ctx->pc == fallthroughPc);
+        {
+            outRet = false;
+            return true;
+        }
+        outRet = isCall && (ctx->pc == fallthroughPc);
+        return true;
     }
     if (g_fnReplayActive && !g_fnReplaySuppressDcall && isCall) [[unlikely]] // PROBE-FR1e // PROBE-FR2
     {
@@ -5747,37 +6255,65 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
                         targetPc, fallthroughPc, sp, ctx ? ctx->pc : 0u); // PROBE-FR8
         }
     }
-
     if (dispatchAnyProbeEnabled()) [[unlikely]] // PERF-EX2
         dispatchGuestBranchProbes(rdram, ctx, targetPc, sourcePc, isCall);
+    return false;
+}
+
+__declspec(noinline) static void dispatchGuestBranch120kReport(uint32_t targetPc, uint32_t sourcePc, bool &done) // PERF-OPT1
+{
+    static uint32_t s_range120kBranchHitCount = 0;
+    s_range120kBranchHitCount++;
+    static bool s_reported120kBranch = false;
+    if (!s_reported120kBranch)
+    {
+        s_reported120kBranch = true;
+        ps2xSafeLog( "[region-0x120000:branch] First branch into 0x120000..0x13F800 at targetPc=0x%08x from sourcePc=0x%08x (total hits: %u)\n",
+                targetPc, sourcePc, s_range120kBranchHitCount);
+        fflush(stderr);
+    }
+    if (ps2_stubs::g_hasReadInto120000.load(std::memory_order_acquire))
+    {
+        static uint32_t s_branchPostReadCount = 0;
+        s_branchPostReadCount++;
+        static bool s_reportedBranchPostRead = false;
+        if (!s_reportedBranchPostRead)
+        {
+            s_reportedBranchPostRead = true;
+            ps2xSafeLog( "[region-0x120000:post-read-branch] First branch into 0x120000..0x13F800 post-sceCdRead at targetPc=0x%08x from sourcePc=0x%08x (count=%u)\n",
+                    targetPc, sourcePc, s_branchPostReadCount);
+            fflush(stderr);
+        }
+        if (s_reported120kBranch && s_reportedBranchPostRead)
+            done = true;
+    }
+}
+
+bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
+                                     R5900Context *ctx,
+                                     uint32_t targetPc,
+                                     uint32_t sourcePc,
+                                     uint32_t fallthroughPc,
+                                     GuestBranchKind kind,
+                                     const char *debugName)
+{
+    EeProfilerScope eeScope;
+    ctx->pc = targetPc;
+    const bool isCall = (kind == GuestBranchKind::DirectCall || kind == GuestBranchKind::IndirectCall);
+    const bool anyRare = g_fnReplayActive || g_profCounts || dispatchAnyProbeEnabled() || g_callRecEnabled; // PERF-OPT1 // DEV-REC1
+    if (anyRare) [[unlikely]] // PERF-OPT1
+    {
+        bool outRet = false;
+        if (dispatchGuestBranchRare(rdram, ctx, targetPc, sourcePc, fallthroughPc, kind, isCall, outRet))
+            return outRet;
+    }
     // vf0 is hardwired {0,0,0,1}; contexts built via R5900Context() start with it zeroed. (Hack Ledger: HW-faithful backstop)
     if (ctx) [[likely]] // PERF-EX2
         ctx->vu0_vf[0] = _mm_set_ps(1.0f, 0.0f, 0.0f, 0.0f);
-    if ((targetPc - 0x00120000u) < (0x0013F800u - 0x00120000u)) [[unlikely]] // PERF-EX2
+    static bool s_reported120kDone = false; // PERF-OPT1
+    if (!s_reported120kDone && (targetPc - 0x00120000u) < (0x0013F800u - 0x00120000u)) [[unlikely]] // PERF-EX2 // PERF-OPT1
     {
-        static uint32_t s_range120kBranchHitCount = 0;
-        s_range120kBranchHitCount++;
-        static bool s_reported120kBranch = false;
-        if (!s_reported120kBranch)
-        {
-            s_reported120kBranch = true;
-            ps2xSafeLog( "[region-0x120000:branch] First branch into 0x120000..0x13F800 at targetPc=0x%08x from sourcePc=0x%08x (total hits: %u)\n",
-                    targetPc, sourcePc, s_range120kBranchHitCount);
-            fflush(stderr);
-        }
-        if (ps2_stubs::g_hasReadInto120000.load(std::memory_order_acquire))
-        {
-            static uint32_t s_branchPostReadCount = 0;
-            s_branchPostReadCount++;
-            static bool s_reportedBranchPostRead = false;
-            if (!s_reportedBranchPostRead)
-            {
-                s_reportedBranchPostRead = true;
-                ps2xSafeLog( "[region-0x120000:post-read-branch] First branch into 0x120000..0x13F800 post-sceCdRead at targetPc=0x%08x from sourcePc=0x%08x (count=%u)\n",
-                        targetPc, sourcePc, s_branchPostReadCount);
-                fflush(stderr);
-            }
-        }
+        dispatchGuestBranch120kReport(targetPc, sourcePc, s_reported120kDone); // PERF-OPT1
     }
 
     // Every inter-function transfer accounts cycles.
@@ -5825,7 +6361,7 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
             leanFn = g_ps2RecompiledFunctionTable[leanSlot];
         if (leanFn != nullptr)
         {
-            extern thread_local uint32_t g_currentExecutingFunction;
+            extern constinit thread_local uint32_t g_currentExecutingFunction; // BIG1
             const uint32_t prevExecutingFn = g_currentExecutingFunction;
             g_currentExecutingFunction = targetPc;
 
@@ -5913,7 +6449,7 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
         ps2xFlushLog(); std::abort(); // PERF-LG
     }
 
-    extern thread_local uint32_t g_currentExecutingFunction;
+    extern constinit thread_local uint32_t g_currentExecutingFunction; // BIG1
     const uint32_t prevExecutingFn = g_currentExecutingFunction;
     g_currentExecutingFunction = targetPc;
 
@@ -6015,29 +6551,29 @@ void PS2Runtime::SignalException(R5900Context *ctx, PS2Exception exception)
 #include "vu/vu0_fast.inc"
 #include "vu/vu0_func.inc" // PERF-V0G
 
-void PS2Runtime::executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint32_t address)
+// PROBE-M4: VU0 microprogram tracer + end-of-run register scan (PS2X_VU0_PROG=1)
+static const bool s_vu0Prog = []() { // PERF-OPT1
+    const char *e = std::getenv("PS2X_VU0_PROG");
+    return e && e[0] == '1';
+}();
+
+struct Vu0MicroProbeState // PERF-OPT1
 {
-    (void)rdram;
+    uint32_t vu0NonzeroWords;
+    uint32_t raVal;
+    uint64_t callIndex;
+    alignas(16) uint32_t inVf[8][4];
+};
 
-    uint8_t *const vu0Code = m_memory.getVU0Code();
-    uint8_t *const vu0Data = m_memory.getVU0Data();
-    const uint32_t startPC = address & ~0x7u;
-
-    // PROBE-M4: VU0 microprogram tracer + end-of-run register scan (PS2X_VU0_PROG=1)
-    static const bool s_vu0Prog = []() {
-        const char *e = std::getenv("PS2X_VU0_PROG");
-        return e && e[0] == '1';
-    }();
-    const char *m4Engine = "interp";
-    int32_t m4SizeEst = -1;
-
-    const bool probeOn = isVu3dProbeEnabled();
-    uint32_t vu0NonzeroWords = 0;
-    uint32_t vu0TotalWords = PS2_VU0_CODE_SIZE / 4u;
-    uint32_t vu0First8[8]{};
-
-    if (probeOn && vu0Code)
+__declspec(noinline) static void vu0MicroProbePre(uint8_t *rdram, const R5900Context *ctx, const uint8_t *vu0Code, uint32_t startPC, Vu0MicroProbeState &st) // PERF-OPT1
+{
+    st.vu0NonzeroWords = 0;
+    st.raVal = 0;
+    st.callIndex = 0;
+    if (vu0Code)
     {
+        const uint32_t vu0TotalWords = PS2_VU0_CODE_SIZE / 4u;
+        uint32_t vu0First8[8]{};
         const uint32_t *codeWords = reinterpret_cast<const uint32_t *>(vu0Code);
         for (uint32_t i = 0; i < 8u && i < vu0TotalWords; ++i)
         {
@@ -6049,7 +6585,7 @@ void PS2Runtime::executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint3
             uint32_t w = codeWords[i];
             if (w != 0u)
             {
-                vu0NonzeroWords++;
+                st.vu0NonzeroWords++;
             }
             h ^= (w & 0xFFu); h *= 16777619u;
             h ^= ((w >> 8) & 0xFFu); h *= 16777619u;
@@ -6069,33 +6605,428 @@ void PS2Runtime::executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint3
                             h,
                             vu0First8[0], vu0First8[1], vu0First8[2], vu0First8[3],
                             vu0First8[4], vu0First8[5], vu0First8[6], vu0First8[7],
-                            vu0NonzeroWords, vu0TotalWords);
+                            st.vu0NonzeroWords, vu0TotalWords);
                 std::fflush(stdout);
             }
         }
     }
 
-    alignas(16) uint32_t inVf[8][4]{};
-    uint32_t raVal = 0;
-    uint64_t callIndex = 0;
-
     if (rdram) s_exGlobalRdram = rdram;
-    if (probeOn && startPC == 0u)
+    if (startPC == 0u)
     {
-        callIndex = s_ewTotalCalls.fetch_add(1, std::memory_order_relaxed) + 1u;
-        if (callIndex == 1u || callIndex == 1000u || callIndex == 2000u)
+        st.callIndex = s_ewTotalCalls.fetch_add(1, std::memory_order_relaxed) + 1u;
+        if (st.callIndex == 1u || st.callIndex == 1000u || st.callIndex == 2000u)
         {
-            dumpRegionSnapshot(callIndex);
+            dumpRegionSnapshot(st.callIndex);
         }
-        ps2_scanCameraRegion("vcallms", callIndex, raVal);
-        raVal = ctx ? getRegU32(ctx, 31) : 0u;
+        ps2_scanCameraRegion("vcallms", st.callIndex, st.raVal);
+        st.raVal = ctx ? getRegU32(ctx, 31) : 0u;
         if (ctx)
         {
             for (uint32_t i = 0; i < 8u; ++i)
             {
-                _mm_storeu_si128(reinterpret_cast<__m128i *>(inVf[i]), _mm_castps_si128(ctx->vu0_vf[4u + i]));
+                _mm_storeu_si128(reinterpret_cast<__m128i *>(st.inVf[i]), _mm_castps_si128(ctx->vu0_vf[4u + i]));
             }
         }
+        else
+        {
+            std::memset(st.inVf, 0, sizeof(st.inVf));
+        }
+    }
+}
+
+__declspec(noinline) static void vu0MicroProbePost(const R5900Context *ctx, uint32_t startPC, int seededIdle, const Vu0MicroProbeState &st) // PERF-OPT1
+{
+    if (startPC == 0u)
+    {
+        if (seededIdle)
+        {
+            s_ewIdleCalls.fetch_add(1, std::memory_order_relaxed);
+        }
+
+        alignas(16) uint32_t outVf[4][4]{};
+        if (ctx)
+        {
+            for (uint32_t i = 0; i < 4u; ++i)
+            {
+                _mm_storeu_si128(reinterpret_cast<__m128i *>(outVf[i]), _mm_castps_si128(ctx->vu0_vf[8u + i]));
+            }
+        }
+
+        bool isBad = false;
+        for (uint32_t i = 0; i < 4u; ++i)
+        {
+            for (uint32_t l = 0; l < 4u; ++l)
+            {
+                if (isBadExitLane(outVf[i][l]))
+                {
+                    isBad = true;
+                    break;
+                }
+            }
+            if (isBad) break;
+        }
+
+        if (isBad)
+        {
+            s_ewBadCalls.fetch_add(1, std::memory_order_relaxed);
+        }
+
+        bool shouldPrint = false;
+        if (isBad)
+        {
+            if (s_ewBadPrintCount.fetch_add(1, std::memory_order_relaxed) < 6u)
+            {
+                shouldPrint = true;
+            }
+        }
+        else
+        {
+            if (s_ewSanePrintCount.fetch_add(1, std::memory_order_relaxed) < 6u)
+            {
+                shouldPrint = true;
+            }
+        }
+
+        if (shouldPrint)
+        {
+            char inWordsBuf[32 * 9 + 1];
+            char *pIn = inWordsBuf;
+            for (uint32_t i = 0; i < 8u; ++i)
+            {
+                for (uint32_t l = 0; l < 4u; ++l)
+                {
+                    pIn += std::snprintf(pIn, 10, (i == 0 && l == 0) ? "%08X" : " %08X", st.inVf[i][l]);
+                }
+            }
+
+            char outWordsBuf[16 * 9 + 1];
+            char *pOut = outWordsBuf;
+            for (uint32_t i = 0; i < 4u; ++i)
+            {
+                for (uint32_t l = 0; l < 4u; ++l)
+                {
+                    pOut += std::snprintf(pOut, 10, (i == 0 && l == 0) ? "%08X" : " %08X", outVf[i][l]);
+                }
+            }
+
+            const int vu0codeNonzero = (st.vu0NonzeroWords > 0u) ? 1 : 0;
+
+            char ewBuf[512];
+            std::snprintf(ewBuf, sizeof(ewBuf),
+                          "[probe] ew vcallms#%llu ra=0x%08X in vf4..vf11=%s out vf8..vf11=%s vu0code_nonzero=%d seededIdle=%d",
+                          (unsigned long long)st.callIndex,
+                          st.raVal,
+                          inWordsBuf,
+                          outWordsBuf,
+                          vu0codeNonzero,
+                          seededIdle);
+            ps2x_recordVcallmsCall(ewBuf);
+
+            std::printf("%s\n", ewBuf);
+
+            if (ctx)
+            {
+                alignas(16) uint32_t vf0Words[4]{};
+                _mm_storeu_si128(reinterpret_cast<__m128i *>(vf0Words), _mm_castps_si128(ctx->vu0_vf[0]));
+
+                alignas(16) uint32_t extraVf[4][4]{};
+                for (uint32_t i = 0; i < 4u; ++i)
+                {
+                    _mm_storeu_si128(reinterpret_cast<__m128i *>(extraVf[i]), _mm_castps_si128(ctx->vu0_vf[12u + i]));
+                }
+
+                char extraWordsBuf[16 * 9 + 1];
+                char *pExtra = extraWordsBuf;
+                for (uint32_t i = 0; i < 4u; ++i)
+                {
+                    for (uint32_t l = 0; l < 4u; ++l)
+                    {
+                        pExtra += std::snprintf(pExtra, 10, (i == 0 && l == 0) ? "%08X" : " %08X", extraVf[i][l]);
+                    }
+                }
+
+                std::printf("[probe] ew extra vf0=%08X %08X %08X %08X vf12..vf15=%s\n",
+                            vf0Words[0], vf0Words[1], vf0Words[2], vf0Words[3],
+                            extraWordsBuf);
+            }
+            std::fflush(stdout);
+        }
+    }
+
+    auto now = std::chrono::steady_clock::now();
+    static std::mutex s_ewCountsMutex;
+    std::unique_lock<std::mutex> countsLock(s_ewCountsMutex, std::try_to_lock);
+    if (countsLock.owns_lock())
+    {
+        if (s_ewLastCountsTime == std::chrono::steady_clock::time_point{})
+        {
+            s_ewLastCountsTime = now;
+        }
+        else if (std::chrono::duration_cast<std::chrono::seconds>(now - s_ewLastCountsTime).count() >= 5)
+        {
+            s_ewLastCountsTime = now;
+            std::printf("[probe] ew counts calls=%llu bad=%llu idle=%llu\n",
+                        (unsigned long long)s_ewTotalCalls.load(std::memory_order_relaxed),
+                        (unsigned long long)s_ewBadCalls.load(std::memory_order_relaxed),
+                        (unsigned long long)s_ewIdleCalls.load(std::memory_order_relaxed));
+            std::fflush(stdout);
+        }
+    }
+}
+
+__declspec(noinline) static void vu0ProgTracePost(const R5900Context *ctx, uint32_t startPC, const char *m4Engine, int32_t m4SizeEst) // PERF-OPT1
+{
+    struct M4CallEntry
+    {
+        uint32_t pc = 0;
+        uint32_t calls = 0;
+        bool used = false;
+        bool seenMap = false;
+    };
+    struct M4BadEntry
+    {
+        uint32_t pc = 0;
+        uint32_t count = 0;
+        int regIdx = 0;
+        int lane = 0;
+        float val = 0.0f;
+        float first[4]{};
+    };
+    static std::mutex s_m4Mutex;
+    static M4CallEntry s_m4Calls[256]{};
+    static M4BadEntry s_m4Bad[256]{};
+    static uint32_t s_m4TotalCalls = 0;
+    static uint32_t s_m4TotalBad = 0;
+    static uint32_t s_m4BadEvtPrinted = 0;
+    static auto s_m4LastPrint = std::chrono::steady_clock::now();
+    static const auto s_m4Start = s_m4LastPrint;
+
+    auto fmtRegName = [](int regIdx, char *buf, size_t sz) {
+        if (regIdx < 32)
+            std::snprintf(buf, sz, "vf%d", regIdx);
+        else if (regIdx == 32)
+            std::snprintf(buf, sz, "acc");
+        else if (regIdx == 33)
+            std::snprintf(buf, sz, "I");
+        else if (regIdx == 34)
+            std::snprintf(buf, sz, "Q");
+        else
+            std::snprintf(buf, sz, "P");
+    };
+
+    std::lock_guard<std::mutex> m4Lock(s_m4Mutex);
+    ++s_m4TotalCalls;
+
+    const uint32_t callHash = ((startPC >> 3) * 2654435761u) & 255u;
+    for (uint32_t p = 0; p < 256u; ++p)
+    {
+        M4CallEntry &ce = s_m4Calls[(callHash + p) & 255u];
+        if (!ce.used || ce.pc == startPC)
+        {
+            if (!ce.used)
+            {
+                ce.used = true;
+                ce.pc = startPC;
+                ce.calls = 0;
+                ce.seenMap = false;
+            }
+            ++ce.calls;
+            if (!ce.seenMap)
+            {
+                ce.seenMap = true;
+                char sizeBuf[24];
+                if (m4SizeEst >= 0)
+                    std::snprintf(sizeBuf, sizeof(sizeBuf), "%d", m4SizeEst);
+                else
+                    std::snprintf(sizeBuf, sizeof(sizeBuf), "?");
+                std::fprintf(stderr, "[vu0prog-map] pc=0x%04x engine=%s size_estimate=%s\n",
+                             startPC, m4Engine, sizeBuf);
+            }
+            break;
+        }
+    }
+
+    if (ctx)
+    {
+        auto isBadLane = [](float v) { return !std::isfinite(v) || std::fabs(v) > 1.0e7f; };
+        bool foundBad = false;
+        int badReg = 0;
+        int badLane = 0;
+        float badVal = 0.0f;
+        alignas(16) float badVec[4]{};
+
+        for (int r = 0; r < 32 && !foundBad; ++r)
+        {
+            alignas(16) float v[4];
+            _mm_storeu_ps(v, ctx->vu0_vf[r]);
+            for (int l = 0; l < 4; ++l)
+            {
+                if (isBadLane(v[l]))
+                {
+                    foundBad = true;
+                    badReg = r;
+                    badLane = l;
+                    badVal = v[l];
+                    std::memcpy(badVec, v, sizeof(badVec));
+                    break;
+                }
+            }
+        }
+        if (!foundBad)
+        {
+            alignas(16) float v[4];
+            _mm_storeu_ps(v, ctx->vu0_acc);
+            for (int l = 0; l < 4; ++l)
+            {
+                if (isBadLane(v[l]))
+                {
+                    foundBad = true;
+                    badReg = 32;
+                    badLane = l;
+                    badVal = v[l];
+                    std::memcpy(badVec, v, sizeof(badVec));
+                    break;
+                }
+            }
+        }
+        if (!foundBad)
+        {
+            const float scalars[3] = {ctx->vu0_i, ctx->vu0_q, ctx->vu0_p};
+            for (int s = 0; s < 3; ++s)
+            {
+                if (isBadLane(scalars[s]))
+                {
+                    foundBad = true;
+                    badReg = 33 + s;
+                    badLane = 0;
+                    badVal = scalars[s];
+                    badVec[0] = scalars[s];
+                    badVec[1] = 0.0f;
+                    badVec[2] = 0.0f;
+                    badVec[3] = 0.0f;
+                    break;
+                }
+            }
+        }
+
+        if (foundBad)
+        {
+            ++s_m4TotalBad;
+            for (uint32_t p = 0; p < 256u; ++p)
+            {
+                M4BadEntry &be = s_m4Bad[(callHash + p) & 255u];
+                if (be.count == 0u)
+                {
+                    be.pc = startPC;
+                    be.count = 1u;
+                    be.regIdx = badReg;
+                    be.lane = badLane;
+                    be.val = badVal;
+                    std::memcpy(be.first, badVec, sizeof(be.first));
+                    break;
+                }
+                if (be.pc == startPC)
+                {
+                    ++be.count;
+                    break;
+                }
+            }
+
+            if (s_m4BadEvtPrinted < 100u)
+            {
+                ++s_m4BadEvtPrinted;
+                char regBuf[16];
+                fmtRegName(badReg, regBuf, sizeof(regBuf));
+                const uint64_t vbl = static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - s_m4Start).count());
+                std::fprintf(stderr, "[vu0prog-bad-evt] startPc=0x%04x reg=%s (%g,%g,%g,%g) vbl=%llu\n",
+                             startPC, regBuf, badVec[0], badVec[1], badVec[2], badVec[3],
+                             static_cast<unsigned long long>(vbl));
+            }
+        }
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+    if (std::chrono::duration_cast<std::chrono::seconds>(now - s_m4LastPrint).count() >= 5)
+    {
+        s_m4LastPrint = now;
+
+        M4CallEntry topCalls[256];
+        uint32_t nCalls = 0;
+        for (const auto &ce : s_m4Calls)
+        {
+            if (ce.used && ce.calls > 0u)
+                topCalls[nCalls++] = ce;
+        }
+        std::sort(topCalls, topCalls + nCalls,
+                  [](const M4CallEntry &a, const M4CallEntry &b) { return a.calls > b.calls; });
+
+        std::fprintf(stderr, "[vu0prog] n=%u top:", s_m4TotalCalls);
+        const uint32_t showCalls = nCalls < 8u ? nCalls : 8u;
+        for (uint32_t i = 0; i < showCalls; ++i)
+        {
+            std::fprintf(stderr, "%s pc=0x%04x calls=%u",
+                         (i == 0u) ? "" : " ;", topCalls[i].pc, topCalls[i].calls);
+        }
+        std::fprintf(stderr, "\n");
+
+        M4BadEntry topBad[256];
+        uint32_t nBad = 0;
+        for (const auto &be : s_m4Bad)
+        {
+            if (be.count > 0u)
+                topBad[nBad++] = be;
+        }
+        std::sort(topBad, topBad + nBad,
+                  [](const M4BadEntry &a, const M4BadEntry &b) { return a.count > b.count; });
+
+        std::fprintf(stderr, "[vu0prog-bad] total=%u", s_m4TotalBad);
+        if (nBad > 0u)
+        {
+            std::fprintf(stderr, " top:");
+            const uint32_t showBad = nBad < 8u ? nBad : 8u;
+            for (uint32_t i = 0; i < showBad; ++i)
+            {
+                char regBuf[16];
+                fmtRegName(topBad[i].regIdx, regBuf, sizeof(regBuf));
+                std::fprintf(stderr, "%s pc=0x%04x n=%u reg=%s lane=%d val=%g (vf=%g,%g,%g,%g)",
+                             (i == 0u) ? "" : " ;",
+                             topBad[i].pc, topBad[i].count, regBuf, topBad[i].lane, topBad[i].val,
+                             topBad[i].first[0], topBad[i].first[1], topBad[i].first[2], topBad[i].first[3]);
+            }
+        }
+        std::fprintf(stderr, "\n");
+        std::fflush(stderr);
+
+        s_m4TotalCalls = 0;
+        for (auto &ce : s_m4Calls)
+            ce.calls = 0;
+        s_m4TotalBad = 0;
+        for (auto &be : s_m4Bad)
+            be = M4BadEntry{};
+    }
+}
+
+void PS2Runtime::executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint32_t address)
+{
+    uint8_t *const vu0Code = m_memory.getVU0Code();
+    uint8_t *const vu0Data = m_memory.getVU0Data();
+    const uint32_t startPC = address & ~0x7u;
+
+    const char *m4Engine = "interp";
+    int32_t m4SizeEst = -1;
+
+    const bool probeOn = isVu3dProbeEnabled();
+    Vu0MicroProbeState probeState; // PERF-OPT1: uninitialized unless probeOn
+    if (probeOn) [[unlikely]] // PERF-OPT1
+    {
+        vu0MicroProbePre(rdram, ctx, vu0Code, startPC, probeState);
+    }
+    else if (rdram) // PERF-OPT1
+    {
+        s_exGlobalRdram = rdram;
     }
 
     int seededIdle = 0;
@@ -6205,379 +7136,14 @@ void PS2Runtime::executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint3
         }
     }
 
-    if (probeOn && startPC == 0u)
+    if (probeOn) [[unlikely]] // PERF-OPT1
     {
-        if (seededIdle)
-        {
-            s_ewIdleCalls.fetch_add(1, std::memory_order_relaxed);
-        }
-
-        alignas(16) uint32_t outVf[4][4]{};
-        if (ctx)
-        {
-            for (uint32_t i = 0; i < 4u; ++i)
-            {
-                _mm_storeu_si128(reinterpret_cast<__m128i *>(outVf[i]), _mm_castps_si128(ctx->vu0_vf[8u + i]));
-            }
-        }
-
-        bool isBad = false;
-        for (uint32_t i = 0; i < 4u; ++i)
-        {
-            for (uint32_t l = 0; l < 4u; ++l)
-            {
-                if (isBadExitLane(outVf[i][l]))
-                {
-                    isBad = true;
-                    break;
-                }
-            }
-            if (isBad) break;
-        }
-
-        if (isBad)
-        {
-            s_ewBadCalls.fetch_add(1, std::memory_order_relaxed);
-        }
-
-        bool shouldPrint = false;
-        if (isBad)
-        {
-            if (s_ewBadPrintCount.fetch_add(1, std::memory_order_relaxed) < 6u)
-            {
-                shouldPrint = true;
-            }
-        }
-        else
-        {
-            if (s_ewSanePrintCount.fetch_add(1, std::memory_order_relaxed) < 6u)
-            {
-                shouldPrint = true;
-            }
-        }
-
-        if (shouldPrint)
-        {
-            char inWordsBuf[32 * 9 + 1];
-            char *pIn = inWordsBuf;
-            for (uint32_t i = 0; i < 8u; ++i)
-            {
-                for (uint32_t l = 0; l < 4u; ++l)
-                {
-                    pIn += std::snprintf(pIn, 10, (i == 0 && l == 0) ? "%08X" : " %08X", inVf[i][l]);
-                }
-            }
-
-            char outWordsBuf[16 * 9 + 1];
-            char *pOut = outWordsBuf;
-            for (uint32_t i = 0; i < 4u; ++i)
-            {
-                for (uint32_t l = 0; l < 4u; ++l)
-                {
-                    pOut += std::snprintf(pOut, 10, (i == 0 && l == 0) ? "%08X" : " %08X", outVf[i][l]);
-                }
-            }
-
-            const int vu0codeNonzero = (vu0NonzeroWords > 0u) ? 1 : 0;
-
-            char ewBuf[512];
-            std::snprintf(ewBuf, sizeof(ewBuf),
-                          "[probe] ew vcallms#%llu ra=0x%08X in vf4..vf11=%s out vf8..vf11=%s vu0code_nonzero=%d seededIdle=%d",
-                          (unsigned long long)callIndex,
-                          raVal,
-                          inWordsBuf,
-                          outWordsBuf,
-                          vu0codeNonzero,
-                          seededIdle);
-            ps2x_recordVcallmsCall(ewBuf);
-
-            std::printf("%s\n", ewBuf);
-
-            if (ctx)
-            {
-                alignas(16) uint32_t vf0Words[4]{};
-                _mm_storeu_si128(reinterpret_cast<__m128i *>(vf0Words), _mm_castps_si128(ctx->vu0_vf[0]));
-
-                alignas(16) uint32_t extraVf[4][4]{};
-                for (uint32_t i = 0; i < 4u; ++i)
-                {
-                    _mm_storeu_si128(reinterpret_cast<__m128i *>(extraVf[i]), _mm_castps_si128(ctx->vu0_vf[12u + i]));
-                }
-
-                char extraWordsBuf[16 * 9 + 1];
-                char *pExtra = extraWordsBuf;
-                for (uint32_t i = 0; i < 4u; ++i)
-                {
-                    for (uint32_t l = 0; l < 4u; ++l)
-                    {
-                        pExtra += std::snprintf(pExtra, 10, (i == 0 && l == 0) ? "%08X" : " %08X", extraVf[i][l]);
-                    }
-                }
-
-                std::printf("[probe] ew extra vf0=%08X %08X %08X %08X vf12..vf15=%s\n",
-                            vf0Words[0], vf0Words[1], vf0Words[2], vf0Words[3],
-                            extraWordsBuf);
-            }
-            std::fflush(stdout);
-        }
+        vu0MicroProbePost(ctx, startPC, seededIdle, probeState);
     }
 
-    if (probeOn)
+    if (s_vu0Prog) [[unlikely]] // PERF-OPT1
     {
-        auto now = std::chrono::steady_clock::now();
-        static std::mutex s_ewCountsMutex;
-        std::unique_lock<std::mutex> countsLock(s_ewCountsMutex, std::try_to_lock);
-        if (countsLock.owns_lock())
-        {
-            if (s_ewLastCountsTime == std::chrono::steady_clock::time_point{})
-            {
-                s_ewLastCountsTime = now;
-            }
-            else if (std::chrono::duration_cast<std::chrono::seconds>(now - s_ewLastCountsTime).count() >= 5)
-            {
-                s_ewLastCountsTime = now;
-                std::printf("[probe] ew counts calls=%llu bad=%llu idle=%llu\n",
-                            (unsigned long long)s_ewTotalCalls.load(std::memory_order_relaxed),
-                            (unsigned long long)s_ewBadCalls.load(std::memory_order_relaxed),
-                            (unsigned long long)s_ewIdleCalls.load(std::memory_order_relaxed));
-                std::fflush(stdout);
-            }
-        }
-    }
-
-    // PROBE-M4: VU0 microprogram tracer + end-of-run register scan (PS2X_VU0_PROG=1)
-    if (s_vu0Prog)
-    {
-        struct M4CallEntry
-        {
-            uint32_t pc = 0;
-            uint32_t calls = 0;
-            bool used = false;
-            bool seenMap = false;
-        };
-        struct M4BadEntry
-        {
-            uint32_t pc = 0;
-            uint32_t count = 0;
-            int regIdx = 0;
-            int lane = 0;
-            float val = 0.0f;
-            float first[4]{};
-        };
-        static std::mutex s_m4Mutex;
-        static M4CallEntry s_m4Calls[256]{};
-        static M4BadEntry s_m4Bad[256]{};
-        static uint32_t s_m4TotalCalls = 0;
-        static uint32_t s_m4TotalBad = 0;
-        static uint32_t s_m4BadEvtPrinted = 0;
-        static auto s_m4LastPrint = std::chrono::steady_clock::now();
-        static const auto s_m4Start = s_m4LastPrint;
-
-        auto fmtRegName = [](int regIdx, char *buf, size_t sz) {
-            if (regIdx < 32)
-                std::snprintf(buf, sz, "vf%d", regIdx);
-            else if (regIdx == 32)
-                std::snprintf(buf, sz, "acc");
-            else if (regIdx == 33)
-                std::snprintf(buf, sz, "I");
-            else if (regIdx == 34)
-                std::snprintf(buf, sz, "Q");
-            else
-                std::snprintf(buf, sz, "P");
-        };
-
-        std::lock_guard<std::mutex> m4Lock(s_m4Mutex);
-        ++s_m4TotalCalls;
-
-        const uint32_t callHash = ((startPC >> 3) * 2654435761u) & 255u;
-        for (uint32_t p = 0; p < 256u; ++p)
-        {
-            M4CallEntry &ce = s_m4Calls[(callHash + p) & 255u];
-            if (!ce.used || ce.pc == startPC)
-            {
-                if (!ce.used)
-                {
-                    ce.used = true;
-                    ce.pc = startPC;
-                    ce.calls = 0;
-                    ce.seenMap = false;
-                }
-                ++ce.calls;
-                if (!ce.seenMap)
-                {
-                    ce.seenMap = true;
-                    char sizeBuf[24];
-                    if (m4SizeEst >= 0)
-                        std::snprintf(sizeBuf, sizeof(sizeBuf), "%d", m4SizeEst);
-                    else
-                        std::snprintf(sizeBuf, sizeof(sizeBuf), "?");
-                    std::fprintf(stderr, "[vu0prog-map] pc=0x%04x engine=%s size_estimate=%s\n",
-                                 startPC, m4Engine, sizeBuf);
-                }
-                break;
-            }
-        }
-
-        if (ctx)
-        {
-            auto isBadLane = [](float v) { return !std::isfinite(v) || std::fabs(v) > 1.0e7f; };
-            bool foundBad = false;
-            int badReg = 0;
-            int badLane = 0;
-            float badVal = 0.0f;
-            alignas(16) float badVec[4]{};
-
-            for (int r = 0; r < 32 && !foundBad; ++r)
-            {
-                alignas(16) float v[4];
-                _mm_storeu_ps(v, ctx->vu0_vf[r]);
-                for (int l = 0; l < 4; ++l)
-                {
-                    if (isBadLane(v[l]))
-                    {
-                        foundBad = true;
-                        badReg = r;
-                        badLane = l;
-                        badVal = v[l];
-                        std::memcpy(badVec, v, sizeof(badVec));
-                        break;
-                    }
-                }
-            }
-            if (!foundBad)
-            {
-                alignas(16) float v[4];
-                _mm_storeu_ps(v, ctx->vu0_acc);
-                for (int l = 0; l < 4; ++l)
-                {
-                    if (isBadLane(v[l]))
-                    {
-                        foundBad = true;
-                        badReg = 32;
-                        badLane = l;
-                        badVal = v[l];
-                        std::memcpy(badVec, v, sizeof(badVec));
-                        break;
-                    }
-                }
-            }
-            if (!foundBad)
-            {
-                const float scalars[3] = {ctx->vu0_i, ctx->vu0_q, ctx->vu0_p};
-                for (int s = 0; s < 3; ++s)
-                {
-                    if (isBadLane(scalars[s]))
-                    {
-                        foundBad = true;
-                        badReg = 33 + s;
-                        badLane = 0;
-                        badVal = scalars[s];
-                        badVec[0] = scalars[s];
-                        badVec[1] = 0.0f;
-                        badVec[2] = 0.0f;
-                        badVec[3] = 0.0f;
-                        break;
-                    }
-                }
-            }
-
-            if (foundBad)
-            {
-                ++s_m4TotalBad;
-                for (uint32_t p = 0; p < 256u; ++p)
-                {
-                    M4BadEntry &be = s_m4Bad[(callHash + p) & 255u];
-                    if (be.count == 0u)
-                    {
-                        be.pc = startPC;
-                        be.count = 1u;
-                        be.regIdx = badReg;
-                        be.lane = badLane;
-                        be.val = badVal;
-                        std::memcpy(be.first, badVec, sizeof(be.first));
-                        break;
-                    }
-                    if (be.pc == startPC)
-                    {
-                        ++be.count;
-                        break;
-                    }
-                }
-
-                if (s_m4BadEvtPrinted < 100u)
-                {
-                    ++s_m4BadEvtPrinted;
-                    char regBuf[16];
-                    fmtRegName(badReg, regBuf, sizeof(regBuf));
-                    const uint64_t vbl = static_cast<uint64_t>(
-                        std::chrono::duration_cast<std::chrono::milliseconds>(
-                            std::chrono::steady_clock::now() - s_m4Start).count());
-                    std::fprintf(stderr, "[vu0prog-bad-evt] startPc=0x%04x reg=%s (%g,%g,%g,%g) vbl=%llu\n",
-                                 startPC, regBuf, badVec[0], badVec[1], badVec[2], badVec[3],
-                                 static_cast<unsigned long long>(vbl));
-                }
-            }
-        }
-
-        const auto now = std::chrono::steady_clock::now();
-        if (std::chrono::duration_cast<std::chrono::seconds>(now - s_m4LastPrint).count() >= 5)
-        {
-            s_m4LastPrint = now;
-
-            M4CallEntry topCalls[256];
-            uint32_t nCalls = 0;
-            for (const auto &ce : s_m4Calls)
-            {
-                if (ce.used && ce.calls > 0u)
-                    topCalls[nCalls++] = ce;
-            }
-            std::sort(topCalls, topCalls + nCalls,
-                      [](const M4CallEntry &a, const M4CallEntry &b) { return a.calls > b.calls; });
-
-            std::fprintf(stderr, "[vu0prog] n=%u top:", s_m4TotalCalls);
-            const uint32_t showCalls = nCalls < 8u ? nCalls : 8u;
-            for (uint32_t i = 0; i < showCalls; ++i)
-            {
-                std::fprintf(stderr, "%s pc=0x%04x calls=%u",
-                             (i == 0u) ? "" : " ;", topCalls[i].pc, topCalls[i].calls);
-            }
-            std::fprintf(stderr, "\n");
-
-            M4BadEntry topBad[256];
-            uint32_t nBad = 0;
-            for (const auto &be : s_m4Bad)
-            {
-                if (be.count > 0u)
-                    topBad[nBad++] = be;
-            }
-            std::sort(topBad, topBad + nBad,
-                      [](const M4BadEntry &a, const M4BadEntry &b) { return a.count > b.count; });
-
-            std::fprintf(stderr, "[vu0prog-bad] total=%u", s_m4TotalBad);
-            if (nBad > 0u)
-            {
-                std::fprintf(stderr, " top:");
-                const uint32_t showBad = nBad < 8u ? nBad : 8u;
-                for (uint32_t i = 0; i < showBad; ++i)
-                {
-                    char regBuf[16];
-                    fmtRegName(topBad[i].regIdx, regBuf, sizeof(regBuf));
-                    std::fprintf(stderr, "%s pc=0x%04x n=%u reg=%s lane=%d val=%g (vf=%g,%g,%g,%g)",
-                                 (i == 0u) ? "" : " ;",
-                                 topBad[i].pc, topBad[i].count, regBuf, topBad[i].lane, topBad[i].val,
-                                 topBad[i].first[0], topBad[i].first[1], topBad[i].first[2], topBad[i].first[3]);
-                }
-            }
-            std::fprintf(stderr, "\n");
-            std::fflush(stderr);
-
-            s_m4TotalCalls = 0;
-            for (auto &ce : s_m4Calls)
-                ce.calls = 0;
-            s_m4TotalBad = 0;
-            for (auto &be : s_m4Bad)
-                be = M4BadEntry{};
-        }
+        vu0ProgTracePost(ctx, startPC, m4Engine, m4SizeEst);
     }
 }
 
@@ -7216,13 +7782,13 @@ static inline bool sprFastAddr(uint32_t vaddr)
 uint8_t PS2Runtime::Load8(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 {
     if (g_profCounts) ++g_pcSlowLd[pcRegion(vaddr)]; // PROBE-IJ
-    acctFlushForIo(vaddr); // PERF-LM
-    if (sprFastAddr<uint8_t>(vaddr))
-    {
-        uint8_t v;
-        std::memcpy(&v, m_memory.getScratchpad() + (vaddr & 0x3FFFu), sizeof(v));
-        return v;
-    }
+    if (sprFastAddr<uint8_t>(vaddr)) // PERF-OPT4
+    { // PERF-OPT4
+        uint8_t v; // PERF-OPT4
+        std::memcpy(&v, m_memory.getScratchpad() + (vaddr & 0x3FFFu), sizeof(v)); // PERF-OPT4
+        return v; // PERF-OPT4
+    } // PERF-OPT4
+    acctFlushForIo(vaddr); // PERF-LM // PERF-OPT4
     try
     {
         return m_memory.read8(vaddr);
@@ -7237,13 +7803,13 @@ uint8_t PS2Runtime::Load8(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 uint16_t PS2Runtime::Load16(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 {
     if (g_profCounts) ++g_pcSlowLd[pcRegion(vaddr)]; // PROBE-IJ
-    acctFlushForIo(vaddr); // PERF-LM
-    if (sprFastAddr<uint16_t>(vaddr))
-    {
-        uint16_t v;
-        std::memcpy(&v, m_memory.getScratchpad() + (vaddr & 0x3FFFu), sizeof(v));
-        return v;
-    }
+    if (sprFastAddr<uint16_t>(vaddr)) // PERF-OPT4
+    { // PERF-OPT4
+        uint16_t v; // PERF-OPT4
+        std::memcpy(&v, m_memory.getScratchpad() + (vaddr & 0x3FFFu), sizeof(v)); // PERF-OPT4
+        return v; // PERF-OPT4
+    } // PERF-OPT4
+    acctFlushForIo(vaddr); // PERF-LM // PERF-OPT4
     try
     {
         return m_memory.read16(vaddr);
@@ -7257,79 +7823,108 @@ uint16_t PS2Runtime::Load16(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 
 uint32_t PS2Runtime::Load32(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 {
-    if (g_profCounts) ++g_pcSlowLd[pcRegion(vaddr)]; // PROBE-IJ
-    acctFlushForIo(vaddr); // PERF-LM
-    if (g_fnReplayActive) [[unlikely]] { uint32_t tv; if (fnReplayTimerRead(vaddr, tv)) return tv; } // PROBE-FR7
-    if (sprFastAddr<uint32_t>(vaddr))
+    (void)rdram;
+    if (sprFastAddr<uint32_t>(vaddr)) // PERF-OPT4
+    { // PERF-OPT4
+        uint32_t v; // PERF-OPT4
+        std::memcpy(&v, m_memory.getScratchpad() + (vaddr & 0x3FFFu), sizeof(v)); // PERF-OPT4
+        return v; // PERF-OPT4
+    } // PERF-OPT4
+    acctFlushForIo(vaddr); // PERF-LM // PERF-OPT4
+    struct Slow // PERF-OPT1
     {
-        uint32_t v;
-        std::memcpy(&v, m_memory.getScratchpad() + (vaddr & 0x3FFFu), sizeof(v));
-        return v;
-    }
-    try
-    {
-        return m_memory.read32(vaddr);
-    }
-    catch (const std::exception &)
-    {
-        SignalException(ctx, EXCEPTION_ADDRESS_ERROR_LOAD);
-        return 0;
-    }
+        __declspec(noinline) static uint32_t run(PS2Runtime *self, R5900Context *ctx, uint32_t vaddr)
+        {
+            if (g_profCounts) [[unlikely]] ++g_pcSlowLd[pcRegion(vaddr)]; // PROBE-IJ
+            if (g_fnReplayActive) [[unlikely]] { uint32_t tv; if (fnReplayTimerRead(vaddr, tv)) return tv; } // PROBE-FR7
+            try
+            {
+                return self->m_memory.read32(vaddr);
+            }
+            catch (const std::exception &)
+            {
+                self->SignalException(ctx, EXCEPTION_ADDRESS_ERROR_LOAD);
+                return 0;
+            }
+        }
+    };
+    return Slow::run(this, ctx, vaddr); // PERF-OPT1
 }
 
 uint64_t PS2Runtime::Load64(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 {
-    if (g_profCounts) ++g_pcSlowLd[pcRegion(vaddr)]; // PROBE-IJ
-    acctFlushForIo(vaddr); // PERF-LM
-    if (sprFastAddr<uint64_t>(vaddr))
+    (void)rdram;
+    if (sprFastAddr<uint64_t>(vaddr)) // PERF-OPT4
+    { // PERF-OPT4
+        uint64_t v; // PERF-OPT4
+        std::memcpy(&v, m_memory.getScratchpad() + (vaddr & 0x3FFFu), sizeof(v)); // PERF-OPT4
+        return v; // PERF-OPT4
+    } // PERF-OPT4
+    acctFlushForIo(vaddr); // PERF-LM // PERF-OPT4
+    struct Slow // PERF-OPT1
     {
-        uint64_t v;
-        std::memcpy(&v, m_memory.getScratchpad() + (vaddr & 0x3FFFu), sizeof(v));
-        return v;
-    }
-    try
-    {
-        return m_memory.read64(vaddr);
-    }
-    catch (const std::exception &)
-    {
-        SignalException(ctx, EXCEPTION_ADDRESS_ERROR_LOAD);
-        return 0;
-    }
+        __declspec(noinline) static uint64_t run(PS2Runtime *self, R5900Context *ctx, uint32_t vaddr)
+        {
+            if (g_profCounts) [[unlikely]] ++g_pcSlowLd[pcRegion(vaddr)]; // PROBE-IJ
+            try
+            {
+                return self->m_memory.read64(vaddr);
+            }
+            catch (const std::exception &)
+            {
+                self->SignalException(ctx, EXCEPTION_ADDRESS_ERROR_LOAD);
+                return 0;
+            }
+        }
+    };
+    return Slow::run(this, ctx, vaddr); // PERF-OPT1
 }
 
 __m128i PS2Runtime::Load128(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 {
-    if (g_profCounts) [[unlikely]] ++g_pcSlowLd[pcRegion(vaddr)]; // PROBE-IJ // PERF-EX3
-    acctFlushForIo(vaddr); // PERF-LM
-    if (vaddr & 15u) [[unlikely]] // PROBE-IZ: R5900 lq ignores the low 4 address bits // PERF-EX3
+    struct Slow // PERF-OPT1
     {
-        static std::atomic<int> s_n{0};
-        if (s_n.load(std::memory_order_relaxed) < 5 && s_n.fetch_add(1, std::memory_order_relaxed) < 5) // PERF-EX3
-            std::fprintf(stderr, "[probe] lq unaligned vaddr=0x%08X pc=0x%X ra=0x%llX\n", vaddr, ctx->pc, (unsigned long long)_mm_cvtsi128_si64(ctx->r[31]));
+        __declspec(noinline) static void logUnaligned(uint32_t vaddr, const R5900Context *ctx)
+        {
+            static std::atomic<int> s_n{0};
+            if (s_n.load(std::memory_order_relaxed) < 5 && s_n.fetch_add(1, std::memory_order_relaxed) < 5) // PERF-EX3
+                std::fprintf(stderr, "[probe] lq unaligned vaddr=0x%08X pc=0x%X ra=0x%llX\n", vaddr, ctx->pc, (unsigned long long)_mm_cvtsi128_si64(ctx->r[31]));
+        }
+
+        __declspec(noinline) static __m128i run(PS2Runtime *self, uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
+        {
+            if (g_profCounts) [[unlikely]] ++g_pcSlowLd[pcRegion(vaddr)]; // PROBE-IJ // PERF-EX3
+            {
+                static std::atomic<int> s_q{0}; // PROBE-JB: first slow-path 128-bit loads (non-fast addresses only)
+                if (s_q.load(std::memory_order_relaxed) < 12 && s_q.fetch_add(1, std::memory_order_relaxed) < 12) [[unlikely]] // PERF-EX3
+                    std::fprintf(stderr, "[probe] Load128 slow vaddr=0x%08X ctx=%p pc=0x%X this=%p\n", vaddr, (void *)ctx, ctx->pc, (void *)self);
+            }
+            try
+            {
+                return self->m_memory.read128(vaddr);
+            }
+            catch (const std::exception &ex)
+            {
+                std::fprintf(stderr, "[probe] Load128 throw vaddr=0x%08X ctx=%p rdram=%p pc=0x%X what=%s\n", vaddr, (void *)ctx, (void *)rdram, ctx->pc, ex.what()); // PROBE-IZ
+                self->SignalException(ctx, EXCEPTION_ADDRESS_ERROR_LOAD);
+                return _mm_setzero_si128();
+            }
+        }
+    };
+
+    if (vaddr & 15u) [[unlikely]] // PROBE-IZ: R5900 lq ignores the low 4 address bits // PERF-EX3 // PERF-OPT4
+    {
+        Slow::logUnaligned(vaddr, ctx); // PERF-OPT1
         vaddr &= ~15u;
     }
-    if (sprFastAddr<__m128i>(vaddr))
-    {
-        __m128i v;
-        std::memcpy(&v, m_memory.getScratchpad() + (vaddr & 0x3FFFu), sizeof(v));
-        return v;
-    }
-    {
-        static std::atomic<int> s_q{0}; // PROBE-JB: first slow-path 128-bit loads (non-fast addresses only)
-        if (s_q.load(std::memory_order_relaxed) < 12 && s_q.fetch_add(1, std::memory_order_relaxed) < 12) [[unlikely]] // PERF-EX3
-            std::fprintf(stderr, "[probe] Load128 slow vaddr=0x%08X ctx=%p pc=0x%X this=%p\n", vaddr, (void *)ctx, ctx->pc, (void *)this);
-    }
-    try
-    {
-        return m_memory.read128(vaddr);
-    }
-    catch (const std::exception &ex)
-    {
-        std::fprintf(stderr, "[probe] Load128 throw vaddr=0x%08X ctx=%p rdram=%p pc=0x%X what=%s\n", vaddr, (void *)ctx, (void *)rdram, ctx->pc, ex.what()); // PROBE-IZ
-        SignalException(ctx, EXCEPTION_ADDRESS_ERROR_LOAD);
-        return _mm_setzero_si128();
-    }
+    if (sprFastAddr<__m128i>(vaddr)) // PERF-OPT4
+    { // PERF-OPT4
+        __m128i v; // PERF-OPT4
+        std::memcpy(&v, m_memory.getScratchpad() + (vaddr & 0x3FFFu), sizeof(v)); // PERF-OPT4
+        return v; // PERF-OPT4
+    } // PERF-OPT4
+    acctFlushForIo(vaddr); // PERF-LM // PERF-OPT4
+    return Slow::run(this, rdram, ctx, vaddr); // PERF-OPT1
 }
 
 // PERF-JC: void-returning entry for clang-cl compiled guest code (MSVC/clang disagree on how a member function returns __m128i).
@@ -7338,160 +7933,164 @@ extern "C" void ps2x_Load128Out(PS2Runtime *rt, uint8_t *rdram, R5900Context *ct
     *out = rt->Load128(rdram, ctx, vaddr);
 }
 
+// PROBE-M3: VU0 result watchdog (PS2X_VU0_WATCH=1) // PERF-OPT4
+static const bool g_vu0Watch = []() { // PERF-OPT4
+    const char *e = std::getenv("PS2X_VU0_WATCH"); // PERF-OPT4
+    return e && e[0] == '1'; // PERF-OPT4
+}(); // PERF-OPT4
+
+static __declspec(noinline) void vu0FlagsWatchCold(R5900Context *ctx, __m128 res, int laneMask) // PERF-OPT4
+{ // PERF-OPT4
+    alignas(16) float v[4]; // PERF-OPT4
+    _mm_store_ps(v, res); // PERF-OPT4
+    bool bad = false; // PERF-OPT4
+    float maxAbs = 0.0f; // PERF-OPT4
+    for (int i = 0; i < 4; ++i) // PERF-OPT4
+    { // PERF-OPT4
+        if ((laneMask & (1 << i)) == 0) // PERF-OPT4
+            continue; // PERF-OPT4
+        const float af = std::fabs(v[i]); // PERF-OPT4
+        if (!std::isfinite(v[i]) || af > 1.0e7f) // PERF-OPT4
+        { // PERF-OPT4
+            bad = true; // PERF-OPT4
+            if (!(af <= maxAbs)) // PERF-OPT4
+                maxAbs = af; // PERF-OPT4
+        } // PERF-OPT4
+    } // PERF-OPT4
+
+    static std::atomic<uint32_t> s_watchTicks{0}; // PERF-OPT4
+    const bool checkTimer = bad || ((s_watchTicks.fetch_add(1, std::memory_order_relaxed) & 0x3FFFu) == 0u); // PERF-OPT4
+    if (checkTimer) // PERF-OPT4
+    { // PERF-OPT4
+        struct Vu0BadEntry // PERF-OPT4
+        { // PERF-OPT4
+            uint32_t pc; // PERF-OPT4
+            uint32_t count; // PERF-OPT4
+            float first[4]; // PERF-OPT4
+            float maxAbs; // PERF-OPT4
+        }; // PERF-OPT4
+        static std::mutex s_watchMutex; // PERF-OPT4
+        static Vu0BadEntry s_table[256]{}; // PERF-OPT4
+        static uint32_t s_totalBad = 0; // PERF-OPT4
+        static uint32_t s_printedEvents = 0; // PERF-OPT4
+        static uint32_t s_seenPcs[512]{}; // PERF-OPT4
+        static bool s_seenUsed[512]{}; // PERF-OPT4
+        static uint32_t s_newPrinted = 0; // PERF-OPT4
+        static auto s_lastSumTime = std::chrono::steady_clock::now(); // PERF-OPT4
+        static const auto s_watchStart = s_lastSumTime; // PERF-OPT4
+
+        std::lock_guard<std::mutex> lock(s_watchMutex); // PERF-OPT4
+        if (bad) // PERF-OPT4
+        { // PERF-OPT4
+            const uint32_t pc = ctx->pc; // PERF-OPT4
+            ++s_totalBad; // PERF-OPT4
+
+            const uint32_t startIdx = ((pc >> 2) * 2654435761u) & 255u; // PERF-OPT4
+            for (uint32_t probe = 0; probe < 256u; ++probe) // PERF-OPT4
+            { // PERF-OPT4
+                Vu0BadEntry &e = s_table[(startIdx + probe) & 255u]; // PERF-OPT4
+                if (e.count == 0) // PERF-OPT4
+                { // PERF-OPT4
+                    e.pc = pc; // PERF-OPT4
+                    e.count = 1; // PERF-OPT4
+                    e.first[0] = v[0]; // PERF-OPT4
+                    e.first[1] = v[1]; // PERF-OPT4
+                    e.first[2] = v[2]; // PERF-OPT4
+                    e.first[3] = v[3]; // PERF-OPT4
+                    e.maxAbs = maxAbs; // PERF-OPT4
+                    break; // PERF-OPT4
+                } // PERF-OPT4
+                if (e.pc == pc) // PERF-OPT4
+                { // PERF-OPT4
+                    ++e.count; // PERF-OPT4
+                    if (!(maxAbs <= e.maxAbs)) // PERF-OPT4
+                        e.maxAbs = maxAbs; // PERF-OPT4
+                    break; // PERF-OPT4
+                } // PERF-OPT4
+            } // PERF-OPT4
+
+            const uint64_t vbl = static_cast<uint64_t>( // PERF-OPT4
+                std::chrono::duration_cast<std::chrono::milliseconds>( // PERF-OPT4
+                    std::chrono::steady_clock::now() - s_watchStart).count()); // PERF-OPT4
+            if (s_printedEvents < 100u) // PERF-OPT4
+            { // PERF-OPT4
+                ++s_printedEvents; // PERF-OPT4
+                std::fprintf(stderr, "[vu0bad] pc=0x%08x res=(%g,%g,%g,%g) mask=%d vbl=%llu\n", // PERF-OPT4
+                             pc, v[0], v[1], v[2], v[3], laneMask, static_cast<unsigned long long>(vbl)); // PERF-OPT4
+            } // PERF-OPT4
+
+            if (s_newPrinted < 200u) // PERF-OPT4
+            { // PERF-OPT4
+                const uint32_t seenStart = ((pc >> 2) * 2654435761u) & 511u; // PERF-OPT4
+                bool isNew = false; // PERF-OPT4
+                for (uint32_t probe = 0; probe < 512u; ++probe) // PERF-OPT4
+                { // PERF-OPT4
+                    const uint32_t slot = (seenStart + probe) & 511u; // PERF-OPT4
+                    if (!s_seenUsed[slot]) // PERF-OPT4
+                    { // PERF-OPT4
+                        s_seenUsed[slot] = true; // PERF-OPT4
+                        s_seenPcs[slot] = pc; // PERF-OPT4
+                        isNew = true; // PERF-OPT4
+                        break; // PERF-OPT4
+                    } // PERF-OPT4
+                    if (s_seenPcs[slot] == pc) // PERF-OPT4
+                        break; // PERF-OPT4
+                } // PERF-OPT4
+                if (isNew) // PERF-OPT4
+                { // PERF-OPT4
+                    ++s_newPrinted; // PERF-OPT4
+                    std::fprintf(stderr, "[vu0bad-new] pc=0x%08x res=(%g,%g,%g,%g) mask=%d vbl=%llu\n", // PERF-OPT4
+                                 pc, v[0], v[1], v[2], v[3], laneMask, static_cast<unsigned long long>(vbl)); // PERF-OPT4
+                } // PERF-OPT4
+            } // PERF-OPT4
+        } // PERF-OPT4
+
+        const auto nowTp = std::chrono::steady_clock::now(); // PERF-OPT4
+        if (nowTp - s_lastSumTime >= std::chrono::seconds(5)) // PERF-OPT4
+        { // PERF-OPT4
+            s_lastSumTime = nowTp; // PERF-OPT4
+            if (s_totalBad > 0) // PERF-OPT4
+            { // PERF-OPT4
+                Vu0BadEntry entries[256]; // PERF-OPT4
+                uint32_t nEntries = 0; // PERF-OPT4
+                for (const Vu0BadEntry &e : s_table) // PERF-OPT4
+                { // PERF-OPT4
+                    if (e.count > 0) // PERF-OPT4
+                        entries[nEntries++] = e; // PERF-OPT4
+                } // PERF-OPT4
+                std::sort(entries, entries + nEntries, [](const Vu0BadEntry &a, const Vu0BadEntry &b) { // PERF-OPT4
+                    return a.count > b.count; // PERF-OPT4
+                }); // PERF-OPT4
+                const uint32_t topN = std::min(nEntries, 8u); // PERF-OPT4
+                std::fprintf(stderr, "[vu0bad-sum] top pcs:"); // PERF-OPT4
+                for (uint32_t i = 0; i < topN; ++i) // PERF-OPT4
+                { // PERF-OPT4
+                    const Vu0BadEntry &e = entries[i]; // PERF-OPT4
+                    std::fprintf(stderr, "%s pc=0x%08x n=%u first=(%g,%g,%g,%g) max=%g", // PERF-OPT4
+                                 (i == 0 ? "" : " ;"), e.pc, e.count, // PERF-OPT4
+                                 e.first[0], e.first[1], e.first[2], e.first[3], e.maxAbs); // PERF-OPT4
+                } // PERF-OPT4
+                std::fprintf(stderr, "\n"); // PERF-OPT4
+            } // PERF-OPT4
+            std::fprintf(stderr, "[vu0bad-sum] total=%u\n", s_totalBad); // PERF-OPT4
+            std::memset(s_table, 0, sizeof(s_table)); // PERF-OPT4
+            s_totalBad = 0; // PERF-OPT4
+        } // PERF-OPT4
+    } // PERF-OPT4
+} // PERF-OPT4
+
 // C311: VU0 macro-mode FMAC ops must update MAC/Status (generated code calls this after each flag-producing op, mask = written lanes x=1 y=2 z=4 w=8)
 extern "C" void ps2x_vu0_flags(R5900Context *ctx, __m128 res, int laneMask)
 {
     const int sg = _mm_movemask_ps(res) & laneMask;
     const int zr = _mm_movemask_ps(_mm_cmpeq_ps(res, _mm_setzero_ps())) & laneMask;
-    auto rv = [](int m) { return ((m & 1) << 3) | ((m & 2) << 1) | ((m & 4) >> 1) | ((m & 8) >> 3); };
-    ctx->vu0_mac_flags = (static_cast<uint32_t>(rv(sg)) << 4) | static_cast<uint32_t>(rv(zr));
+    static constexpr uint8_t kRv[16] = {0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15}; // PERF-OPT4
+    ctx->vu0_mac_flags = (static_cast<uint32_t>(kRv[sg]) << 4) | static_cast<uint32_t>(kRv[zr]); // PERF-OPT4
     const uint32_t now = (zr ? 1u : 0u) | (sg ? 2u : 0u); // Z, S (U/O not modelled)
     ctx->vu0_status = static_cast<uint16_t>((ctx->vu0_status & ~0xFu) | now | (now << 6) | (ctx->vu0_status & 0xFC0u));
 
-    // PROBE-M3: VU0 result watchdog (PS2X_VU0_WATCH=1)
-    static const bool s_vu0Watch = []() {
-        const char *e = std::getenv("PS2X_VU0_WATCH");
-        return e && e[0] == '1';
-    }();
-    if (s_vu0Watch)
-    {
-        alignas(16) float v[4];
-        _mm_store_ps(v, res);
-        bool bad = false;
-        float maxAbs = 0.0f;
-        for (int i = 0; i < 4; ++i)
-        {
-            if ((laneMask & (1 << i)) == 0)
-                continue;
-            const float af = std::fabs(v[i]);
-            if (!std::isfinite(v[i]) || af > 1.0e7f)
-            {
-                bad = true;
-                if (!(af <= maxAbs))
-                    maxAbs = af;
-            }
-        }
-
-        static std::atomic<uint32_t> s_watchTicks{0};
-        const bool checkTimer = bad || ((s_watchTicks.fetch_add(1, std::memory_order_relaxed) & 0x3FFFu) == 0u);
-        if (checkTimer)
-        {
-            struct Vu0BadEntry
-            {
-                uint32_t pc;
-                uint32_t count;
-                float first[4];
-                float maxAbs;
-            };
-            static std::mutex s_watchMutex;
-            static Vu0BadEntry s_table[256]{};
-            static uint32_t s_totalBad = 0;
-            static uint32_t s_printedEvents = 0;
-            static uint32_t s_seenPcs[512]{};
-            static bool s_seenUsed[512]{};
-            static uint32_t s_newPrinted = 0;
-            static auto s_lastSumTime = std::chrono::steady_clock::now();
-            static const auto s_watchStart = s_lastSumTime;
-
-            std::lock_guard<std::mutex> lock(s_watchMutex);
-            if (bad)
-            {
-                const uint32_t pc = ctx->pc;
-                ++s_totalBad;
-
-                const uint32_t startIdx = ((pc >> 2) * 2654435761u) & 255u;
-                for (uint32_t probe = 0; probe < 256u; ++probe)
-                {
-                    Vu0BadEntry &e = s_table[(startIdx + probe) & 255u];
-                    if (e.count == 0)
-                    {
-                        e.pc = pc;
-                        e.count = 1;
-                        e.first[0] = v[0];
-                        e.first[1] = v[1];
-                        e.first[2] = v[2];
-                        e.first[3] = v[3];
-                        e.maxAbs = maxAbs;
-                        break;
-                    }
-                    if (e.pc == pc)
-                    {
-                        ++e.count;
-                        if (!(maxAbs <= e.maxAbs))
-                            e.maxAbs = maxAbs;
-                        break;
-                    }
-                }
-
-                const uint64_t vbl = static_cast<uint64_t>(
-                    std::chrono::duration_cast<std::chrono::milliseconds>(
-                        std::chrono::steady_clock::now() - s_watchStart).count());
-                if (s_printedEvents < 100u)
-                {
-                    ++s_printedEvents;
-                    std::fprintf(stderr, "[vu0bad] pc=0x%08x res=(%g,%g,%g,%g) mask=%d vbl=%llu\n",
-                                 pc, v[0], v[1], v[2], v[3], laneMask, static_cast<unsigned long long>(vbl));
-                }
-
-                if (s_newPrinted < 200u)
-                {
-                    const uint32_t seenStart = ((pc >> 2) * 2654435761u) & 511u;
-                    bool isNew = false;
-                    for (uint32_t probe = 0; probe < 512u; ++probe)
-                    {
-                        const uint32_t slot = (seenStart + probe) & 511u;
-                        if (!s_seenUsed[slot])
-                        {
-                            s_seenUsed[slot] = true;
-                            s_seenPcs[slot] = pc;
-                            isNew = true;
-                            break;
-                        }
-                        if (s_seenPcs[slot] == pc)
-                            break;
-                    }
-                    if (isNew)
-                    {
-                        ++s_newPrinted;
-                        std::fprintf(stderr, "[vu0bad-new] pc=0x%08x res=(%g,%g,%g,%g) mask=%d vbl=%llu\n",
-                                     pc, v[0], v[1], v[2], v[3], laneMask, static_cast<unsigned long long>(vbl));
-                    }
-                }
-            }
-
-            const auto nowTp = std::chrono::steady_clock::now();
-            if (nowTp - s_lastSumTime >= std::chrono::seconds(5))
-            {
-                s_lastSumTime = nowTp;
-                if (s_totalBad > 0)
-                {
-                    Vu0BadEntry entries[256];
-                    uint32_t nEntries = 0;
-                    for (const Vu0BadEntry &e : s_table)
-                    {
-                        if (e.count > 0)
-                            entries[nEntries++] = e;
-                    }
-                    std::sort(entries, entries + nEntries, [](const Vu0BadEntry &a, const Vu0BadEntry &b) {
-                        return a.count > b.count;
-                    });
-                    const uint32_t topN = std::min(nEntries, 8u);
-                    std::fprintf(stderr, "[vu0bad-sum] top pcs:");
-                    for (uint32_t i = 0; i < topN; ++i)
-                    {
-                        const Vu0BadEntry &e = entries[i];
-                        std::fprintf(stderr, "%s pc=0x%08x n=%u first=(%g,%g,%g,%g) max=%g",
-                                     (i == 0 ? "" : " ;"), e.pc, e.count,
-                                     e.first[0], e.first[1], e.first[2], e.first[3], e.maxAbs);
-                    }
-                    std::fprintf(stderr, "\n");
-                }
-                std::fprintf(stderr, "[vu0bad-sum] total=%u\n", s_totalBad);
-                std::memset(s_table, 0, sizeof(s_table));
-                s_totalBad = 0;
-            }
-        }
-    }
+    if (g_vu0Watch) [[unlikely]] // PERF-OPT4
+        vu0FlagsWatchCold(ctx, res, laneMask); // PERF-OPT4
 }
 
 // C317: VU0 macro-mode Q operations with hardware semantics (PCSX2 _vuDIV/_vuSQRT/_vuRSQRT):
@@ -7615,12 +8214,12 @@ extern "C" float ps2x_vu0_rnext(R5900Context *ctx)
 void PS2Runtime::Store8(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint8_t value)
 {
     if (g_profCounts) ++g_pcSlowSt[pcRegion(vaddr)]; // PROBE-IJ
-    acctFlushForIo(vaddr); // PERF-LM
-    if (sprFastAddr<uint8_t>(vaddr))
-    {
-        std::memcpy(m_memory.getScratchpad() + (vaddr & 0x3FFFu), &value, sizeof(value));
-        return;
-    }
+    if (sprFastAddr<uint8_t>(vaddr)) // PERF-OPT4
+    { // PERF-OPT4
+        std::memcpy(m_memory.getScratchpad() + (vaddr & 0x3FFFu), &value, sizeof(value)); // PERF-OPT4
+        return; // PERF-OPT4
+    } // PERF-OPT4
+    acctFlushForIo(vaddr); // PERF-LM // PERF-OPT4
     ps2TraceGuestWrite(rdram, vaddr, 1u, value, 0u, "WRITE8", ctx);
     try
     {
@@ -7635,12 +8234,12 @@ void PS2Runtime::Store8(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint8
 void PS2Runtime::Store16(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint16_t value)
 {
     if (g_profCounts) ++g_pcSlowSt[pcRegion(vaddr)]; // PROBE-IJ
-    acctFlushForIo(vaddr); // PERF-LM
-    if (sprFastAddr<uint16_t>(vaddr))
-    {
-        std::memcpy(m_memory.getScratchpad() + (vaddr & 0x3FFFu), &value, sizeof(value));
-        return;
-    }
+    if (sprFastAddr<uint16_t>(vaddr)) // PERF-OPT4
+    { // PERF-OPT4
+        std::memcpy(m_memory.getScratchpad() + (vaddr & 0x3FFFu), &value, sizeof(value)); // PERF-OPT4
+        return; // PERF-OPT4
+    } // PERF-OPT4
+    acctFlushForIo(vaddr); // PERF-LM // PERF-OPT4
     ps2TraceGuestWrite(rdram, vaddr, 2u, value, 0u, "WRITE16", ctx);
     try
     {
@@ -7654,68 +8253,89 @@ void PS2Runtime::Store16(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint
 
 void PS2Runtime::Store32(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint32_t value)
 {
-    if (g_fnReplayActive) [[unlikely]] { const uint32_t pa = vaddr & 0x1FFFFFFFu; if (pa == 0x10001000u || pa == 0x10001010u || pa == 0x10001020u) return; } // PROBE-FR7
-    if (g_profCounts) ++g_pcSlowSt[pcRegion(vaddr)]; // PROBE-IJ
-    acctFlushForIo(vaddr); // PERF-LM
-    if (sprFastAddr<uint32_t>(vaddr))
+    if (sprFastAddr<uint32_t>(vaddr)) // PERF-OPT4
+    { // PERF-OPT4
+        std::memcpy(m_memory.getScratchpad() + (vaddr & 0x3FFFu), &value, sizeof(value)); // PERF-OPT4
+        return; // PERF-OPT4
+    } // PERF-OPT4
+    acctFlushForIo(vaddr); // PERF-LM // PERF-OPT4
+    struct Slow // PERF-OPT1
     {
-        std::memcpy(m_memory.getScratchpad() + (vaddr & 0x3FFFu), &value, sizeof(value));
-        return;
-    }
-    ps2TraceGuestWrite(rdram, vaddr, 4u, value, 0u, "WRITE32", ctx);
-    try
-    {
-        m_memory.write32(vaddr, value);
-        drainCompletedDmacHandlers(rdram);
-    }
-    catch (const std::exception &)
-    {
-        { static int s_bad = 0; if (s_bad < 6) { ++s_bad; ps2xSafeLog("[store32-fail] vaddr=0x%08x value=0x%08x pc=0x%08x ra=0x%08x sp=0x%08x a0=0x%08x s0=0x%08x\n", vaddr, value, ctx->pc, getRegU32(ctx, 31), getRegU32(ctx, 29), getRegU32(ctx, 4), getRegU32(ctx, 16)); } } // PROBE-KY
-        SignalException(ctx, EXCEPTION_ADDRESS_ERROR_STORE);
-    }
+        __declspec(noinline) static void run(PS2Runtime *self, uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint32_t value)
+        {
+            if (g_fnReplayActive) [[unlikely]] { const uint32_t pa = vaddr & 0x1FFFFFFFu; if (pa == 0x10001000u || pa == 0x10001010u || pa == 0x10001020u) return; } // PROBE-FR7
+            if (g_profCounts) [[unlikely]] ++g_pcSlowSt[pcRegion(vaddr)]; // PROBE-IJ
+            ps2TraceGuestWrite(rdram, vaddr, 4u, value, 0u, "WRITE32", ctx);
+            try
+            {
+                self->m_memory.write32(vaddr, value);
+                self->drainCompletedDmacHandlers(rdram);
+            }
+            catch (const std::exception &)
+            {
+                { static int s_bad = 0; if (s_bad < 6) { ++s_bad; ps2xSafeLog("[store32-fail] vaddr=0x%08x value=0x%08x pc=0x%08x ra=0x%08x sp=0x%08x a0=0x%08x s0=0x%08x\n", vaddr, value, ctx->pc, getRegU32(ctx, 31), getRegU32(ctx, 29), getRegU32(ctx, 4), getRegU32(ctx, 16)); } } // PROBE-KY
+                self->SignalException(ctx, EXCEPTION_ADDRESS_ERROR_STORE);
+            }
+        }
+    };
+    Slow::run(this, rdram, ctx, vaddr, value); // PERF-OPT1
 }
 
 void PS2Runtime::Store64(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint64_t value)
 {
-    if (g_profCounts) ++g_pcSlowSt[pcRegion(vaddr)]; // PROBE-IJ
-    acctFlushForIo(vaddr); // PERF-LM
-    if (sprFastAddr<uint64_t>(vaddr))
+    if (sprFastAddr<uint64_t>(vaddr)) // PERF-OPT4
+    { // PERF-OPT4
+        std::memcpy(m_memory.getScratchpad() + (vaddr & 0x3FFFu), &value, sizeof(value)); // PERF-OPT4
+        return; // PERF-OPT4
+    } // PERF-OPT4
+    acctFlushForIo(vaddr); // PERF-LM // PERF-OPT4
+    struct Slow // PERF-OPT1
     {
-        std::memcpy(m_memory.getScratchpad() + (vaddr & 0x3FFFu), &value, sizeof(value));
-        return;
-    }
-    ps2TraceGuestWrite(rdram, vaddr, 8u, value, 0u, "WRITE64", ctx);
-    try
-    {
-        m_memory.write64(vaddr, value);
-    }
-    catch (const std::exception &)
-    {
-        SignalException(ctx, EXCEPTION_ADDRESS_ERROR_STORE);
-    }
+        __declspec(noinline) static void run(PS2Runtime *self, uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint64_t value)
+        {
+            if (g_profCounts) [[unlikely]] ++g_pcSlowSt[pcRegion(vaddr)]; // PROBE-IJ
+            ps2TraceGuestWrite(rdram, vaddr, 8u, value, 0u, "WRITE64", ctx);
+            try
+            {
+                self->m_memory.write64(vaddr, value);
+            }
+            catch (const std::exception &)
+            {
+                self->SignalException(ctx, EXCEPTION_ADDRESS_ERROR_STORE);
+            }
+        }
+    };
+    Slow::run(this, rdram, ctx, vaddr, value); // PERF-OPT1
 }
 
 void PS2Runtime::Store128(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, __m128i value)
 {
     vaddr &= ~15u; // PROBE-IZ: R5900 sq ignores the low 4 address bits
-    if (g_profCounts) ++g_pcSlowSt[pcRegion(vaddr)]; // PROBE-IJ
-    acctFlushForIo(vaddr); // PERF-LM
-    if (sprFastAddr<__m128i>(vaddr))
+    if (sprFastAddr<__m128i>(vaddr)) // PERF-OPT4
+    { // PERF-OPT4
+        std::memcpy(m_memory.getScratchpad() + (vaddr & 0x3FFFu), &value, sizeof(value)); // PERF-OPT4
+        return; // PERF-OPT4
+    } // PERF-OPT4
+    acctFlushForIo(vaddr); // PERF-LM // PERF-OPT4
+    struct Slow // PERF-OPT1
     {
-        std::memcpy(m_memory.getScratchpad() + (vaddr & 0x3FFFu), &value, sizeof(value));
-        return;
-    }
-    alignas(16) uint64_t _parts[2];
-    _mm_storeu_si128(reinterpret_cast<__m128i *>(_parts), value);
-    ps2TraceGuestWrite(rdram, vaddr, 16u, _parts[0], _parts[1], "WRITE128", ctx);
-    try
-    {
-        m_memory.write128(vaddr, value);
-    }
-    catch (const std::exception &)
-    {
-        SignalException(ctx, EXCEPTION_ADDRESS_ERROR_STORE);
-    }
+        __declspec(noinline) static void run(PS2Runtime *self, uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, __m128i value)
+        {
+            if (g_profCounts) [[unlikely]] ++g_pcSlowSt[pcRegion(vaddr)]; // PROBE-IJ
+            alignas(16) uint64_t _parts[2];
+            _mm_storeu_si128(reinterpret_cast<__m128i *>(_parts), value);
+            ps2TraceGuestWrite(rdram, vaddr, 16u, _parts[0], _parts[1], "WRITE128", ctx);
+            try
+            {
+                self->m_memory.write128(vaddr, value);
+            }
+            catch (const std::exception &)
+            {
+                self->SignalException(ctx, EXCEPTION_ADDRESS_ERROR_STORE);
+            }
+        }
+    };
+    Slow::run(this, rdram, ctx, vaddr, value); // PERF-OPT1
 }
 
 void PS2Runtime::kickGifDmaChainFromMMIO(uint8_t *rdram,
@@ -7784,27 +8404,40 @@ void PS2Runtime::postEeEvent(EeEvent event)
 thread_local bool g_ps2xSuppressCheckpoint = false; // DECOMP-CM
 thread_local uint64_t g_ps2xCheckpointYields = 0;   // DECOMP-CT
 
-bool PS2Runtime::eeCheckpointDue(uint32_t cycles) noexcept
+__declspec(noinline) static bool eeCheckpointDueSlow(bool due) noexcept // PERF-OPT1
 {
-    if (g_fnReplayActive) [[unlikely]] // PROBE-FR1d
-    {
-        return false;
-    }
-    if (g_ps2xSuppressCheckpoint) [[unlikely]] // DECOMP-CM // PERF-EX3
-    {
-        return false;
-    }
-    const bool due = m_eeScheduler ? m_eeScheduler->checkpointDue(cycles) : false;
-    if (due) [[unlikely]] // PERF-EX3
+    if (due)
     {
         ++g_ps2xCheckpointYields; // DECOMP-CT
     }
-    if (g_profCounts) [[unlikely]] // PROBE-IJ // PERF-EX3
+    if (g_profCounts) // PROBE-IJ
     {
         ++g_pcCkpt;
         g_pcCkptTrue += due ? 1u : 0u;
     }
     return due;
+}
+
+bool PS2Runtime::eeCheckpointDueFull(uint32_t cycles) noexcept // BIG1
+{
+    if (g_fnReplayActive || g_ps2xSuppressCheckpoint) [[unlikely]] // PROBE-FR1d // DECOMP-CM // PERF-OPT1
+    {
+        g_ckptArmed = (g_ckptArmed - g_ckptLeft) - static_cast<int32_t>(cycles); // BIG1
+        g_ckptLeft = 0;
+        return false;
+    }
+    if (!m_eeScheduler) [[unlikely]]
+    {
+        g_ckptArmed = 0;
+        g_ckptLeft = 0;
+        return g_profCounts ? eeCheckpointDueSlow(false) : false;
+    }
+    const bool due = m_eeScheduler->checkpointDue(cycles);
+    if (due || g_profCounts) [[unlikely]] // PERF-OPT1
+    {
+        return eeCheckpointDueSlow(due);
+    }
+    return false;
 }
 
 [[noreturn]] void PS2Runtime::eeWaitVSyncTicks(uint32_t ticks, uint32_t resumePc)
@@ -8898,6 +9531,14 @@ void PS2Runtime::run()
         if (g_an1) ps2xAn1DumpAll(); // PROBE-AN1c
         std::quick_exit(0);
     } // PROBE-FR1
+    if (const char *abDir = std::getenv("PS2X_LEANAB"); abDir && abDir[0] != '\0') // DEV-TP1
+    {
+        extern void ps2xLeanAbRun(PS2Runtime &);
+        ps2xLeanAbRun(*this);
+        if (g_an1) ps2xAn1DumpAll();
+        std::quick_exit(0);
+    } // DEV-TP1
+    extern void ps2xLeanInstall(PS2Runtime &); ps2xLeanInstall(*this); // DEV-LEAN3
     m_stopRequested.store(false, std::memory_order_relaxed);
     ps2xDiscordStart(); // FEAT-DRP
     ps2_stubs::resetSifState();
@@ -10304,6 +10945,7 @@ void PS2Runtime::run()
                 }
                 else // RDG3
                 {
+                    ps2xRdTexTickClassicFrame(); // FIX-MEM1b
                     uint32_t prevTex = 0u; // FXC1
                     int prevW = 0, prevH = 0; // FXC1
                     uint32_t fxW = 0u, fxH = 0u, fxStride = 0u; // FXC1

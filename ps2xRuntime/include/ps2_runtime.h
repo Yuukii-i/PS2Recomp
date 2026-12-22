@@ -36,6 +36,17 @@
 #include "runtime/ps2_vfs.h"
 #include "ps2x/iop/iop_types.h"
 
+#ifndef PS2_NOINLINE // BIG1
+#if defined(_MSC_VER)
+#define PS2_NOINLINE __declspec(noinline)
+#else
+#define PS2_NOINLINE __attribute__((noinline))
+#endif
+#endif
+
+extern constinit thread_local int32_t g_ckptLeft; // BIG1
+extern constinit thread_local int32_t g_ckptArmed; // BIG1
+
 namespace ps2x::iop
 {
     class IopSubsystem;
@@ -454,7 +465,16 @@ public:
     EeScheduler &eeScheduler();
     const EeScheduler &eeScheduler() const;
     void postEeEvent(EeEvent event);
-    bool eeCheckpointDue(uint32_t cycles = 32u) noexcept;
+    bool eeCheckpointDue(uint32_t cycles = 32u) noexcept // BIG1
+    {
+        g_ckptLeft -= static_cast<int32_t>(cycles);
+        if (g_ckptLeft > 0) [[likely]]
+        {
+            return false;
+        }
+        return eeCheckpointDueFull(cycles);
+    }
+    PS2_NOINLINE bool eeCheckpointDueFull(uint32_t cycles) noexcept; // BIG1
     [[noreturn]] void eeWaitVSyncTicks(uint32_t ticks, uint32_t resumePc);
 
     struct EeExitHandlerRegistration

@@ -13,6 +13,7 @@
 
 #include <thread>
 #include <atomic>
+#include <mutex> // PROBE-STALL2
 #include <unordered_map>
 #include <vector>
 #include <string>
@@ -22,6 +23,13 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+
+static const std::chrono::steady_clock::time_point s_probeOrigin = std::chrono::steady_clock::now(); // PROBE-STALL2
+
+extern "C" double ps2xProbeNowMs() // PROBE-STALL2
+{
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - s_probeOrigin).count(); // PROBE-STALL2
+}
 
 extern std::atomic<uint32_t> g_movieGetPictureCount;
 
@@ -661,10 +669,20 @@ namespace probe_ae {
 
     // PROBE-EP: fast EE-only sampling profiler (PS2X_PROF_EE=1)
     struct EeSample {
+        double timeMs; // PROBE-STALL2
         uint8_t count;
         DWORD64 addr[20];
         DWORD64 fnStart[20];
     };
+
+    struct StallMark { // PROBE-STALL2
+        double endMs = 0.0; // PROBE-STALL2
+        double gapMs = 0.0; // PROBE-STALL2
+        bool pending = false; // PROBE-STALL2
+    }; // PROBE-STALL2
+    static std::mutex s_stallRingMtx; // PROBE-STALL2
+    static StallMark s_stallRing[16]; // PROBE-STALL2
+    static size_t s_stallRingWrite = 0u; // PROBE-STALL2
 
     static bool eeUnwindFrames(CONTEXT &ctx, EeSample &out) {
         __try {
@@ -711,11 +729,11 @@ namespace probe_ae {
                rawSym.find("_Cnd_timedwait") != std::string::npos;
     }
 
-    static void eeLogList(uint32_t tSec, const char *tag,
-                          const std::unordered_map<std::string, uint64_t> &counts,
-                          size_t topN) {
+    static void eeLogListPrefix(const char *prefix, const char *tag, // PROBE-STALL2
+                                const std::unordered_map<std::string, uint64_t> &counts,
+                                size_t topN) {
         if (counts.empty()) {
-            bhLog("[eeprof] t=%u %s: none\n", tSec, tag);
+            bhLog("%s %s: none\n", prefix, tag); // PROBE-STALL2
             return;
         }
 
@@ -742,7 +760,7 @@ namespace probe_ae {
             if (!splitUsed && (pos - lineStart) > 0 && (pos - lineStart) + ulen > 3600) {
                 if (pos > lineStart && buf[pos - 1] == ' ') buf[pos - 1] = '\0';
                 else buf[pos] = '\0';
-                bhLog("[eeprof] t=%u %s: %s\n", tSec, tag, buf + lineStart);
+                bhLog("%s %s: %s\n", prefix, tag, buf + lineStart); // PROBE-STALL2
                 lineStart = pos;
                 splitUsed = true;
             } else if (splitUsed && (pos - lineStart) + ulen > 3600) {
@@ -756,8 +774,16 @@ namespace probe_ae {
         if (pos > lineStart) {
             if (buf[pos - 1] == ' ') buf[pos - 1] = '\0';
             else buf[pos] = '\0';
-            bhLog("[eeprof] t=%u %s: %s\n", tSec, tag, buf + lineStart);
+            bhLog("%s %s: %s\n", prefix, tag, buf + lineStart); // PROBE-STALL2
         }
+    }
+
+    static void eeLogList(uint32_t tSec, const char *tag, // PROBE-STALL2
+                          const std::unordered_map<std::string, uint64_t> &counts,
+                          size_t topN) {
+        char prefix[32]; // PROBE-STALL2
+        snprintf(prefix, sizeof(prefix), "[eeprof] t=%u", tSec); // PROBE-STALL2
+        eeLogListPrefix(prefix, tag, counts, topN); // PROBE-STALL2
     }
 
     static void eeSamplerWorker() {
@@ -849,12 +875,77 @@ namespace probe_ae {
 
         std::vector<EeSample> samples;
         samples.reserve(12000);
+        size_t dumpStartIdx = 0u; // PROBE-STALL2
 
         DWORD cachedTid = 0;
         HANDLE hEeThread = nullptr;
 
         auto startTime = std::chrono::steady_clock::now();
         auto lastDump = startTime;
+
+        auto accumSample = [&](const EeSample &s, // PROBE-STALL2
+                               uint64_t &idleCount,
+                               std::unordered_map<std::string, uint64_t> &leafCounts,
+                               std::unordered_map<std::string, uint64_t> &ownerCounts,
+                               std::unordered_map<std::string, uint64_t> *pairCounts,
+                               std::unordered_map<std::string, uint64_t> &waitCounts,
+                               std::unordered_map<std::string, uint64_t> *chainCounts) {
+            if (s.count == 0) return;
+
+            const std::string &leafRaw = resolveSymByFn(s.addr[0], s.fnStart[0]);
+            const bool idleLeaf = eeIsIdleLeaf(leafRaw);
+            if (idleLeaf) {
+                idleCount++;
+                std::string chain;
+                int got = 0;
+                for (uint8_t f = 0; f < s.count && got < 4; ++f) {
+                    if (isSysFrame(s.addr[f], s.fnStart[f])) continue;
+                    const std::string &sym = (f == 0) ? leafRaw : resolveSymByFn(s.addr[f], s.fnStart[f]);
+                    if (got) chain += "<";
+                    chain += shortenSymbolName(sym);
+                    got++;
+                }
+                if (chain.empty()) chain = "(none)";
+                waitCounts[chain]++;
+            }
+            if (chainCounts && !chainSubs.empty()) {
+                bool hit = false;
+                for (const auto &sub : chainSubs) {
+                    if (leafRaw.find(sub) != std::string::npos) { hit = true; break; }
+                }
+                if (hit) {
+                    std::string chain;
+                    int got = 0;
+                    for (uint8_t f = 0; f < s.count && got < 6; ++f) {
+                        if (f != 0 && isSysFrame(s.addr[f], s.fnStart[f])) continue;
+                        const std::string &sym = (f == 0) ? leafRaw : resolveSymByFn(s.addr[f], s.fnStart[f]);
+                        if (got) chain += "<";
+                        chain += shortenSymbolName(sym);
+                        got++;
+                    }
+                    (*chainCounts)[chain]++;
+                }
+            }
+            std::string leafShort = shortenSymbolName(leafRaw);
+            leafCounts[leafShort]++;
+
+            std::string ownerRaw;
+            for (uint8_t f = 0; f < s.count; ++f) {
+                const std::string &sym = (f == 0) ? leafRaw : resolveSymByFn(s.addr[f], s.fnStart[f]);
+                if (sym.rfind("sub_", 0) == 0) {
+                    ownerRaw = sym;
+                    break;
+                }
+            }
+
+            if (!ownerRaw.empty()) {
+                std::string ownerShort = shortenSymbolName(ownerRaw);
+                ownerCounts[ownerShort]++;
+                if (pairCounts && leafRaw.rfind("sub_", 0) != 0) {
+                    (*pairCounts)[ownerShort + ">" + leafShort]++;
+                }
+            }
+        }; // PROBE-STALL2
 
         while (true) {
             DWORD mainTid = s_cgMainGuestThreadId.load(std::memory_order_relaxed);
@@ -880,10 +971,41 @@ namespace probe_ae {
                         ResumeThread(hEeThread);
                     }
                     if (ok) {
+                        sample.timeMs = ps2xProbeNowMs(); // PROBE-STALL2
                         samples.push_back(sample);
                     }
                 }
             }
+
+            const double nowMs = ps2xProbeNowMs(); // PROBE-STALL2
+            { // PROBE-STALL2
+                StallMark ready[16]; // PROBE-STALL2
+                size_t readyCount = 0u; // PROBE-STALL2
+                { // PROBE-STALL2
+                    std::lock_guard<std::mutex> lk(s_stallRingMtx); // PROBE-STALL2
+                    for (size_t i = 0u; i < 16u; ++i) { // PROBE-STALL2
+                        if (s_stallRing[i].pending && (nowMs - s_stallRing[i].endMs) >= 50.0) { // PROBE-STALL2
+                            ready[readyCount++] = s_stallRing[i]; // PROBE-STALL2
+                            s_stallRing[i].pending = false; // PROBE-STALL2
+                        } // PROBE-STALL2
+                    } // PROBE-STALL2
+                } // PROBE-STALL2
+                for (size_t r = 0u; r < readyCount; ++r) { // PROBE-STALL2
+                    const double wEnd = ready[r].endMs; // PROBE-STALL2
+                    const double wStart = wEnd - ready[r].gapMs; // PROBE-STALL2
+                    uint64_t winN = 0u, winIdle = 0u; // PROBE-STALL2
+                    std::unordered_map<std::string, uint64_t> wLeaf, wOwner, wWait; // PROBE-STALL2
+                    for (const EeSample &s : samples) { // PROBE-STALL2
+                        if (s.timeMs < wStart || s.timeMs > wEnd) continue; // PROBE-STALL2
+                        ++winN; // PROBE-STALL2
+                        accumSample(s, winIdle, wLeaf, wOwner, nullptr, wWait, nullptr); // PROBE-STALL2
+                    } // PROBE-STALL2
+                    bhLog("[eestall] t=%.0f ms=%.1f n=%llu\n", wEnd, ready[r].gapMs, (unsigned long long)winN); // PROBE-STALL2
+                    eeLogListPrefix("[eestall]", "owner", wOwner, 8); // PROBE-STALL2
+                    eeLogListPrefix("[eestall]", "leaf", wLeaf, 8); // PROBE-STALL2
+                    eeLogListPrefix("[eestall]", "wait", wWait, 5); // PROBE-STALL2
+                } // PROBE-STALL2
+            } // PROBE-STALL2
 
             auto now = std::chrono::steady_clock::now();
             double elapsedSinceDump = std::chrono::duration<double>(now - lastDump).count();
@@ -898,67 +1020,14 @@ namespace probe_ae {
                 std::unordered_map<std::string, uint64_t> waitCounts;
                 std::unordered_map<std::string, uint64_t> chainCounts;
 
-                for (const EeSample &s : samples) {
-                    if (s.count == 0) continue;
-
-                    const std::string &leafRaw = resolveSymByFn(s.addr[0], s.fnStart[0]);
-                    const bool idleLeaf = eeIsIdleLeaf(leafRaw);
-                    if (idleLeaf) {
-                        idleCount++;
-                        std::string chain;
-                        int got = 0;
-                        for (uint8_t f = 0; f < s.count && got < 4; ++f) {
-                            if (isSysFrame(s.addr[f], s.fnStart[f])) continue;
-                            const std::string &sym = (f == 0) ? leafRaw : resolveSymByFn(s.addr[f], s.fnStart[f]);
-                            if (got) chain += "<";
-                            chain += shortenSymbolName(sym);
-                            got++;
-                        }
-                        if (chain.empty()) chain = "(none)";
-                        waitCounts[chain]++;
-                    }
-                    if (!chainSubs.empty()) {
-                        bool hit = false;
-                        for (const auto &sub : chainSubs) {
-                            if (leafRaw.find(sub) != std::string::npos) { hit = true; break; }
-                        }
-                        if (hit) {
-                            std::string chain;
-                            int got = 0;
-                            for (uint8_t f = 0; f < s.count && got < 6; ++f) {
-                                if (f != 0 && isSysFrame(s.addr[f], s.fnStart[f])) continue;
-                                const std::string &sym = (f == 0) ? leafRaw : resolveSymByFn(s.addr[f], s.fnStart[f]);
-                                if (got) chain += "<";
-                                chain += shortenSymbolName(sym);
-                                got++;
-                            }
-                            chainCounts[chain]++;
-                        }
-                    }
-                    std::string leafShort = shortenSymbolName(leafRaw);
-                    leafCounts[leafShort]++;
-
-                    std::string ownerRaw;
-                    for (uint8_t f = 0; f < s.count; ++f) {
-                        const std::string &sym = (f == 0) ? leafRaw : resolveSymByFn(s.addr[f], s.fnStart[f]);
-                        if (sym.rfind("sub_", 0) == 0) {
-                            ownerRaw = sym;
-                            break;
-                        }
-                    }
-
-                    if (!ownerRaw.empty()) {
-                        std::string ownerShort = shortenSymbolName(ownerRaw);
-                        ownerCounts[ownerShort]++;
-                        if (leafRaw.rfind("sub_", 0) != 0) {
-                            pairCounts[ownerShort + ">" + leafShort]++;
-                        }
-                    }
+                const size_t dumpCount = (samples.size() > dumpStartIdx) ? (samples.size() - dumpStartIdx) : 0u; // PROBE-STALL2
+                for (size_t i = dumpStartIdx; i < samples.size(); ++i) { // PROBE-STALL2
+                    accumSample(samples[i], idleCount, leafCounts, ownerCounts, &pairCounts, waitCounts, &chainCounts); // PROBE-STALL2
                 }
 
                 bhLog("[eeprof] t=%u n=%llu idle=%llu\n",
                       tSec,
-                      (unsigned long long)samples.size(),
+                      (unsigned long long)dumpCount, // PROBE-STALL2
                       (unsigned long long)idleCount);
                 eeLogList(tSec, "leaf", leafCounts, 40);
                 eeLogList(tSec, "owner", ownerCounts, 40);
@@ -966,7 +1035,11 @@ namespace probe_ae {
                 eeLogList(tSec, "wait", waitCounts, 15);
                 if (!chainSubs.empty()) eeLogList(tSec, "chain", chainCounts, 15);
 
-                samples.clear();
+                const double keepCutoffMs = nowMs - 2000.0; // PROBE-STALL2
+                auto eraseEnd = std::lower_bound(samples.begin(), samples.end(), keepCutoffMs, // PROBE-STALL2
+                                                 [](const EeSample &s, double c) { return s.timeMs < c; }); // PROBE-STALL2
+                samples.erase(samples.begin(), eraseEnd); // PROBE-STALL2
+                dumpStartIdx = samples.size(); // PROBE-STALL2
             }
 
             if (hTimer) {
@@ -1000,6 +1073,17 @@ namespace probe_ae {
     void recordMainGuestThread() {}
     void cgStartSamplerIfEnabled() {}
 #endif
+}
+
+extern "C" void ps2xProbeMarkStall(double endMs, double gapMs) // PROBE-STALL2
+{
+#ifdef _WIN32 // PROBE-STALL2
+    std::lock_guard<std::mutex> lk(probe_ae::s_stallRingMtx); // PROBE-STALL2
+    probe_ae::s_stallRing[probe_ae::s_stallRingWrite % 16u] = {endMs, gapMs, true}; // PROBE-STALL2
+    probe_ae::s_stallRingWrite = (probe_ae::s_stallRingWrite + 1u) % 16u; // PROBE-STALL2
+#else // PROBE-STALL2
+    (void)endMs; (void)gapMs; // PROBE-STALL2
+#endif // PROBE-STALL2
 }
 
 // PERF-LU (PS2X_SCHED=1): scheduling hints, called from ps2_runtime.cpp / ps2_memory.cpp / gs/ps2_gif_arbiter.cpp.

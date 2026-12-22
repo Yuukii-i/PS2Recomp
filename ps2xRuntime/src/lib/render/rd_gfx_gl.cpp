@@ -415,7 +415,7 @@ void setDepthFunc(DepthFunc func)
     if (rdgfx_vk::active()) return rdgfx_vk::setDepthFunc(func); // RDG3
 #endif // RDG3
 #ifdef _WIN32
-    glDepthFunc(func == DepthFunc::Always ? 0x0207u : 0x0203u); // GL_ALWAYS : GL_LEQUAL
+    glDepthFunc(func == DepthFunc::Always ? 0x0207u : (func == DepthFunc::Less ? 0x0201u : 0x0203u)); // GL_ALWAYS : GL_LESS(FIX-T221) : GL_LEQUAL
 #else
     (void)func;
 #endif

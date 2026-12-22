@@ -13,12 +13,18 @@
 #include "ps2_runtime.h"
 
 extern const bool g_ps2DcallSlowMode;
-extern thread_local uint32_t g_acctPending;
-extern thread_local uint32_t g_currentExecutingFunction;
+extern uint32_t g_ps2DcallSlots; // BIG1
+extern constinit thread_local uint32_t g_acctPending; // BIG1
+extern constinit thread_local uint32_t g_currentExecutingFunction; // BIG1
 
 constexpr uint32_t kPs2DcallDispatchCycles = 8u; // == EeScheduler::kGuestDispatchCycles
 
 void ps2DcallFlushAcct(PS2Runtime *runtime);
+PS2_NOINLINE bool ps2DcallSlow(uint8_t *rdram, // BIG1
+                               R5900Context *ctx,
+                               PS2Runtime *runtime,
+                               uint32_t target,
+                               uint32_t fallthrough);
 bool ps2DcallContinue(uint8_t *rdram,
                       R5900Context *ctx,
                       PS2Runtime *runtime,
@@ -31,42 +37,25 @@ inline bool ps2Dcall(uint8_t *rdram,
                      uint32_t target,
                      uint32_t fallthrough)
 {
-    if (g_ps2DcallSlowMode)
+    const uint32_t slot = (target - g_ps2RecompiledFunctionTableBase) >> 2; // BIG1
+    if (slot >= g_ps2DcallSlots) [[unlikely]]
     {
-        return runtime->dispatchGuestBranch(
-            rdram, ctx, target, fallthrough - 8u, fallthrough,
-            PS2Runtime::GuestBranchKind::DirectCall, "JAL");
-    }
-
-    const uint32_t off = target - g_ps2RecompiledFunctionTableBase;
-    const uint32_t slot = off >> 2;
-    if (target < g_ps2RecompiledFunctionTableBase ||
-        target >= g_ps2RecompiledFunctionTableEnd ||
-        slot >= g_ps2RecompiledFunctionTableSlotCount)
-    {
-        return runtime->dispatchGuestBranch(
-            rdram, ctx, target, fallthrough - 8u, fallthrough,
-            PS2Runtime::GuestBranchKind::DirectCall, "JAL");
+        return ps2DcallSlow(rdram, ctx, runtime, target, fallthrough);
     }
 
     const PS2Runtime::RecompiledFunction fn = g_ps2RecompiledFunctionTable[slot];
-    if (fn == nullptr)
+    if (fn == nullptr) [[unlikely]]
     {
-        return runtime->dispatchGuestBranch(
-            rdram, ctx, target, fallthrough - 8u, fallthrough,
-            PS2Runtime::GuestBranchKind::DirectCall, "JAL");
+        return ps2DcallSlow(rdram, ctx, runtime, target, fallthrough);
     }
 
     g_acctPending += kPs2DcallDispatchCycles;
-    if (g_acctPending >= 256u)
+    if (g_acctPending >= 256u) [[unlikely]]
     {
         ps2DcallFlushAcct(runtime);
     }
 
-    if (ctx)
-    {
-        ctx->vu0_vf[0] = _mm_set_ps(1.0f, 0.0f, 0.0f, 0.0f);
-    }
+    ctx->vu0_vf[0] = _mm_set_ps(1.0f, 0.0f, 0.0f, 0.0f); // BIG1
 
     const uint32_t prevExecutingFn = g_currentExecutingFunction;
     g_currentExecutingFunction = target;

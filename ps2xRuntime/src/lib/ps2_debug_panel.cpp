@@ -3202,6 +3202,16 @@ void PS2DebugPanel::initialize()
 #if defined(PS2X_ENABLE_DEBUG_UI) && !defined(PLATFORM_VITA)
     if (!m_initialized)
     {
+        static bool s_hideApplied = false; // NATIVE-DRAW1E
+        if (!s_hideApplied)
+        {
+            s_hideApplied = true;
+            const char *hideEnv = std::getenv("PS2X_PANEL_HIDE");
+            if (hideEnv && std::strcmp(hideEnv, "1") == 0)
+            {
+                m_visible = false;
+            }
+        }
         if (ps2xSdlActive()) // DBG1
         {
             m_initialized = ps2xSdlImGuiInit();

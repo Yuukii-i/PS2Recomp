@@ -78,6 +78,11 @@ bool ps2xSdlPresentModeSupported(int mode); // FIX-P2
 void ps2xSdlGetWindowPixelSize(int *w, int *h); // FIX-P2
 extern void ps2xDumpEeRam(); // PROBE-DR1
 extern void ps2xDevToggleMcChoice(); // FIX-DK
+extern void ps2xKbmSetCaptured(bool captured); // FEAT-KBM1
+extern bool ps2xKbmCaptured(); // FEAT-KBM1
+extern void ps2xKbmAddMouse(float dx, float dy); // FEAT-KBM1
+extern void ps2xKbmLeftClick(); // FEAT-KBM1
+extern void ps2xKbmSetRight(bool down); // FEAT-KBM1
 extern void ps2xPadMarker();         // FIX-DK
 extern void ps2xSafeLog(const char *fmt, ...);
 // FEAT-FSR2: rd_fsr_vk.cpp
@@ -1836,12 +1841,21 @@ namespace // FIX-RDG4Q
             case SDL_EVENT_WINDOW_DISPLAY_CHANGED: // PROBE-T85
                 logCadenceDisplayInfo();
                 break;
+            case SDL_EVENT_WINDOW_FOCUS_LOST: // FEAT-KBM1
+                ps2xKbmSetCaptured(false); // FEAT-KBM1
+                ps2xKbmSetRight(false); // FEAT-KBM1
+                break; // FEAT-KBM1
             case SDL_EVENT_KEY_DOWN:
             case SDL_EVENT_KEY_UP:
                 if (ev.key.scancode >= 0 && ev.key.scancode < SDL_SCANCODE_COUNT)
                 {
                     g_sdl.keys[ev.key.scancode].store(ev.type == SDL_EVENT_KEY_DOWN, std::memory_order_relaxed);
                 }
+                if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat && ev.key.scancode == SDL_SCANCODE_ESCAPE) // FEAT-KBM1
+                { // FEAT-KBM1
+                    ps2xKbmSetCaptured(false); // FEAT-KBM1
+                    ps2xKbmSetRight(false); // FEAT-KBM1
+                } // FEAT-KBM1
                 if (ev.type == SDL_EVENT_KEY_DOWN && ev.key.scancode == SDL_SCANCODE_F10 && !ev.key.repeat) // PROBE-DR1
                 {
                     ps2xDumpEeRam(); // PROBE-DR1
@@ -2039,6 +2053,8 @@ namespace // FIX-RDG4Q
                     const bool down = (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN);
                     if (!down || !ps2xSdlImGuiWantsMouse())
                         ps2xFreeCamSetRmb(down);
+                    if (!ps2xFreeCamActive() && ps2xKbmCaptured() && (!down || !ps2xSdlImGuiWantsMouse())) // FEAT-KBM1
+                        ps2xKbmSetRight(down); // FEAT-KBM1
                 }
                 else if (ev.button.button == SDL_BUTTON_LEFT) // FEAT-PICK
                 {
@@ -2051,6 +2067,13 @@ namespace // FIX-RDG4Q
                         ps2xLampsPushMouseButton(false);
                     else if (ps2xFreeCamActive() && !ps2xFreeCamWantsRelativeMouse() && !ps2xSdlImGuiWantsMouse())
                         ps2xLampsPushMouseButton(true);
+                    else if (down && !ps2xFreeCamActive() && !ps2xSdlImGuiWantsMouse()) // FEAT-KBM1
+                    { // FEAT-KBM1
+                        if (!ps2xKbmCaptured()) // FEAT-KBM1
+                            ps2xKbmSetCaptured(true); // FEAT-KBM1
+                        else // FEAT-KBM1
+                            ps2xKbmLeftClick(); // FEAT-KBM1
+                    } // FEAT-KBM1
                 }
                 break;
             case SDL_EVENT_MOUSE_MOTION: // FEAT-FREECAM FEAT-GRASS3
@@ -2087,6 +2110,8 @@ namespace // FIX-RDG4Q
                 }
                 if (ps2xFreeCamActive() && !ps2xSdlImGuiWantsMouse())
                     ps2xFreeCamAddMouseDelta(ev.motion.xrel, ev.motion.yrel);
+                else if (ps2xKbmCaptured() && !ps2xFreeCamActive() && !ps2xSdlImGuiWantsMouse()) // FEAT-KBM1
+                    ps2xKbmAddMouse(ev.motion.xrel, ev.motion.yrel); // FEAT-KBM1
                 break;
             case SDL_EVENT_MOUSE_WHEEL: // FEAT-FREECAM FEAT-GRASS3 FEAT-BEAMDRAFT
                 if (ps2xFreeCamActive() && !ps2xSdlImGuiWantsMouse())
@@ -2216,6 +2241,15 @@ namespace // FIX-RDG4Q
         g_sdlLastPoll = std::chrono::steady_clock::now();
         g_sdlHasPolled = true;
         checkF11FullscreenToggle(); // FIX-R1
+        static bool s_fcRelMouse = false; // FEAT-KBM1
+        const bool wantRel = (ps2xFreeCamWantsRelativeMouse() || ps2xKbmCaptured()) && !ps2xSdlImGuiWantsMouse(); // FEAT-KBM1
+        if (wantRel != s_fcRelMouse && g_sdl.window) // FEAT-KBM1
+        { // FEAT-KBM1
+            SDL_SetWindowRelativeMouseMode(g_sdl.window, wantRel); // FEAT-KBM1
+            s_fcRelMouse = wantRel; // FEAT-KBM1
+            if (!wantRel) // FEAT-KBM1
+                SDL_ShowCursor(); // FEAT-PICK FEAT-KBM1
+        } // FEAT-KBM1
         if (ps2xFreeCamEnabled()) // FEAT-FREECAM
         {
             if (ps2xFreeCamActive() && !ps2xSdlImGuiWantsKeyboard())
@@ -2233,15 +2267,6 @@ namespace // FIX-RDG4Q
             else
             {
                 ps2xFreeCamSetKeys(false, false, false, false, false, false, false);
-            }
-            static bool s_fcRelMouse = false;
-            const bool wantRel = ps2xFreeCamWantsRelativeMouse() && !ps2xSdlImGuiWantsMouse();
-            if (wantRel != s_fcRelMouse && g_sdl.window)
-            {
-                SDL_SetWindowRelativeMouseMode(g_sdl.window, wantRel);
-                s_fcRelMouse = wantRel;
-                if (!wantRel)
-                    SDL_ShowCursor(); // FEAT-PICK
             }
             if (ps2xFreeCamActive() && !wantRel && !ps2xSdlImGuiWantsMouse() && g_sdl.window) // FEAT-PICK
             {

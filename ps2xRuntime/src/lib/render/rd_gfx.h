@@ -26,7 +26,8 @@ enum class BlendEq : uint8_t
 enum class DepthFunc : uint8_t
 {
     Lequal = 0,
-    Always
+    Always,
+    Less // FIX-T221
 };
 
 enum class TextureFilter : uint8_t

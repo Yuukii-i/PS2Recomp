@@ -726,7 +726,8 @@ namespace ps2_stubs
                                                                     });
                 }
                 const uint32_t sizeBytes = static_cast<uint32_t>(xfer.size);
-                std::vector<uint8_t> payload(sizeBytes);
+                static thread_local std::vector<uint8_t> payload; // FIX-SY1 reuse buffer, no per-call heap alloc
+                payload.resize(sizeBytes); // FIX-SY1
                 const bool isEeToIop = canAccessEeRange(rdram, xfer.src, sizeBytes) && runtime->isIopMemoryRange(xfer.dest, sizeBytes);
                 if (isEeToIop)
                 {
