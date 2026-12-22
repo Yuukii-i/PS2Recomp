@@ -3659,8 +3659,8 @@ void VU1Interpreter::execute(uint8_t *vuCode, uint32_t codeSize,
             vncOk = vu1func::imageSelect(s_hcCurHash, vuCode) && vu1func::vu1FuncExec(vuData, dataSize, startPC & 0x7FFFFFFFu, top, itop, gs, memory, &s_vncCapF, true); // PERF-BE
             if (vncOk)
             {
-                if (!s_vncCapF.empty())
-                    vu1func::submitPath1Batched(memory, s_vncCapF.data(), static_cast<uint32_t>(s_vncCapF.size()));
+                if (!vu1func::t_capSubmit.empty()) // FIX-T180
+                    vu1func::submitPath1Batched(memory, vu1func::t_capSubmit.data(), static_cast<uint32_t>(vu1func::t_capSubmit.size())); // FIX-T180
                 if (vu1func::t_newN != 0u)
                 {
                     uint16_t pcsNow[32];

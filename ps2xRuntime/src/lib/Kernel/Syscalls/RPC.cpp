@@ -52,6 +52,7 @@ void ps2xMcInit() // FEAT-DE
 #include <cstring>
 #include <array>
 #include <deque> // FIX-AU5
+#include <condition_variable> // PERF-IOP1
 #include "probe_ae.h"
 
 // PERF-AU1 / PERF-AU3B: Local declarations for ps2xIOP diagnostics (header rule safe).
@@ -350,6 +351,7 @@ struct PendingCid1Reply
     uint64_t dueVbl = 0;
     uint8_t *rdram = nullptr;
     PS2Runtime *runtime = nullptr;
+    uint32_t completionSema = 0; // PERF-IOP1
 };
 static std::mutex s_cid1LatMutex;
 static std::deque<PendingCid1Reply> s_cid1PendingReplies;
@@ -503,6 +505,14 @@ static void deliverCid1Batch(const std::deque<PendingCid1Reply> &batch, uint64_t
         return;
     for (const auto &item : batch)
     {
+        if (item.completionSema != 0u) // PERF-IOP1
+        { // PERF-IOP1
+            if (item.runtime && item.completionSema <= 0xFFFFu) // PERF-IOP1
+            { // PERF-IOP1
+                (void)item.runtime->eeScheduler().signalSemaphore(static_cast<int>(item.completionSema), true); // PERF-IOP1
+            } // PERF-IOP1
+            continue; // PERF-IOP1
+        } // PERF-IOP1
         if (item.slotPtr != 0u && item.rdram != nullptr)
         {
             if (uint8_t *slotMem = getMemPtr(item.rdram, item.slotPtr))
@@ -1901,6 +1911,147 @@ uint64_t vblDiff = 0;
             request.endFunction = endFunction;
             request.endParameter = endParameter;
 
+            // PERF-IOP1: Part B - async NOWAIT sound RPC (sid 0x11223344)
+            static const bool s_iopThreadOn = []() -> bool { // PERF-IOP1
+                const char *env = std::getenv("PS2X_IOP_THREAD"); // PERF-IOP1
+                return !env || env[0] == '\0' || std::strcmp(env, "0") != 0; // PERF-IOP1
+            }(); // PERF-IOP1
+            static const bool s_iopAsyncRpcOn = []() -> bool { // PERF-IOP1
+                const char *env = std::getenv("PS2X_IOP_ASYNC_RPC"); // PERF-IOP1
+                return !env || env[0] == '\0' || std::strcmp(env, "0") != 0; // PERF-IOP1
+            }(); // PERF-IOP1
+            static std::atomic<uint64_t> s_sg2RpcNowaitCount{0}; // PERF-IOP1
+            static std::atomic<uint64_t> s_sg2RpcWaitCount{0}; // PERF-IOP1
+            static std::atomic<uint64_t> s_sg2RpcAsyncCount{0}; // PERF-IOP1
+            static std::mutex s_sg2RpcStatMutex; // PERF-IOP1
+            static auto s_sg2RpcLastLog = std::chrono::steady_clock::now(); // PERF-IOP1
+
+            struct AsyncSoundRpcItem // PERF-IOP1
+            { // PERF-IOP1
+                PS2Runtime *runtime = nullptr; // PERF-IOP1
+                uint8_t *rdram = nullptr; // PERF-IOP1
+                ps2x::iop::RpcRequest request{}; // PERF-IOP1
+                uint32_t clientPtr = 0; // PERF-IOP1
+                uint32_t completionSemaphore = 0; // PERF-IOP1
+            }; // PERF-IOP1
+            struct AsyncSoundRpcWorker // PERF-IOP1
+            { // PERF-IOP1
+                std::mutex mtx; // PERF-IOP1
+                std::condition_variable cv; // PERF-IOP1
+                std::deque<AsyncSoundRpcItem> queue; // PERF-IOP1
+                std::thread th; // PERF-IOP1
+                bool started = false; // PERF-IOP1
+                bool stop = false; // PERF-IOP1
+                ~AsyncSoundRpcWorker() // PERF-IOP1
+                { // PERF-IOP1
+                    { // PERF-IOP1
+                        std::lock_guard<std::mutex> lk(mtx); // PERF-IOP1
+                        stop = true; // PERF-IOP1
+                    } // PERF-IOP1
+                    cv.notify_all(); // PERF-IOP1
+                    if (th.joinable()) // PERF-IOP1
+                    { // PERF-IOP1
+                        th.join(); // PERF-IOP1
+                    } // PERF-IOP1
+                } // PERF-IOP1
+                void enqueue(AsyncSoundRpcItem item) // PERF-IOP1
+                { // PERF-IOP1
+                    std::lock_guard<std::mutex> lk(mtx); // PERF-IOP1
+                    if (!started) // PERF-IOP1
+                    { // PERF-IOP1
+                        started = true; // PERF-IOP1
+                        stop = false; // PERF-IOP1
+                        th = std::thread([this]() { run(); }); // PERF-IOP1
+                    } // PERF-IOP1
+                    queue.push_back(std::move(item)); // PERF-IOP1
+                    cv.notify_one(); // PERF-IOP1
+                } // PERF-IOP1
+                void run() // PERF-IOP1
+                { // PERF-IOP1
+                    for (;;) // PERF-IOP1
+                    { // PERF-IOP1
+                        AsyncSoundRpcItem item{}; // PERF-IOP1
+                        { // PERF-IOP1
+                            std::unique_lock<std::mutex> lk(mtx); // PERF-IOP1
+                            cv.wait(lk, [this]() { return stop || !queue.empty(); }); // PERF-IOP1
+                            if (stop && queue.empty()) // PERF-IOP1
+                                return; // PERF-IOP1
+                            item = std::move(queue.front()); // PERF-IOP1
+                            queue.pop_front(); // PERF-IOP1
+                        } // PERF-IOP1
+                        if (!item.runtime || item.runtime->isStopRequested()) // PERF-IOP1
+                        { // PERF-IOP1
+                            std::lock_guard<std::mutex> lk(g_rpc_mutex); // PERF-IOP1
+                            g_rpc_clients[item.clientPtr].busy = false; // PERF-IOP1
+                            continue; // PERF-IOP1
+                        } // PERF-IOP1
+                        const ps2x::iop::RpcResult res = PS2IopTransport::handleRpc(item.runtime, item.rdram, nullptr, item.request); // PERF-IOP1
+                        if (res.handled && res.resultAddress != 0u && res.resultAddress != item.request.receive.address && // PERF-IOP1
+                            item.request.receive.address != 0u && item.request.receive.size != 0u) // PERF-IOP1
+                        { // PERF-IOP1
+                            rpcCopyToRdram(item.rdram, item.request.receive.address, res.resultAddress, item.request.receive.size); // PERF-IOP1
+                        } // PERF-IOP1
+                        { // PERF-IOP1
+                            std::lock_guard<std::mutex> lk(g_rpc_mutex); // PERF-IOP1
+                            g_rpc_clients[item.clientPtr].busy = false; // PERF-IOP1
+                        } // PERF-IOP1
+                        if (((res.signalNowaitCompletion && (item.request.mode & kSifRpcModeNowait) != 0u) || res.signalCompletion) && // PERF-IOP1
+                            item.completionSemaphore != 0u && item.completionSemaphore != 0xFFFFFFFFu) // PERF-IOP1
+                        { // PERF-IOP1
+                            std::lock_guard<std::mutex> lk(s_cid1LatMutex); // PERF-IOP1
+                            PendingCid1Reply reply{}; // PERF-IOP1
+                            reply.dueVbl = s_cid1VblankCounter; // PERF-IOP1
+                            reply.runtime = item.runtime; // PERF-IOP1
+                            reply.completionSema = item.completionSemaphore; // PERF-IOP1
+                            s_cid1PendingReplies.push_back(std::move(reply)); // PERF-IOP1
+                        } // PERF-IOP1
+                    } // PERF-IOP1
+                } // PERF-IOP1
+            }; // PERF-IOP1
+            static AsyncSoundRpcWorker s_asyncSoundRpcWorker; // PERF-IOP1
+
+            if (sid == 0x11223344u) // PERF-IOP1
+            { // PERF-IOP1
+                if ((mode & kSifRpcModeNowait) != 0u) // PERF-IOP1
+                    s_sg2RpcNowaitCount.fetch_add(1, std::memory_order_relaxed); // PERF-IOP1
+                else // PERF-IOP1
+                    s_sg2RpcWaitCount.fetch_add(1, std::memory_order_relaxed); // PERF-IOP1
+
+                const bool allowAsync = // PERF-IOP1
+                    s_iopThreadOn && // PERF-IOP1
+                    s_iopAsyncRpcOn && // PERF-IOP1
+                    runtime != nullptr && // PERF-IOP1
+                    (mode & kSifRpcModeNowait) != 0u && // PERF-IOP1
+                    endFunction == 0u && // PERF-IOP1
+                    (!server || server->func == 0u) && // PERF-IOP1
+                    (s_rpcHleServices.find(sid) == s_rpcHleServices.end()); // PERF-IOP1
+
+                if (allowAsync) // PERF-IOP1
+                { // PERF-IOP1
+                    s_sg2RpcAsyncCount.fetch_add(1, std::memory_order_relaxed); // PERF-IOP1
+                    s_asyncSoundRpcWorker.enqueue(AsyncSoundRpcItem{runtime, rdram, request, clientPtr, completionSemaphore}); // PERF-IOP1
+                } // PERF-IOP1
+
+                { // PERF-IOP1
+                    const auto now = std::chrono::steady_clock::now(); // PERF-IOP1
+                    std::lock_guard<std::mutex> lk(s_sg2RpcStatMutex); // PERF-IOP1
+                    if (std::chrono::duration_cast<std::chrono::seconds>(now - s_sg2RpcLastLog).count() >= 10) // PERF-IOP1
+                    { // PERF-IOP1
+                        s_sg2RpcLastLog = now; // PERF-IOP1
+                        ps2xSafeLog("[iop1] sg2 rpc nowait=%llu wait=%llu async=%llu\n", // PERF-IOP1
+                                    static_cast<unsigned long long>(s_sg2RpcNowaitCount.load(std::memory_order_relaxed)), // PERF-IOP1
+                                    static_cast<unsigned long long>(s_sg2RpcWaitCount.load(std::memory_order_relaxed)), // PERF-IOP1
+                                    static_cast<unsigned long long>(s_sg2RpcAsyncCount.load(std::memory_order_relaxed))); // PERF-IOP1
+                    } // PERF-IOP1
+                } // PERF-IOP1
+
+                if (allowAsync) // PERF-IOP1
+                { // PERF-IOP1
+                    setReturnS32(ctx, 0); // PERF-IOP1
+                    return; // PERF-IOP1
+                } // PERF-IOP1
+            } // PERF-IOP1
+
             iopResult = PS2IopTransport::handleRpc(runtime, rdram, ctx, request);
 
             // PERF-AU1 / PERF-AU3: Diagnostics for LLE sg2iopm1.irx RPC calls.
@@ -2851,23 +3002,15 @@ uint64_t vblDiff = 0;
                     }
                     std::printf("[probe] scan size=%llu file='%s'\n", (unsigned long long)entry.fileSize, entry.fullPath.c_str());
                     static const uint8_t patA[16] = {'G','r','o','u','p','O','f','D','a','t','a','I','n','f','o','\0'};
-                    static const uint8_t patB[16] = {0x54, 0x00, 0x0f, 0xae, 0x82, 0x73, 0x00, 0x46, 0x02, 0x00, 0x0f, 0x24, 0xf8, 0x01, 0xcd, 0xc5};
                     std::vector<uint64_t> offsA;
-                    std::vector<uint64_t> offsB;
                     for (size_t i = 0; i + 16 <= fileBuf.size(); ++i) {
                         if (offsA.size() < 5 && std::memcmp(fileBuf.data() + i, patA, 16) == 0) offsA.push_back(i);
-                        if (offsB.size() < 5 && std::memcmp(fileBuf.data() + i, patB, 16) == 0) offsB.push_back(i);
                     }
                     std::string strA;
                     for (auto o : offsA) {
                         char b[32]; std::snprintf(b, sizeof(b), "0x%llX ", (unsigned long long)o); strA += b;
                     }
                     std::printf("[probe] scan pat_a(GroupOfDataInfo) offsets: %s\n", strA.empty() ? "NONE" : strA.c_str());
-                    std::string strB;
-                    for (auto o : offsB) {
-                        char b[32]; std::snprintf(b, sizeof(b), "0x%llX ", (unsigned long long)o); strB += b;
-                    }
-                    std::printf("[probe] scan pat_b offsets: %s\n", strB.empty() ? "NONE" : strB.c_str());
                     const uint64_t probeOffs[] = {0x0, 0x800, 0x10000, 0x2C800, 0x31800, 0x36000};
                     for (uint64_t poff : probeOffs) {
                         char hexStr[33] = {0};

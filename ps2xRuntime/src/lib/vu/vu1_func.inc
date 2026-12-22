@@ -64,6 +64,7 @@ extern bool ps2xEnhanceOn(); // FEAT-ENH2
 extern size_t ps2xSceneryActorBubbles(float (*xyzr)[4], size_t max); // FEAT-SCN9
 extern void ps2xSceneryNoteFilter(uint32_t rejected, double ms); // FEAT-SCN9
 extern bool ps2xEnhanceFgInputsOn(); // FEAT-FSR1
+extern bool ps2xCsBlurWanted(); // FIX-T222b
 extern std::atomic<uint32_t> g_rdKickSerial; // FEAT-RD5
 extern std::atomic<uint32_t> g_rdMergedSpan; // FEAT-RD17
 extern uint64_t ps2xRdLookupContentId(uint32_t serial); // FEAT-RD5
@@ -75,6 +76,16 @@ extern bool ps2xRdIsDisplayFbp(uint32_t fbp); // FEAT-RD40
 extern bool ps2xRdHasDisplayFbp(); // FEAT-RD40
 extern bool ps2xRdForceClassic(); // FEAT-RD48
 extern void ps2xRdSpikeNoteVu1Bad(uint32_t kickSerial, uint32_t nVerts); // PROBE-M7
+
+std::atomic<uint64_t> g_mem4CpuShrinks{0}; // FIX-MEM4
+static inline bool ringShrinkOn() // FIX-MEM4
+{
+    static const bool s_on = []() { // FIX-MEM4
+        const char *e = std::getenv("PS2X_RING_SHRINK"); // FIX-MEM4
+        return !(e && e[0] == '0' && e[1] == '\0'); // FIX-MEM4
+    }(); // FIX-MEM4
+    return s_on; // FIX-MEM4
+}
 
 static inline bool rdSerialsCanMerge(uint32_t s0, uint32_t s1) // FEAT-RD17
 {
@@ -1031,6 +1042,20 @@ struct SceneFrame
     bool casterSpatialFetched = false; // FEAT-SCN10
     std::shared_ptr<const RdScenerySpatialHash> casterSpatial; // FEAT-SCN10
     size_t hwVerts = 0, hwIdx = 0, hwBatches = 0; // FEAT-RD32: high-water marks so capacity survives swaps with the publish ring
+    template <typename T>
+    static inline void mem4ShrinkOrReserve(std::vector<T> &vec, size_t hw, size_t floorCap) // FIX-MEM4
+    {
+        if (vec.capacity() > 2u * hw + floorCap) // FIX-MEM4
+        {
+            std::vector<T>().swap(vec); // FIX-MEM4
+            vec.reserve(hw + hw / 8u); // FIX-MEM4
+            ::g_mem4CpuShrinks.fetch_add(1ull, std::memory_order_relaxed); // FIX-MEM4
+        }
+        else if (hw > vec.capacity()) // FIX-MEM4
+        {
+            vec.reserve(hw + hw / 8u); // FIX-MEM4
+        }
+    }
     void clear()
     {
         frameIndex = 0;
@@ -1044,9 +1069,18 @@ struct SceneFrame
         rdVerts.clear();   // FEAT-RD14
         rdIndices.clear(); // FEAT-RD14
         rdBatches.clear(); // FEAT-RD14
-        if (hwVerts > rdVerts.capacity()) rdVerts.reserve(hwVerts + hwVerts / 8u); // FEAT-RD32
-        if (hwIdx > rdIndices.capacity()) rdIndices.reserve(hwIdx + hwIdx / 8u);   // FEAT-RD32
-        if (hwBatches > rdBatches.capacity()) rdBatches.reserve(hwBatches + hwBatches / 8u); // FEAT-RD32
+        if (ringShrinkOn()) // FIX-MEM4
+        {
+            mem4ShrinkOrReserve(rdVerts, hwVerts, 65536u); // FIX-MEM4
+            mem4ShrinkOrReserve(rdIndices, hwIdx, 131072u); // FIX-MEM4
+            mem4ShrinkOrReserve(rdBatches, hwBatches, 4096u); // FIX-MEM4
+        }
+        else
+        {
+            if (hwVerts > rdVerts.capacity()) rdVerts.reserve(hwVerts + hwVerts / 8u); // FEAT-RD32
+            if (hwIdx > rdIndices.capacity()) rdIndices.reserve(hwIdx + hwIdx / 8u);   // FEAT-RD32
+            if (hwBatches > rdBatches.capacity()) rdBatches.reserve(hwBatches + hwBatches / 8u); // FEAT-RD32
+        }
         leanDraws = 0;     // FEAT-RD14
         maskedDraws = 0;   // FEAT-RD14
         bestVpVerts = 0;   // FEAT-RD14
@@ -2522,9 +2556,18 @@ inline void onFlush()
     {
         t_scene.totalDraws += cur.leanDraws;
         t_scene.totalVerts += cur.rdVerts.size();
-        cur.hwVerts = std::max(cur.hwVerts, cur.rdVerts.size()); // FEAT-RD32
-        cur.hwIdx = std::max(cur.hwIdx, cur.rdIndices.size());
-        cur.hwBatches = std::max(cur.hwBatches, cur.rdBatches.size());
+        if (ringShrinkOn()) // FIX-MEM4
+        {
+            cur.hwVerts = std::max(cur.rdVerts.size(), cur.hwVerts - cur.hwVerts / 128u); // FIX-MEM4
+            cur.hwIdx = std::max(cur.rdIndices.size(), cur.hwIdx - cur.hwIdx / 128u); // FIX-MEM4
+            cur.hwBatches = std::max(cur.rdBatches.size(), cur.hwBatches - cur.hwBatches / 128u); // FIX-MEM4
+        }
+        else
+        {
+            cur.hwVerts = std::max(cur.hwVerts, cur.rdVerts.size()); // FEAT-RD32
+            cur.hwIdx = std::max(cur.hwIdx, cur.rdIndices.size());
+            cur.hwBatches = std::max(cur.hwBatches, cur.rdBatches.size());
+        }
         const size_t profVerts = cur.rdVerts.size();
         {
             RecScope rs(kRpPublish); // FEAT-RD32
@@ -2824,7 +2867,8 @@ inline ::RdVert makeRdVert(__m128 pos, __m128 stq, __m128i rgba, float fog = 1.0
 inline bool beginLeanDraw(const uint8_t *vu, SceneFrame &f, uint32_t vertCount, __m128 c1v, __m128 c2v) // FEAT-RD14
 {
     static const bool s_camLog = []{ const char *e = std::getenv("PS2X_RD_CAMLOG"); return e && e[0] == '1'; }(); // PROBE-RD26
-    const bool enhOrFg = ::ps2xEnhanceOn() || ::ps2xEnhanceFgInputsOn(); // FIX-SCN13
+    const bool csBlurCam = ::ps2xCsBlurWanted(); // FIX-T222b
+    const bool enhOrFg = ::ps2xEnhanceOn() || ::ps2xEnhanceFgInputsOn() || csBlurCam; // FIX-SCN13 // FIX-T222b
     if (s_camLog || enhOrFg) // PROBE-RD26 FEAT-SCN7 FIX-SCN13
     {
         uint32_t h = 2166136261u; // PROBE-RD26
@@ -2864,7 +2908,7 @@ inline bool beginLeanDraw(const uint8_t *vu, SceneFrame &f, uint32_t vertCount, 
         f.bestVpVerts = vertCount;
         f.vpScaleZ = vps[2];
         f.vpOffsetZ = vpo[2];
-        if (enhDebugEnv() || ::ps2xEnhanceOn() || ::ps2xEnhanceFgInputsOn()) // FEAT-ENH2 FEAT-FSR1
+        if (enhDebugEnv() || ::ps2xEnhanceOn() || ::ps2xEnhanceFgInputsOn() || csBlurCam) // FEAT-ENH2 FEAT-FSR1 // FIX-T222b
         {
             std::memcpy(f.camera, vu + (998u << 4), sizeof(f.camera));
             f.cameraValid = true;
@@ -6349,6 +6393,7 @@ constexpr size_t kPath1BatchCap = 256u * 1024u; // PERF-V1I
 static thread_local bool t_path1BatchOn = false; // PERF-V1I
 static thread_local PS2Memory *t_path1Memory = nullptr; // PERF-V1I
 static thread_local std::vector<uint8_t> t_path1Pending; // PERF-V1I
+static thread_local std::vector<uint8_t> t_capSubmit; // FIX-T180
 
 static inline bool path1PacketBatchable(const uint8_t *d, uint32_t n) // PERF-V1I
 {
@@ -6471,6 +6516,9 @@ static bool vu1FuncExec(uint8_t *vuData, uint32_t dataSize, uint32_t startPC, ui
             flushPath1Pending(true);
         return false;
     }
+    if (capture) // FIX-T180
+        t_capSubmit.clear(); // FIX-T180
+    const uint32_t runPrefix = (scene::on() && ::ps2xRdActive()) ? 32u : 0u; // FIX-T180
     {
         // PERF: kicks are normally appended back to back in `gif`; then submit the whole stream once (one arbiter pass instead of one per kick).
         const uint32_t prefixBytes = (!capture && scene::on() && ::ps2xRdActive()) ? 32u : 0u; // FEAT-RD5 // FEAT-RD49
@@ -6492,7 +6540,10 @@ static bool vu1FuncExec(uint8_t *vuData, uint32_t dataSize, uint32_t startPC, ui
             if (expect != 0u)
             {
                 if (capture)
+                { // FIX-T180
                     capture->insert(capture->end(), gif.data(), gif.data() + expect);
+                    t_capSubmit.insert(t_capSubmit.end(), gif.data(), gif.data() + expect); // FIX-T180
+                } // FIX-T180
                 else if (memory)
                     submitPath1Batched(memory, gif.data(), expect); // PERF-V1I
                 else
@@ -6509,7 +6560,11 @@ static bool vu1FuncExec(uint8_t *vuData, uint32_t dataSize, uint32_t startPC, ui
         const uint8_t *p = gif.data() + k.first - prefixBytes;
         const uint32_t len = k.second + prefixBytes;
         if (capture)
+        { // FIX-T180
             capture->insert(capture->end(), p, p + len);
+            const uint8_t *ps = gif.data() + k.first - runPrefix; // FIX-T180
+            t_capSubmit.insert(t_capSubmit.end(), ps, ps + k.second + runPrefix); // FIX-T180
+        } // FIX-T180
         else if (memory)
             submitPath1Batched(memory, p, len); // PERF-V1I
         else

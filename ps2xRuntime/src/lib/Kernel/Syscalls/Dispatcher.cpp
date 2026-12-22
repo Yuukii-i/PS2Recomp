@@ -7,9 +7,10 @@ namespace ps2_syscalls
 {
     bool dispatchNumericSyscall(uint32_t syscallNumber, uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        char traceBuf[64];
-        std::snprintf(traceBuf, sizeof(traceBuf), "syscall: 0x%02X (%d)", syscallNumber, static_cast<int32_t>(syscallNumber));
-        push_trace(traceBuf);
+        // FIX-SY1: push_trace is a no-op; skip per-syscall snprintf
+        // char traceBuf[64]; // FIX-SY1
+        // std::snprintf(traceBuf, sizeof(traceBuf), "syscall: 0x%02X (%d)", syscallNumber, static_cast<int32_t>(syscallNumber)); // FIX-SY1
+        // push_trace(traceBuf); // FIX-SY1
 
         if (dispatchSyscallOverride(syscallNumber, rdram, ctx, runtime))
         {

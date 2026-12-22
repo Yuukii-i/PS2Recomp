@@ -2,9 +2,16 @@
 #include "probe_ae.h"
 #include "Interrupt.h"
 #include <cstdlib> // PROBE-M13
+#include <atomic> // PROBE-STALL1
+#include <intrin.h> // PROBE-STALL1
+
+extern "C" double ps2xProbeNowMs(); // PROBE-STALL2
+extern "C" void ps2xProbeMarkStall(double endMs, double gapMs); // PROBE-STALL2
 
 void ps2xSafeLog(const char *fmt, ...); // PROBE-M13
 extern int g_ps2M13SyncVIfreq; // PROBE-M13
+extern std::atomic<uint64_t> g_waitTicks[8]; // PROBE-STALL1
+extern std::atomic<uint64_t> g_stallTicks[8]; // PROBE-STALL1
 
 namespace ps2_syscalls
 {
@@ -161,6 +168,43 @@ namespace ps2_syscalls
                         if (s_dtCount == 0u || dtMs > s_maxMs) s_maxMs = dtMs;
                         s_sumMs += dtMs;
                         ++s_dtCount;
+
+                        static const bool s_stallLogOn = []() { const char *e = std::getenv("PS2X_STALL_LOG"); return e && e[0] == '1'; }(); // PROBE-STALL1
+                        if (s_stallLogOn) { // PROBE-STALL1
+                            static const double s_stallThreshMs = []() { const char *e = std::getenv("PS2X_STALL_MS"); if (!e || !e[0]) return 40.0; const double v = std::atof(e); return v > 0.0 ? v : 40.0; }(); // PROBE-STALL1
+                            static bool s_hasStallSnap = false; // PROBE-STALL1
+                            static uint64_t s_prevTsc = 0u; // PROBE-STALL1
+                            static uint64_t s_prevWait[5]{}; // PROBE-STALL1
+                            static uint64_t s_prevStall[5]{}; // PROBE-STALL1
+                            static uint32_t s_stallLines = 0u; // PROBE-STALL1
+                            const uint64_t nowTsc = __rdtsc(); // PROBE-STALL1
+                            uint64_t curWait[5]{}, curStall[5]{}; // PROBE-STALL1
+                            for (int k = 0; k < 5; ++k) { // PROBE-STALL1
+                                curWait[k] = g_waitTicks[k].load(std::memory_order_relaxed); // PROBE-STALL1
+                                curStall[k] = g_stallTicks[k].load(std::memory_order_relaxed); // PROBE-STALL1
+                            } // PROBE-STALL1
+                            if (s_hasStallSnap && dtMs > s_stallThreshMs && s_stallLines < 2000u && nowTsc > s_prevTsc && dtMs > 0.0) { // PROBE-STALL1
+                                const double endMs = ps2xProbeNowMs(); // PROBE-STALL2
+                                const double tscPerMs = static_cast<double>(nowTsc - s_prevTsc) / dtMs; // PROBE-STALL1
+                                const double vsyncWait = std::chrono::duration<double, std::milli>(t1 - t0).count(); // PROBE-STALL1
+                                auto toMs = [tscPerMs](uint64_t cur, uint64_t prev) -> double { return (tscPerMs > 0.0 && cur >= prev) ? static_cast<double>(cur - prev) / tscPerMs : 0.0; }; // PROBE-STALL1
+                                ::ps2xSafeLog("[stall] t=%.0f ms=%.1f vbl=%llu vsyncWait=%.1f vifFence=%.1f vifQ=%.1f gsIdle=%.1f gsQ=%.1f gsTicket=%.1f copyDone=%.1f vpFlush=%.1f iop=%.1f evWait=%.1f\n", // PROBE-STALL1 // PROBE-STALL2
+                                              endMs, dtMs, static_cast<unsigned long long>(dv), vsyncWait, // PROBE-STALL1 // PROBE-STALL2
+                                              toMs(curWait[0], s_prevWait[0]), toMs(curWait[1], s_prevWait[1]), // PROBE-STALL1
+                                              toMs(curWait[2], s_prevWait[2]), toMs(curWait[3], s_prevWait[3]), // PROBE-STALL1
+                                              toMs(curStall[0], s_prevStall[0]), toMs(curStall[1], s_prevStall[1]), // PROBE-STALL1
+                                              toMs(curStall[2], s_prevStall[2]), toMs(curStall[3], s_prevStall[3]), // PROBE-STALL1
+                                              toMs(curStall[4], s_prevStall[4])); // PROBE-STALL1
+                                ps2xProbeMarkStall(endMs, dtMs); // PROBE-STALL2
+                                ++s_stallLines; // PROBE-STALL1
+                            } // PROBE-STALL1
+                            s_hasStallSnap = true; // PROBE-STALL1
+                            s_prevTsc = nowTsc; // PROBE-STALL1
+                            for (int k = 0; k < 5; ++k) { // PROBE-STALL1
+                                s_prevWait[k] = curWait[k]; // PROBE-STALL1
+                                s_prevStall[k] = curStall[k]; // PROBE-STALL1
+                            } // PROBE-STALL1
+                        } // PROBE-STALL1
                     }
                     s_hasPrevReturn = true;
                     s_prevExitTick = resumeTick;

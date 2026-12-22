@@ -22,6 +22,14 @@
 #define PS2_NOINLINE __attribute__((noinline))
 #endif
 
+#ifndef PS2_MEM_INLINE // BIG1
+#if defined(_MSC_VER)
+#define PS2_MEM_INLINE __forceinline
+#else
+#define PS2_MEM_INLINE inline __attribute__((always_inline))
+#endif
+#endif
+
 static inline int32_t Ps2ExtractEpi32(__m128i v, int index)
 {
     switch (index & 3)
@@ -431,12 +439,21 @@ inline float ps2_frsqrt_core(float a, float b) // PROBE-AN1
 }
 
 // PROBE-AN1: public entry points; one branch on g_an1 when the probe is off.
+#if defined(PS2X_GUEST_PROBES) // BIG1
 inline float ps2_fadd(float a, float b) { const float r = ps2_fadd_core(a, b); if (g_an1) [[unlikely]] ps2xAn1Fpu(0, a, b, r); return r; }
 inline float ps2_fsub(float a, float b) { const float r = ps2_fsub_core(a, b); if (g_an1) [[unlikely]] ps2xAn1Fpu(1, a, b, r); return r; }
 inline float ps2_fmul(float a, float b) { const float r = ps2_fmul_core(a, b); if (g_an1) [[unlikely]] ps2xAn1Fpu(2, a, b, r); return r; }
 inline float ps2_fdiv(float a, float b) { const float r = ps2_fdiv_core(a, b); if (g_an1) [[unlikely]] ps2xAn1Fpu(3, a, b, r); return r; }
 inline float ps2_fsqrt(float a) { const float r = ps2_fsqrt_core(a); if (g_an1) [[unlikely]] ps2xAn1Fpu(4, a, 0.0f, r); return r; }
 inline float ps2_frsqrt(float a, float b) { const float r = ps2_frsqrt_core(a, b); if (g_an1) [[unlikely]] ps2xAn1Fpu(5, a, b, r); return r; }
+#else // BIG1
+inline float ps2_fadd(float a, float b) { return ps2_fadd_core(a, b); }
+inline float ps2_fsub(float a, float b) { return ps2_fsub_core(a, b); }
+inline float ps2_fmul(float a, float b) { return ps2_fmul_core(a, b); }
+inline float ps2_fdiv(float a, float b) { return ps2_fdiv_core(a, b); }
+inline float ps2_fsqrt(float a) { return ps2_fsqrt_core(a); }
+inline float ps2_frsqrt(float a, float b) { return ps2_frsqrt_core(a, b); }
+#endif // BIG1
 
 enum class Ps2VecOp
 {
@@ -485,7 +502,9 @@ inline __m128 ps2_vfinish_core(__m128 a, __m128 b, __m128 r, Ps2VecOp op) // PRO
 inline __m128 ps2_vfinish(__m128 a, __m128 b, __m128 r, Ps2VecOp op)
 {
     const __m128 res = ps2_vfinish_core(a, b, r, op);
+#if defined(PS2X_GUEST_PROBES) // BIG1
     if (g_an1) [[unlikely]] ps2xAn1Vec(static_cast<int>(op), a, b, res);
+#endif // BIG1
     return res;
 }
 
@@ -596,19 +615,25 @@ static PS2_FORCEINLINE void Ps2FastWrite16(uint8_t *rdram, uint32_t addr, uint16
 
 static PS2_FORCEINLINE void Ps2FastWrite32(uint8_t *rdram, uint32_t addr, uint32_t value)
 {
+#if defined(PS2X_GUEST_PROBES) // BIG1
     if (g_an1) [[unlikely]] ps2xAn1Store(addr, &value, 4); // PROBE-AN1
+#endif // BIG1
     Ps2FastWriteT<uint32_t>(rdram, addr, value);
 }
 
 static PS2_FORCEINLINE void Ps2FastWrite64(uint8_t *rdram, uint32_t addr, uint64_t value)
 {
+#if defined(PS2X_GUEST_PROBES) // BIG1
     if (g_an1) [[unlikely]] ps2xAn1Store(addr, &value, 8); // PROBE-AN1
+#endif // BIG1
     Ps2FastWriteT<uint64_t>(rdram, addr, value);
 }
 
 static PS2_FORCEINLINE void Ps2FastWrite128(uint8_t *rdram, uint32_t addr, __m128i value)
 {
+#if defined(PS2X_GUEST_PROBES) // BIG1
     if (g_an1) [[unlikely]] ps2xAn1Store(addr, &value, 16); // PROBE-AN1
+#endif // BIG1
     Ps2FastWriteT<__m128i>(rdram, addr, value);
 }
 
@@ -624,6 +649,7 @@ static PS2_FORCEINLINE void Ps2FastWrite128(uint8_t *rdram, uint32_t addr, __m12
 #define FAST_WRITE64(addr, val) Ps2FastWrite64(rdram, (uint32_t)(addr), (uint64_t)(val))
 #define FAST_WRITE128(addr, val) Ps2FastWrite128(rdram, (uint32_t)(addr), (val))
 
+#if defined(PS2X_GUEST_PROBES) || defined(PS2X_TRACE_GUEST_WRITES) // BIG1
 #define READ8(addr) ([&]() -> uint8_t {                       \
     uint32_t _addr = (uint32_t)(addr);                        \
     return PS2Runtime::isSpecialAddress(_addr)                \
@@ -840,6 +866,433 @@ static PS2_FORCEINLINE void Ps2FastWrite128(uint8_t *rdram, uint32_t addr, __m12
             FAST_WRITE128(_addr, _value);                                            \
         }                                                                            \
     } while (0)
+#else // BIG1
+template <typename RuntimeT>
+PS2_NOINLINE inline uint8_t ps2RdSlow8(uint8_t *rdram, R5900Context *ctx, RuntimeT *runtime, uint32_t addr) // BIG1
+{
+    return RuntimeT::isSpecialAddress(addr) ? runtime->Load8(rdram, ctx, addr) : Ps2FastRead8(rdram, addr);
+}
+
+template <typename RuntimeT>
+PS2_NOINLINE inline uint16_t ps2RdSlow16(uint8_t *rdram, R5900Context *ctx, RuntimeT *runtime, uint32_t addr) // BIG1
+{
+    return RuntimeT::isSpecialAddress(addr) ? runtime->Load16(rdram, ctx, addr) : Ps2FastRead16(rdram, addr);
+}
+
+template <typename RuntimeT>
+PS2_NOINLINE inline uint32_t ps2RdSlow32(uint8_t *rdram, R5900Context *ctx, RuntimeT *runtime, uint32_t addr) // BIG1
+{
+    return RuntimeT::isSpecialAddress(addr) ? runtime->Load32(rdram, ctx, addr) : Ps2FastRead32(rdram, addr);
+}
+
+template <typename RuntimeT>
+PS2_NOINLINE inline uint64_t ps2RdSlow64(uint8_t *rdram, R5900Context *ctx, RuntimeT *runtime, uint32_t addr) // BIG1
+{
+    return RuntimeT::isSpecialAddress(addr) ? runtime->Load64(rdram, ctx, addr) : Ps2FastRead64(rdram, addr);
+}
+
+template <typename RuntimeT>
+PS2_NOINLINE inline __m128i ps2RdSlow128(uint8_t *rdram, R5900Context *ctx, RuntimeT *runtime, uint32_t addr) // BIG1
+{
+    return RuntimeT::isSpecialAddress(addr) ? runtime->Load128(rdram, ctx, addr) : Ps2FastRead128(rdram, addr);
+}
+
+template <typename RuntimeT>
+static PS2_MEM_INLINE uint8_t ps2Rd8(uint8_t *rdram, R5900Context *ctx, RuntimeT *runtime, uint32_t addr) // BIG1
+{
+    if (addr <= 0x01FFFFF0u) [[likely]]
+        return rdram[addr];
+    return ps2RdSlow8(rdram, ctx, runtime, addr);
+}
+
+template <typename RuntimeT>
+static PS2_MEM_INLINE uint16_t ps2Rd16(uint8_t *rdram, R5900Context *ctx, RuntimeT *runtime, uint32_t addr) // BIG1
+{
+    if (addr <= 0x01FFFFF0u) [[likely]]
+    {
+        uint16_t v;
+        std::memcpy(&v, rdram + addr, sizeof(v));
+        return v;
+    }
+    return ps2RdSlow16(rdram, ctx, runtime, addr);
+}
+
+template <typename RuntimeT>
+static PS2_MEM_INLINE uint32_t ps2Rd32(uint8_t *rdram, R5900Context *ctx, RuntimeT *runtime, uint32_t addr) // BIG1
+{
+    if (addr <= 0x01FFFFF0u) [[likely]]
+    {
+        uint32_t v;
+        std::memcpy(&v, rdram + addr, sizeof(v));
+        return v;
+    }
+    return ps2RdSlow32(rdram, ctx, runtime, addr);
+}
+
+template <typename RuntimeT>
+static PS2_MEM_INLINE uint64_t ps2Rd64(uint8_t *rdram, R5900Context *ctx, RuntimeT *runtime, uint32_t addr) // BIG1
+{
+    if (addr <= 0x01FFFFF0u) [[likely]]
+    {
+        uint64_t v;
+        std::memcpy(&v, rdram + addr, sizeof(v));
+        return v;
+    }
+    return ps2RdSlow64(rdram, ctx, runtime, addr);
+}
+
+template <typename RuntimeT>
+static PS2_MEM_INLINE __m128i ps2Rd128(uint8_t *rdram, R5900Context *ctx, RuntimeT *runtime, uint32_t addr) // BIG1
+{
+    if (addr <= 0x01FFFFF0u) [[likely]]
+        return _mm_loadu_si128(reinterpret_cast<const __m128i *>(rdram + addr));
+    return ps2RdSlow128(rdram, ctx, runtime, addr);
+}
+
+template <typename RuntimeT>
+PS2_NOINLINE inline uint8_t ps2RdSlowP8(uint8_t *rdram, R5900Context *ctx, RuntimeT *runtime, uint32_t pcv, uint32_t addr) // BIG1
+{
+    if (RuntimeT::isSpecialAddress(addr))
+    {
+        ctx->pc = pcv;
+        return runtime->Load8(rdram, ctx, addr);
+    }
+    return Ps2FastRead8(rdram, addr);
+}
+
+template <typename RuntimeT>
+PS2_NOINLINE inline uint16_t ps2RdSlowP16(uint8_t *rdram, R5900Context *ctx, RuntimeT *runtime, uint32_t pcv, uint32_t addr) // BIG1
+{
+    if (RuntimeT::isSpecialAddress(addr))
+    {
+        ctx->pc = pcv;
+        return runtime->Load16(rdram, ctx, addr);
+    }
+    return Ps2FastRead16(rdram, addr);
+}
+
+template <typename RuntimeT>
+PS2_NOINLINE inline uint32_t ps2RdSlowP32(uint8_t *rdram, R5900Context *ctx, RuntimeT *runtime, uint32_t pcv, uint32_t addr) // BIG1
+{
+    if (RuntimeT::isSpecialAddress(addr))
+    {
+        ctx->pc = pcv;
+        return runtime->Load32(rdram, ctx, addr);
+    }
+    return Ps2FastRead32(rdram, addr);
+}
+
+template <typename RuntimeT>
+PS2_NOINLINE inline uint64_t ps2RdSlowP64(uint8_t *rdram, R5900Context *ctx, RuntimeT *runtime, uint32_t pcv, uint32_t addr) // BIG1
+{
+    if (RuntimeT::isSpecialAddress(addr))
+    {
+        ctx->pc = pcv;
+        return runtime->Load64(rdram, ctx, addr);
+    }
+    return Ps2FastRead64(rdram, addr);
+}
+
+template <typename RuntimeT>
+PS2_NOINLINE inline __m128i ps2RdSlowP128(uint8_t *rdram, R5900Context *ctx, RuntimeT *runtime, uint32_t pcv, uint32_t addr) // BIG1
+{
+    if (RuntimeT::isSpecialAddress(addr))
+    {
+        ctx->pc = pcv;
+        return runtime->Load128(rdram, ctx, addr);
+    }
+    return Ps2FastRead128(rdram, addr);
+}
+
+template <typename RuntimeT>
+static PS2_MEM_INLINE uint8_t ps2RdP8(uint8_t *rdram, R5900Context *ctx, RuntimeT *runtime, uint32_t pcv, uint32_t addr) // BIG1
+{
+    if (addr <= 0x01FFFFF0u) [[likely]]
+        return rdram[addr];
+    return ps2RdSlowP8(rdram, ctx, runtime, pcv, addr);
+}
+
+template <typename RuntimeT>
+static PS2_MEM_INLINE uint16_t ps2RdP16(uint8_t *rdram, R5900Context *ctx, RuntimeT *runtime, uint32_t pcv, uint32_t addr) // BIG1
+{
+    if (addr <= 0x01FFFFF0u) [[likely]]
+    {
+        uint16_t v;
+        std::memcpy(&v, rdram + addr, sizeof(v));
+        return v;
+    }
+    return ps2RdSlowP16(rdram, ctx, runtime, pcv, addr);
+}
+
+template <typename RuntimeT>
+static PS2_MEM_INLINE uint32_t ps2RdP32(uint8_t *rdram, R5900Context *ctx, RuntimeT *runtime, uint32_t pcv, uint32_t addr) // BIG1
+{
+    if (addr <= 0x01FFFFF0u) [[likely]]
+    {
+        uint32_t v;
+        std::memcpy(&v, rdram + addr, sizeof(v));
+        return v;
+    }
+    return ps2RdSlowP32(rdram, ctx, runtime, pcv, addr);
+}
+
+template <typename RuntimeT>
+static PS2_MEM_INLINE uint64_t ps2RdP64(uint8_t *rdram, R5900Context *ctx, RuntimeT *runtime, uint32_t pcv, uint32_t addr) // BIG1
+{
+    if (addr <= 0x01FFFFF0u) [[likely]]
+    {
+        uint64_t v;
+        std::memcpy(&v, rdram + addr, sizeof(v));
+        return v;
+    }
+    return ps2RdSlowP64(rdram, ctx, runtime, pcv, addr);
+}
+
+template <typename RuntimeT>
+static PS2_MEM_INLINE __m128i ps2RdP128(uint8_t *rdram, R5900Context *ctx, RuntimeT *runtime, uint32_t pcv, uint32_t addr) // BIG1
+{
+    if (addr <= 0x01FFFFF0u) [[likely]]
+        return _mm_loadu_si128(reinterpret_cast<const __m128i *>(rdram + addr));
+    return ps2RdSlowP128(rdram, ctx, runtime, pcv, addr);
+}
+
+template <typename RuntimeT>
+PS2_NOINLINE inline void ps2WrSlow8(uint8_t *rdram, R5900Context *ctx, RuntimeT *runtime, uint32_t addr, uint8_t val)
+{
+    if (RuntimeT::isSpecialAddress(addr))
+        runtime->Store8(rdram, ctx, addr, val);
+    else
+        Ps2FastWrite8(rdram, addr, val);
+}
+
+template <typename RuntimeT>
+PS2_NOINLINE inline void ps2WrSlow16(uint8_t *rdram, R5900Context *ctx, RuntimeT *runtime, uint32_t addr, uint16_t val)
+{
+    if (RuntimeT::isSpecialAddress(addr))
+        runtime->Store16(rdram, ctx, addr, val);
+    else
+        Ps2FastWrite16(rdram, addr, val);
+}
+
+template <typename RuntimeT>
+PS2_NOINLINE inline void ps2WrSlow32(uint8_t *rdram, R5900Context *ctx, RuntimeT *runtime, uint32_t addr, uint32_t val)
+{
+    if (RuntimeT::isSpecialAddress(addr))
+        runtime->Store32(rdram, ctx, addr, val);
+    else
+        Ps2FastWrite32(rdram, addr, val);
+}
+
+template <typename RuntimeT>
+PS2_NOINLINE inline void ps2WrSlow64(uint8_t *rdram, R5900Context *ctx, RuntimeT *runtime, uint32_t addr, uint64_t val)
+{
+    if (RuntimeT::isSpecialAddress(addr))
+        runtime->Store64(rdram, ctx, addr, val);
+    else
+        Ps2FastWrite64(rdram, addr, val);
+}
+
+template <typename RuntimeT>
+PS2_NOINLINE inline void ps2WrSlow128(uint8_t *rdram, R5900Context *ctx, RuntimeT *runtime, uint32_t addr, __m128i val)
+{
+    if (RuntimeT::isSpecialAddress(addr))
+        runtime->Store128(rdram, ctx, addr, val);
+    else
+        Ps2FastWrite128(rdram, addr, val);
+}
+
+template <typename RuntimeT>
+PS2_NOINLINE inline void ps2WrSlowP8(uint8_t *rdram, R5900Context *ctx, RuntimeT *runtime, uint32_t pcv, uint32_t addr, uint8_t val)
+{
+    if (RuntimeT::isSpecialAddress(addr))
+    {
+        ctx->pc = pcv;
+        runtime->Store8(rdram, ctx, addr, val);
+    }
+    else
+    {
+        Ps2FastWrite8(rdram, addr, val);
+    }
+}
+
+template <typename RuntimeT>
+PS2_NOINLINE inline void ps2WrSlowP16(uint8_t *rdram, R5900Context *ctx, RuntimeT *runtime, uint32_t pcv, uint32_t addr, uint16_t val)
+{
+    if (RuntimeT::isSpecialAddress(addr))
+    {
+        ctx->pc = pcv;
+        runtime->Store16(rdram, ctx, addr, val);
+    }
+    else
+    {
+        Ps2FastWrite16(rdram, addr, val);
+    }
+}
+
+template <typename RuntimeT>
+PS2_NOINLINE inline void ps2WrSlowP32(uint8_t *rdram, R5900Context *ctx, RuntimeT *runtime, uint32_t pcv, uint32_t addr, uint32_t val)
+{
+    if (RuntimeT::isSpecialAddress(addr))
+    {
+        ctx->pc = pcv;
+        runtime->Store32(rdram, ctx, addr, val);
+    }
+    else
+    {
+        Ps2FastWrite32(rdram, addr, val);
+    }
+}
+
+template <typename RuntimeT>
+PS2_NOINLINE inline void ps2WrSlowP64(uint8_t *rdram, R5900Context *ctx, RuntimeT *runtime, uint32_t pcv, uint32_t addr, uint64_t val)
+{
+    if (RuntimeT::isSpecialAddress(addr))
+    {
+        ctx->pc = pcv;
+        runtime->Store64(rdram, ctx, addr, val);
+    }
+    else
+    {
+        Ps2FastWrite64(rdram, addr, val);
+    }
+}
+
+template <typename RuntimeT>
+PS2_NOINLINE inline void ps2WrSlowP128(uint8_t *rdram, R5900Context *ctx, RuntimeT *runtime, uint32_t pcv, uint32_t addr, __m128i val)
+{
+    if (RuntimeT::isSpecialAddress(addr))
+    {
+        ctx->pc = pcv;
+        runtime->Store128(rdram, ctx, addr, val);
+    }
+    else
+    {
+        Ps2FastWrite128(rdram, addr, val);
+    }
+}
+
+#define READ8(addr) ps2Rd8(rdram, ctx, runtime, (uint32_t)(addr))
+#define READ16(addr) ps2Rd16(rdram, ctx, runtime, (uint32_t)(addr))
+#define READ32(addr) ps2Rd32(rdram, ctx, runtime, (uint32_t)(addr))
+#define READ64(addr) ps2Rd64(rdram, ctx, runtime, (uint32_t)(addr))
+#define READ128(addr) ps2Rd128(rdram, ctx, runtime, (uint32_t)(addr))
+
+#define READ8P(pcv, addr) ps2RdP8(rdram, ctx, runtime, (uint32_t)(pcv), (uint32_t)(addr))
+#define READ16P(pcv, addr) ps2RdP16(rdram, ctx, runtime, (uint32_t)(pcv), (uint32_t)(addr))
+#define READ32P(pcv, addr) ps2RdP32(rdram, ctx, runtime, (uint32_t)(pcv), (uint32_t)(addr))
+#define READ64P(pcv, addr) ps2RdP64(rdram, ctx, runtime, (uint32_t)(pcv), (uint32_t)(addr))
+#define READ128P(pcv, addr) ps2RdP128(rdram, ctx, runtime, (uint32_t)(pcv), (uint32_t)(addr))
+
+#define WRITE8(addr, val)                                 \
+    do                                                    \
+    {                                                     \
+        const uint32_t _addr = (uint32_t)(addr);          \
+        const uint8_t _val = (uint8_t)(val);              \
+        if (_addr <= 0x01FFFFF0u) [[likely]]              \
+            rdram[_addr] = _val;                          \
+        else                                              \
+            ps2WrSlow8(rdram, ctx, runtime, _addr, _val); \
+    } while (0)
+
+#define WRITE16(addr, val)                                     \
+    do                                                         \
+    {                                                          \
+        const uint32_t _addr = (uint32_t)(addr);               \
+        const uint16_t _val = (uint16_t)(val);                 \
+        if (_addr <= 0x01FFFFF0u) [[likely]]                   \
+            std::memcpy(rdram + _addr, &_val, sizeof(_val));   \
+        else                                                   \
+            ps2WrSlow16(rdram, ctx, runtime, _addr, _val);     \
+    } while (0)
+
+#define WRITE32(addr, val)                                     \
+    do                                                         \
+    {                                                          \
+        const uint32_t _addr = (uint32_t)(addr);               \
+        const uint32_t _val = (uint32_t)(val);                 \
+        if (_addr <= 0x01FFFFF0u) [[likely]]                   \
+            std::memcpy(rdram + _addr, &_val, sizeof(_val));   \
+        else                                                   \
+            ps2WrSlow32(rdram, ctx, runtime, _addr, _val);     \
+    } while (0)
+
+#define WRITE64(addr, val)                                     \
+    do                                                         \
+    {                                                          \
+        const uint32_t _addr = (uint32_t)(addr);               \
+        const uint64_t _val = (uint64_t)(val);                 \
+        if (_addr <= 0x01FFFFF0u) [[likely]]                   \
+            std::memcpy(rdram + _addr, &_val, sizeof(_val));   \
+        else                                                   \
+            ps2WrSlow64(rdram, ctx, runtime, _addr, _val);     \
+    } while (0)
+
+#define WRITE128(addr, val)                                                     \
+    do                                                                          \
+    {                                                                           \
+        const uint32_t _addr = (uint32_t)(addr);                                \
+        const __m128i _val = (val);                                             \
+        if (_addr <= 0x01FFFFF0u) [[likely]]                                    \
+            _mm_storeu_si128(reinterpret_cast<__m128i *>(rdram + _addr), _val); \
+        else                                                                    \
+            ps2WrSlow128(rdram, ctx, runtime, _addr, _val);                     \
+    } while (0)
+
+#define WRITE8P(pcv, addr, val)                                             \
+    do                                                                      \
+    {                                                                       \
+        const uint32_t _addr = (uint32_t)(addr);                            \
+        const uint8_t _val = (uint8_t)(val);                                \
+        if (_addr <= 0x01FFFFF0u) [[likely]]                                \
+            rdram[_addr] = _val;                                            \
+        else                                                                \
+            ps2WrSlowP8(rdram, ctx, runtime, (uint32_t)(pcv), _addr, _val); \
+    } while (0)
+
+#define WRITE16P(pcv, addr, val)                                             \
+    do                                                                       \
+    {                                                                        \
+        const uint32_t _addr = (uint32_t)(addr);                             \
+        const uint16_t _val = (uint16_t)(val);                               \
+        if (_addr <= 0x01FFFFF0u) [[likely]]                                 \
+            std::memcpy(rdram + _addr, &_val, sizeof(_val));                 \
+        else                                                                 \
+            ps2WrSlowP16(rdram, ctx, runtime, (uint32_t)(pcv), _addr, _val); \
+    } while (0)
+
+#define WRITE32P(pcv, addr, val)                                             \
+    do                                                                       \
+    {                                                                        \
+        const uint32_t _addr = (uint32_t)(addr);                             \
+        const uint32_t _val = (uint32_t)(val);                               \
+        if (_addr <= 0x01FFFFF0u) [[likely]]                                 \
+            std::memcpy(rdram + _addr, &_val, sizeof(_val));                 \
+        else                                                                 \
+            ps2WrSlowP32(rdram, ctx, runtime, (uint32_t)(pcv), _addr, _val); \
+    } while (0)
+
+#define WRITE64P(pcv, addr, val)                                             \
+    do                                                                       \
+    {                                                                        \
+        const uint32_t _addr = (uint32_t)(addr);                             \
+        const uint64_t _val = (uint64_t)(val);                               \
+        if (_addr <= 0x01FFFFF0u) [[likely]]                                 \
+            std::memcpy(rdram + _addr, &_val, sizeof(_val));                 \
+        else                                                                 \
+            ps2WrSlowP64(rdram, ctx, runtime, (uint32_t)(pcv), _addr, _val); \
+    } while (0)
+
+#define WRITE128P(pcv, addr, val)                                               \
+    do                                                                          \
+    {                                                                           \
+        const uint32_t _addr = (uint32_t)(addr);                                \
+        const __m128i _val = (val);                                             \
+        if (_addr <= 0x01FFFFF0u) [[likely]]                                    \
+            _mm_storeu_si128(reinterpret_cast<__m128i *>(rdram + _addr), _val); \
+        else                                                                    \
+            ps2WrSlowP128(rdram, ctx, runtime, (uint32_t)(pcv), _addr, _val);   \
+    } while (0)
+#endif // BIG1
 
 // Packed Compare Greater Than (PCGT)
 #define PS2_PCGTW(a, b) _mm_cmpgt_epi32((__m128i)(a), (__m128i)(b))
@@ -1110,22 +1563,72 @@ inline int32_t ps2_f2i_trunc(float f)
 #define FPU_CVT_S_L(a) ((float)(int64_t)(a))
 #define FPU_CVT_W_S(a) ps2_f2i_trunc((float)(a))
 #define FPU_CVT_L_S(a) ((int64_t)(float)(a))
+inline int32_t ps2_fkey(float x) // BIG1
+{
+    const uint32_t bits = std::bit_cast<uint32_t>(x);
+    const uint32_t mag = bits & 0x7FFFFFFFu;
+    if (mag < 0x00800000u)
+        return 0;
+    return (bits & 0x80000000u) ? -static_cast<int32_t>(mag) : static_cast<int32_t>(mag);
+}
+
+inline float ps2_fmax(float a, float b) // BIG1
+{
+    const int32_t ia = std::bit_cast<int32_t>(a);
+    const int32_t ib = std::bit_cast<int32_t>(b);
+    const int32_t r = ((ia & ib) < 0) ? (ia < ib ? ia : ib) : (ia > ib ? ia : ib);
+    return std::bit_cast<float>(r);
+}
+
+inline float ps2_fmin(float a, float b) // BIG1
+{
+    const int32_t ia = std::bit_cast<int32_t>(a);
+    const int32_t ib = std::bit_cast<int32_t>(b);
+    const int32_t r = ((ia & ib) < 0) ? (ia > ib ? ia : ib) : (ia < ib ? ia : ib);
+    return std::bit_cast<float>(r);
+}
+
+inline __m128 ps2_vmax(__m128 a, __m128 b) // BIG1
+{
+    const __m128i ia = _mm_castps_si128(a);
+    const __m128i ib = _mm_castps_si128(b);
+    const __m128i mn = _mm_min_epi32(ia, ib);
+    const __m128i mx = _mm_max_epi32(ia, ib);
+    const __m128i both_neg = _mm_and_si128(ia, ib);
+    return _mm_blendv_ps(_mm_castsi128_ps(mx), _mm_castsi128_ps(mn), _mm_castsi128_ps(both_neg));
+}
+
+inline __m128 ps2_vmin(__m128 a, __m128 b) // BIG1
+{
+    const __m128i ia = _mm_castps_si128(a);
+    const __m128i ib = _mm_castps_si128(b);
+    const __m128i mn = _mm_min_epi32(ia, ib);
+    const __m128i mx = _mm_max_epi32(ia, ib);
+    const __m128i both_neg = _mm_and_si128(ia, ib);
+    return _mm_blendv_ps(_mm_castsi128_ps(mn), _mm_castsi128_ps(mx), _mm_castsi128_ps(both_neg));
+}
+
+#define FPU_MAX_S(a, b) ps2_fmax((float)(a), (float)(b)) // BIG1
+#define FPU_MIN_S(a, b) ps2_fmin((float)(a), (float)(b)) // BIG1
+#define PS2_VMAX(a, b) ps2_vmax((__m128)(a), (__m128)(b)) // BIG1
+#define PS2_VMIN(a, b) ps2_vmin((__m128)(a), (__m128)(b)) // BIG1
+
 #define FPU_C_F_S(a, b) (0)
-#define FPU_C_UN_S(a, b) (isnan((float)(a)) || isnan((float)(b)))
-#define FPU_C_EQ_S(a, b) ((float)(a) == (float)(b))
-#define FPU_C_UEQ_S(a, b) ((float)(a) == (float)(b) || isnan((float)(a)) || isnan((float)(b)))
-#define FPU_C_OLT_S(a, b) ((float)(a) < (float)(b))
-#define FPU_C_ULT_S(a, b) ((float)(a) < (float)(b) || isnan((float)(a)) || isnan((float)(b)))
-#define FPU_C_OLE_S(a, b) ((float)(a) <= (float)(b))
-#define FPU_C_ULE_S(a, b) ((float)(a) <= (float)(b) || isnan((float)(a)) || isnan((float)(b)))
+#define FPU_C_UN_S(a, b) (0) // BIG1
+#define FPU_C_EQ_S(a, b) (ps2_fkey((float)(a)) == ps2_fkey((float)(b))) // BIG1
+#define FPU_C_UEQ_S(a, b) (ps2_fkey((float)(a)) == ps2_fkey((float)(b))) // BIG1
+#define FPU_C_OLT_S(a, b) (ps2_fkey((float)(a)) < ps2_fkey((float)(b))) // BIG1
+#define FPU_C_ULT_S(a, b) (ps2_fkey((float)(a)) < ps2_fkey((float)(b))) // BIG1
+#define FPU_C_OLE_S(a, b) (ps2_fkey((float)(a)) <= ps2_fkey((float)(b))) // BIG1
+#define FPU_C_ULE_S(a, b) (ps2_fkey((float)(a)) <= ps2_fkey((float)(b))) // BIG1
 #define FPU_C_SF_S(a, b) (0)
-#define FPU_C_NGLE_S(a, b) (isnan((float)(a)) || isnan((float)(b)))
-#define FPU_C_SEQ_S(a, b) ((float)(a) == (float)(b))
-#define FPU_C_NGL_S(a, b) ((float)(a) == (float)(b) || isnan((float)(a)) || isnan((float)(b)))
-#define FPU_C_LT_S(a, b) ((float)(a) < (float)(b))
-#define FPU_C_NGE_S(a, b) ((float)(a) < (float)(b) || isnan((float)(a)) || isnan((float)(b)))
-#define FPU_C_LE_S(a, b) ((float)(a) <= (float)(b))
-#define FPU_C_NGT_S(a, b) ((float)(a) <= (float)(b) || isnan((float)(a)) || isnan((float)(b)))
+#define FPU_C_NGLE_S(a, b) (0) // BIG1
+#define FPU_C_SEQ_S(a, b) (ps2_fkey((float)(a)) == ps2_fkey((float)(b))) // BIG1
+#define FPU_C_NGL_S(a, b) (ps2_fkey((float)(a)) == ps2_fkey((float)(b))) // BIG1
+#define FPU_C_LT_S(a, b) (ps2_fkey((float)(a)) < ps2_fkey((float)(b))) // BIG1
+#define FPU_C_NGE_S(a, b) (ps2_fkey((float)(a)) < ps2_fkey((float)(b))) // BIG1
+#define FPU_C_LE_S(a, b) (ps2_fkey((float)(a)) <= ps2_fkey((float)(b))) // BIG1
+#define FPU_C_NGT_S(a, b) (ps2_fkey((float)(a)) <= ps2_fkey((float)(b))) // BIG1
 
 // QFSRV: Quadword Funnel Shift Right Variable
 // Concatenates rs || rt (256 bits) and right-shifts by SA bits, taking lower 128 bits.
@@ -1156,6 +1659,18 @@ inline __m128i ps2_qfsrv(__m128i rs, __m128i rt, uint32_t sa)
         return result;
     }
     // sa is 1..127: result = (rs || rt) >> sa, lower 128 bits
+    if ((sa & 7u) == 0u) // BIG1
+    {
+        static const uint8_t T[48] = {
+            0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+            0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80
+        };
+        const uint32_t n = sa >> 3;
+        const __m128i lo = _mm_shuffle_epi8(rt, _mm_loadu_si128(reinterpret_cast<const __m128i *>(T + 16 + n)));
+        const __m128i hi = _mm_shuffle_epi8(rs, _mm_loadu_si128(reinterpret_cast<const __m128i *>(T + n)));
+        return _mm_or_si128(lo, hi);
+    }
     uint32_t byteShift = sa / 8;
     uint32_t bitShift = sa % 8;
     alignas(16) uint8_t combined[32];
@@ -1215,8 +1730,8 @@ inline __m128i ps2_qfsrv(__m128i rs, __m128i rt, uint32_t sa)
 #define PS2_PROT3W(rs) _mm_shuffle_epi32(rs, _MM_SHUFFLE(3, 0, 2, 1)) // C162/C316: rotates only the low 3 words
 
 // Additional VU0 operations
-#define PS2_VSQRT(x) sqrtf(x)
-#define PS2_VRSQRT(x) (1.0f / sqrtf(x))
+#define PS2_VSQRT(x) ps2_fsqrt((float)(x)) // BIG1
+#define PS2_VRSQRT(x) ps2_frsqrt(1.0f, (float)(x)) // BIG1
 
 // PERF-IH: GPR lanes are read/written as plain scalars (one mov) instead of a 128-bit load + extract or load + blend + store.
 // Lane 0 of r[n] is bytes 0..7 (little endian); the upper 64 bits are never touched by the scalar writes.
