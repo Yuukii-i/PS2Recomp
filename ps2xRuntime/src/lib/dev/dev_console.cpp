@@ -3,21 +3,54 @@
 #include "ps2_runtime_macros.h"
 #include "ps2_dcall.h"
 
+#include <algorithm> // DEV-BENCH1
 #include <atomic>
 #include <chrono>
+#include <cmath> // DEV-TP2
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque> // DEV-SPAWN1
 #include <filesystem>
 #include <mutex>
 #include <sstream>
 #include <string>
 #include <thread>
+#include <unordered_map> // DEV-SPAWN1
 #include <vector>
 
+#ifndef NOMINMAX // DEV-BENCH1
+#define NOMINMAX // DEV-BENCH1
+#endif // DEV-BENCH1
+#ifndef WIN32_LEAN_AND_MEAN // DEV-BENCH1
+#define WIN32_LEAN_AND_MEAN // DEV-BENCH1
+#endif // DEV-BENCH1
+#include <windows.h> // DEV-BENCH1
+
 extern void ps2xSafeLog(const char *fmt, ...); // FEAT-DF
+extern void ps2xFreeCamHoldPose(bool on, const float pos[3], const float fwd[3]); // DEV-BENCH1
+extern bool ps2xFreeCamGetGameCamera(float eye[3], float fwd[3]); // DEV-BENCH1
 extern std::atomic<int> g_mcPendingChoice;     // FEAT-DF (defined in RPC.cpp, FEAT-DE)
+extern const bool g_callRecEnabled;            // DEV-REC1
+extern void ps2xCallRecRequestStart();         // DEV-REC1
+extern void ps2xCallRecRequestStop(const std::string &name); // DEV-REC1
+extern bool g_nativePose;                                  // NATIVE-POSE1
+extern std::atomic<uint64_t> g_nativePoseCalls;            // NATIVE-POSE1
+extern std::atomic<uint64_t> g_nativePoseChannels;         // NATIVE-POSE1
+extern std::atomic<uint64_t> g_nativePoseTrig;             // NATIVE-POSE1
+extern bool g_nativeSkin;                                  // NATIVE-SKIN1
+extern std::atomic<uint64_t> g_nativeSkinBlocks;           // NATIVE-SKIN1
+extern std::atomic<uint64_t> g_nativeSkinVerts;            // NATIVE-SKIN1
+extern std::atomic<uint64_t> g_nativeSkinPairs;            // NATIVE-SKIN1
+extern std::atomic<uint64_t> g_nativeSkinMaxVerts;         // NATIVE-SKIN1
+extern std::atomic<uint32_t> g_nativeSkinIrqFallback;      // NATIVE-SKIN1B
+extern bool g_nativeDraw;                                  // NATIVE-DRAW1
+extern std::atomic<uint64_t> g_nativeDrawCalls;            // NATIVE-DRAW1
+extern std::atomic<uint64_t> g_nativeDrawNative;           // NATIVE-DRAW1
+extern std::atomic<uint64_t> g_nativeDrawFallback;         // NATIVE-DRAW1
+extern std::atomic<uint64_t> g_nativeDrawFallbackReasons[5]; // NATIVE-DRAW1
+extern const char *const kNativeDrawFallbackNames[5];      // NATIVE-DRAW1
 std::atomic<uint32_t> g_devWarpSeq{0u};        // PROBE-RD78
 
 namespace
@@ -28,6 +61,17 @@ constexpr uint32_t kNewAreaSceneFn = 0x0020C378u; // FEAT-DF
 constexpr uint32_t kTransitionFn = 0x00208BF4u;   // FEAT-DF
 constexpr uint32_t kSceneMgrGlobal = 0x00635530u; // FEAT-DF
 constexpr uint32_t kAreaVtable = 0x006ADE10u;     // FEAT-DF
+constexpr uint32_t kPlayerPosAddr1 = 0x00647B00u; // DEV-TP1
+constexpr uint32_t kPlayerPosAddr2 = 0x00785BC0u; // DEV-TP1
+constexpr uint32_t kPlayerVtable = 0x006B19A8u;   // DEV-TP2
+constexpr uint32_t kCreateMonkeyFn = 0x00315A0Cu; // DEV-SPAWN1
+constexpr uint32_t kSpawnEnemyRecordFn = 0x004C30E4u; // DEV-SPAWN1C
+constexpr uint32_t kMonkeyVtable = 0x006B1498u;   // DEV-SPAWN1
+constexpr float kDefaultSpawnDistance = 40.0f;    // DEV-SPAWN1
+constexpr char kDefaultEnemyType[] = "zak_gnd_nrm"; // DEV-SPAWN1
+constexpr float kPlayerLookAtYOffset = 17.5f;     // DEV-TP2
+constexpr size_t kMaxWhereAddrs = 12u;            // DEV-TP1
+constexpr size_t kMaxCapSlots = 8u;               // DEV-TP1
 
 struct PendingWarp // FEAT-DF
 {
@@ -36,10 +80,161 @@ struct PendingWarp // FEAT-DF
     char spawn[32]{};
 };
 
+struct PendingTp // DEV-TP1
+{
+    bool active = false;
+    float pos[3]{};
+};
+
+enum class CapFilter : uint8_t // NATIVE-DRAW1E
+{
+    None = 0,
+    Blend = 1,
+    Uv = 2,
+};
+
+const char *capFilterName(CapFilter filter) // NATIVE-DRAW1E
+{
+    switch (filter)
+    {
+    case CapFilter::Blend:
+        return "blend";
+    case CapFilter::Uv:
+        return "uv";
+    default:
+        return "none";
+    }
+}
+
+struct PendingCap // DEV-TP1
+{
+    uint32_t pc = 0u;
+    uint32_t skip = 200u;
+    uint32_t count = 4u;
+    CapFilter filter = CapFilter::None; // NATIVE-DRAW1E
+};
+
+struct PendingSpawn // DEV-SPAWN1
+{
+    bool isMonkey = true;
+    bool autoName = false;
+    char name[32]{};
+    float distance = kDefaultSpawnDistance;
+};
+
+struct SavedGuestRegs // DEV-SPAWN1
+{
+    __m128i r[32]{};
+    uint64_t hi = 0u;
+    uint64_t lo = 0u;
+    uint64_t hi1 = 0u;
+    uint64_t lo1 = 0u;
+    uint32_t sa = 0u;
+    __m128 vu0_vf[32]{};
+    uint16_t vi[16]{};
+    float vu0_q = 0.0f;
+    float vu0_p = 0.0f;
+    float vu0_i = 0.0f;
+    __m128 vu0_r{};
+    __m128 vu0_acc{};
+    uint16_t vu0_status = 0u;
+    uint32_t vu0_mac_flags = 0u;
+    uint32_t vu0_clip_flags = 0u;
+    uint32_t vu0_clip_flags2 = 0u;
+    float vu0_cf[4]{};
+    uint32_t cop2_ccr[32]{};
+    float f[32]{};
+    float f_acc = 0.0f;
+    uint32_t fcr31 = 0u;
+    bool in_delay_slot = false;
+    uint32_t branch_pc = 0u;
+};
+
+struct CapSlot // DEV-TP1
+{
+    bool active = false;
+    uint32_t pc = 0u;
+    uint32_t skip = 200u;
+    uint32_t count = 4u;
+    CapFilter filter = CapFilter::None; // NATIVE-DRAW1E
+    uint32_t calls = 0u;
+    uint32_t captured = 0u;
+    PS2Runtime::RecompiledFunction orig = nullptr;
+};
+
 std::mutex s_warpMutex;                       // FEAT-DF
 PendingWarp s_pendingWarp;                    // FEAT-DF
 std::atomic<bool> s_warpPending{false};       // FEAT-DF
 std::atomic<bool> s_consoleInstalled{false};  // FEAT-DF
+
+std::atomic<bool> s_wherePending{false};      // DEV-TP1
+std::mutex s_tpMutex;                         // DEV-TP1
+PendingTp s_pendingTp;                        // DEV-TP1
+std::atomic<bool> s_tpPending{false};         // DEV-TP1
+uint32_t s_tpPlayerObj = 0u;                  // DEV-TP2
+float s_tpTargetPos[3]{};                     // DEV-TP1
+int s_tpWriteFramesLeft = 0;                  // DEV-TP1
+int s_tpCheckFramesLeft = 0;                  // DEV-TP1
+
+std::mutex s_capMutex;                        // DEV-TP1
+std::vector<PendingCap> s_pendingCaps;        // DEV-TP1
+std::atomic<bool> s_capPending{false};        // DEV-TP1
+CapSlot s_capSlots[kMaxCapSlots]{};           // DEV-TP1
+thread_local bool t_isGameThread = false;     // DEV-TP1
+
+std::mutex s_spawnMutex;                                         // DEV-SPAWN1
+std::deque<PendingSpawn> s_spawnQueue;                           // DEV-SPAWN1
+std::atomic<bool> s_spawnPending{false};                         // DEV-SPAWN1
+std::atomic<bool> s_countPending{false};                         // DEV-SPAWN1
+std::unordered_map<std::string, std::vector<std::string>> s_stageMonkeyNames; // DEV-SPAWN1
+std::unordered_map<std::string, size_t> s_stageMonkeyNextIdx;    // DEV-SPAWN1
+uint32_t s_spawnSeq = 0u;                                        // DEV-SPAWN1
+
+struct PendingBench // DEV-BENCH1
+{
+    int monkeys = 30;
+    double seconds = 10.0;
+    double warmup = 5.0;
+    float pos[3]{};
+    float eye[3]{};
+    float fwd[3]{};
+};
+
+enum class BenchPhase : uint8_t // DEV-BENCH1
+{
+    Idle = 0,
+    WaitSpawns = 1,
+    Warmup = 2,
+    Measure = 3
+};
+
+std::atomic<bool> s_benchSavePending{false};                      // DEV-BENCH1
+std::atomic<bool> s_benchStartPending{false};                     // DEV-BENCH1
+std::atomic<bool> s_benchRunning{false};                          // DEV-BENCH1
+std::mutex s_benchMutex;                                          // DEV-BENCH1
+PendingBench s_pendingBench;                                      // DEV-BENCH1
+BenchPhase s_benchPhase = BenchPhase::Idle;                       // DEV-BENCH1
+int s_benchMonkeys = 30;                                          // DEV-BENCH1
+double s_benchMeasureSec = 10.0;                                  // DEV-BENCH1
+double s_benchWarmupSec = 5.0;                                    // DEV-BENCH1
+std::chrono::steady_clock::time_point s_benchPhaseStart{};        // DEV-BENCH1
+std::chrono::steady_clock::time_point s_benchLastFrame{};         // DEV-BENCH1
+std::vector<double> s_benchFrameMs;                               // DEV-BENCH1
+uint64_t s_benchStartThreadTicks = 0u;                            // DEV-BENCH1
+uint64_t s_benchStartProcTicks = 0u;                              // DEV-BENCH1
+
+enum class SpawnState : uint8_t // DEV-SPAWN1
+{
+    Idle = 0,
+    CallingSpawn = 1
+};
+
+SpawnState s_spawnState = SpawnState::Idle; // DEV-SPAWN1
+SavedGuestRegs s_savedSpawnRegs{};          // DEV-SPAWN1
+bool s_activeSpawnIsMonkey = true;          // DEV-SPAWN1
+char s_activeSpawnName[32]{};               // DEV-SPAWN1
+char s_activeEnemyInstName[32]{};           // DEV-SPAWN1B
+float s_activeSpawnPos[3]{};                // DEV-SPAWN1
 
 PS2Runtime::RecompiledFunction s_origAreaUpdate = nullptr; // FEAT-DF
 
@@ -78,9 +273,641 @@ std::string readGuestCString32(const uint8_t *rdram, uint32_t addr) // FEAT-DF
     return std::string(buf);
 }
 
-void handleWhereCommand(PS2Runtime &rt) // FEAT-DF
+std::string readCurrentStageName(const uint8_t *rdram) // DEV-SPAWN1
 {
-    const uint8_t *rdram = rt.memory().getRDRAM();
+    uint32_t scene = 0u;
+    if (rdram && kSceneMgrGlobal + 4u <= PS2_RAM_SIZE)
+    {
+        std::memcpy(&scene, rdram + kSceneMgrGlobal, sizeof(scene));
+    }
+    if (rdram && scene != 0u && scene + 4u <= PS2_RAM_SIZE)
+    {
+        uint32_t vtable = 0u;
+        std::memcpy(&vtable, rdram + scene, sizeof(vtable));
+        if (vtable == kAreaVtable && scene + 0x50u <= PS2_RAM_SIZE)
+        {
+            return readGuestCString32(rdram, scene + 0x10u);
+        }
+    }
+    return {};
+}
+
+size_t scanLiveMonkeys(const uint8_t *rdram, std::vector<std::string> *outNames) // DEV-SPAWN1
+{
+    if (outNames)
+    {
+        outNames->clear();
+    }
+    if (!rdram)
+    {
+        return 0u;
+    }
+
+    size_t count = 0u;
+    for (uint32_t addr = 0u; addr + 0x40u <= PS2_RAM_SIZE; addr += 16u)
+    {
+        uint32_t vtable = 0u;
+        std::memcpy(&vtable, rdram + addr, sizeof(vtable));
+        if (vtable != kMonkeyVtable)
+        {
+            continue;
+        }
+
+        char rawName[32]{};
+        std::memcpy(rawName, rdram + addr + 0x10u, sizeof(rawName));
+
+        size_t len = 0u;
+        bool printable = true;
+        while (len < sizeof(rawName) && rawName[len] != '\0')
+        {
+            const unsigned char c = static_cast<unsigned char>(rawName[len]);
+            if (c < 0x20u || c > 0x7Eu)
+            {
+                printable = false;
+                break;
+            }
+            ++len;
+        }
+        if (!printable || len == sizeof(rawName) || len < 4u || std::memcmp(rawName, "ape_", 4u) != 0)
+        {
+            continue;
+        }
+
+        ++count;
+        if (outNames)
+        {
+            outNames->emplace_back(rawName, len);
+        }
+    }
+    return count;
+}
+
+bool resolveAutoMonkeyName(const uint8_t *rdram, char (&outName)[32]) // DEV-SPAWN1
+{
+    std::vector<std::string> liveNames;
+    scanLiveMonkeys(rdram, &liveNames);
+
+    const std::string stage = readCurrentStageName(rdram);
+    std::vector<std::string> &cached = s_stageMonkeyNames[stage];
+    for (const std::string &name : liveNames)
+    {
+        bool found = false;
+        for (const std::string &existing : cached)
+        {
+            if (existing == name)
+            {
+                found = true;
+                break;
+            }
+        }
+        if (!found)
+        {
+            cached.push_back(name);
+        }
+    }
+
+    if (cached.empty())
+    {
+        return false;
+    }
+
+    size_t &idx = s_stageMonkeyNextIdx[stage];
+    const std::string &chosen = cached[idx % cached.size()];
+    idx = (idx + 1u) % cached.size();
+    copyZeroPadded32(outName, chosen);
+    return true;
+}
+
+void saveGuestRegs(SavedGuestRegs &dst, const R5900Context *ctx) // DEV-SPAWN1
+{
+    std::memcpy(dst.r, ctx->r, sizeof(dst.r));
+    dst.hi = ctx->hi;
+    dst.lo = ctx->lo;
+    dst.hi1 = ctx->hi1;
+    dst.lo1 = ctx->lo1;
+    dst.sa = ctx->sa;
+    std::memcpy(dst.vu0_vf, ctx->vu0_vf, sizeof(dst.vu0_vf));
+    std::memcpy(dst.vi, ctx->vi, sizeof(dst.vi));
+    dst.vu0_q = ctx->vu0_q;
+    dst.vu0_p = ctx->vu0_p;
+    dst.vu0_i = ctx->vu0_i;
+    dst.vu0_r = ctx->vu0_r;
+    dst.vu0_acc = ctx->vu0_acc;
+    dst.vu0_status = ctx->vu0_status;
+    dst.vu0_mac_flags = ctx->vu0_mac_flags;
+    dst.vu0_clip_flags = ctx->vu0_clip_flags;
+    dst.vu0_clip_flags2 = ctx->vu0_clip_flags2;
+    std::memcpy(dst.vu0_cf, ctx->vu0_cf, sizeof(dst.vu0_cf));
+    std::memcpy(dst.cop2_ccr, ctx->cop2_ccr, sizeof(dst.cop2_ccr));
+    std::memcpy(dst.f, ctx->f, sizeof(dst.f));
+    dst.f_acc = ctx->f_acc;
+    dst.fcr31 = ctx->fcr31;
+    dst.in_delay_slot = ctx->in_delay_slot;
+    dst.branch_pc = ctx->branch_pc;
+}
+
+void restoreGuestRegs(R5900Context *ctx, const SavedGuestRegs &src) // DEV-SPAWN1
+{
+    std::memcpy(ctx->r, src.r, sizeof(ctx->r));
+    ctx->hi = src.hi;
+    ctx->lo = src.lo;
+    ctx->hi1 = src.hi1;
+    ctx->lo1 = src.lo1;
+    ctx->sa = src.sa;
+    std::memcpy(ctx->vu0_vf, src.vu0_vf, sizeof(ctx->vu0_vf));
+    std::memcpy(ctx->vi, src.vi, sizeof(ctx->vi));
+    ctx->vu0_q = src.vu0_q;
+    ctx->vu0_p = src.vu0_p;
+    ctx->vu0_i = src.vu0_i;
+    ctx->vu0_r = src.vu0_r;
+    ctx->vu0_acc = src.vu0_acc;
+    ctx->vu0_status = src.vu0_status;
+    ctx->vu0_mac_flags = src.vu0_mac_flags;
+    ctx->vu0_clip_flags = src.vu0_clip_flags;
+    ctx->vu0_clip_flags2 = src.vu0_clip_flags2;
+    std::memcpy(ctx->vu0_cf, src.vu0_cf, sizeof(ctx->vu0_cf));
+    std::memcpy(ctx->cop2_ccr, src.cop2_ccr, sizeof(ctx->cop2_ccr));
+    std::memcpy(ctx->f, src.f, sizeof(ctx->f));
+    ctx->f_acc = src.f_acc;
+    ctx->fcr31 = src.fcr31;
+    ctx->in_delay_slot = src.in_delay_slot;
+    ctx->branch_pc = src.branch_pc;
+}
+
+bool parseDistanceToken(const std::string &tok, float &outDist) // DEV-SPAWN1
+{
+    char *endPtr = nullptr;
+    const float val = std::strtof(tok.c_str(), &endPtr);
+    if (endPtr == tok.c_str() || *endPtr != '\0' || !std::isfinite(val))
+    {
+        return false;
+    }
+    outDist = val;
+    return true;
+}
+
+void handleCountCommand(const uint8_t *rdram) // DEV-SPAWN1
+{
+    std::vector<std::string> names;
+    const size_t n = scanLiveMonkeys(rdram, &names);
+    std::string joined;
+    for (size_t i = 0u; i < names.size(); ++i)
+    {
+        if (i > 0u)
+        {
+            joined.push_back(',');
+        }
+        joined += names[i];
+    }
+    if (joined.empty())
+    {
+        joined = "(none)";
+    }
+    ps2xSafeLog("[spawn] live monkeys=%zu names=%s\n", n, joined.c_str());
+}
+
+uint64_t benchFiletimeToU64(const FILETIME &ft) // DEV-BENCH1
+{
+    ULARGE_INTEGER u{};
+    u.LowPart = ft.dwLowDateTime;
+    u.HighPart = ft.dwHighDateTime;
+    return static_cast<uint64_t>(u.QuadPart);
+}
+
+uint64_t benchReadThreadCpuTicks() // DEV-BENCH1
+{
+    FILETIME ct{}, et{}, kt{}, ut{};
+    if (!GetThreadTimes(GetCurrentThread(), &ct, &et, &kt, &ut))
+    {
+        return 0u;
+    }
+    return benchFiletimeToU64(kt) + benchFiletimeToU64(ut);
+}
+
+uint64_t benchReadProcCpuTicks() // DEV-BENCH1
+{
+    FILETIME ct{}, et{}, kt{}, ut{};
+    if (!GetProcessTimes(GetCurrentProcess(), &ct, &et, &kt, &ut))
+    {
+        return 0u;
+    }
+    return benchFiletimeToU64(kt) + benchFiletimeToU64(ut);
+}
+
+void startBenchMeasure(std::chrono::steady_clock::time_point now) // DEV-BENCH1
+{
+    s_benchPhase = BenchPhase::Measure;
+    s_benchPhaseStart = now;
+    s_benchLastFrame = now;
+    s_benchFrameMs.clear();
+    s_benchStartThreadTicks = benchReadThreadCpuTicks();
+    s_benchStartProcTicks = benchReadProcCpuTicks();
+}
+
+void handleBenchSave(const uint8_t *rdram) // DEV-BENCH1
+{
+    if (!rdram || kPlayerPosAddr1 + 12u > PS2_RAM_SIZE)
+    {
+        ps2xSafeLog("[bench] save failed: missing rdram\n");
+        return;
+    }
+    float pos[3]{};
+    std::memcpy(pos, rdram + kPlayerPosAddr1, sizeof(pos));
+    float eye[3]{};
+    float fwd[3]{};
+    if (!ps2xFreeCamGetGameCamera(eye, fwd))
+    {
+        ps2xSafeLog("[bench] save failed: no camera seen\n");
+        return;
+    }
+    std::error_code ec;
+    std::filesystem::create_directories("logs", ec);
+    FILE *f = std::fopen("logs/bench_spot.txt", "w");
+    if (!f)
+    {
+        ps2xSafeLog("[bench] save failed: cannot open logs/bench_spot.txt\n");
+        return;
+    }
+    std::fprintf(f, "%.6f %.6f %.6f %.6f %.6f %.6f %.6f %.6f %.6f\n",
+                 pos[0], pos[1], pos[2],
+                 eye[0], eye[1], eye[2],
+                 fwd[0], fwd[1], fwd[2]);
+    std::fclose(f);
+    ps2xSafeLog("[bench] saved pos=%.3f,%.3f,%.3f eye=%.3f,%.3f,%.3f fwd=%.3f,%.3f,%.3f\n",
+                pos[0], pos[1], pos[2],
+                eye[0], eye[1], eye[2],
+                fwd[0], fwd[1], fwd[2]);
+}
+
+void updateBenchOnGameFrame(const uint8_t *rdram) // DEV-BENCH1
+{
+    if (s_benchPhase == BenchPhase::Idle)
+    {
+        return;
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+    if (s_benchPhase == BenchPhase::WaitSpawns)
+    {
+        if (!s_spawnPending.load(std::memory_order_acquire) && s_spawnState == SpawnState::Idle)
+        {
+            if (s_benchWarmupSec > 0.0)
+            {
+                s_benchPhase = BenchPhase::Warmup;
+                s_benchPhaseStart = now;
+            }
+            else
+            {
+                startBenchMeasure(now);
+            }
+        }
+        return;
+    }
+
+    if (s_benchPhase == BenchPhase::Warmup)
+    {
+        const double elapsed = std::chrono::duration<double>(now - s_benchPhaseStart).count();
+        if (elapsed >= s_benchWarmupSec)
+        {
+            startBenchMeasure(now);
+        }
+        return;
+    }
+
+    if (s_benchPhase == BenchPhase::Measure)
+    {
+        const double frameMs = std::chrono::duration<double, std::milli>(now - s_benchLastFrame).count();
+        s_benchLastFrame = now;
+        s_benchFrameMs.push_back(frameMs);
+
+        const double secs = std::chrono::duration<double>(now - s_benchPhaseStart).count();
+        if (secs >= s_benchMeasureSec)
+        {
+            const uint64_t endThreadTicks = benchReadThreadCpuTicks();
+            const uint64_t endProcTicks = benchReadProcCpuTicks();
+            const size_t frames = s_benchFrameMs.size();
+            const double fps = (secs > 0.0) ? (static_cast<double>(frames) / secs) : 0.0;
+            const double gameCpuMs = (frames > 0u && endThreadTicks >= s_benchStartThreadTicks)
+                                         ? (static_cast<double>(endThreadTicks - s_benchStartThreadTicks) * 1e-4 / static_cast<double>(frames))
+                                         : 0.0;
+            const double procCpuMs = (frames > 0u && endProcTicks >= s_benchStartProcTicks)
+                                         ? (static_cast<double>(endProcTicks - s_benchStartProcTicks) * 1e-4 / static_cast<double>(frames))
+                                         : 0.0;
+
+            double p50 = 0.0;
+            double p95 = 0.0;
+            double maxMs = 0.0;
+            if (!s_benchFrameMs.empty())
+            {
+                std::sort(s_benchFrameMs.begin(), s_benchFrameMs.end());
+                p50 = s_benchFrameMs[((s_benchFrameMs.size() - 1u) * 50u) / 100u];
+                p95 = s_benchFrameMs[((s_benchFrameMs.size() - 1u) * 95u) / 100u];
+                maxMs = s_benchFrameMs.back();
+            }
+
+            const size_t live = scanLiveMonkeys(rdram, nullptr);
+            ps2xSafeLog("[bench] monkeys=%d live=%zu frames=%zu secs=%.3f fps=%.2f game_cpu_ms=%.3f proc_cpu_ms=%.3f frame_ms_p50=%.3f p95=%.3f max=%.3f\n",
+                        s_benchMonkeys, live, frames, secs, fps, gameCpuMs, procCpuMs, p50, p95, maxMs);
+
+            ps2xFreeCamHoldPose(false, nullptr, nullptr);
+            s_benchPhase = BenchPhase::Idle;
+            s_benchRunning.store(false, std::memory_order_release);
+        }
+    }
+}
+
+size_t collectMatchingPosAddrs(const uint8_t *rdram, uint32_t *outAddrs, size_t maxAddrs) // DEV-TP1
+{
+    if (!rdram || maxAddrs == 0u || kPlayerPosAddr1 + 12u > PS2_RAM_SIZE)
+    {
+        return 0u;
+    }
+    uint32_t target[3]{};
+    std::memcpy(target, rdram + kPlayerPosAddr1, sizeof(target));
+
+    size_t count = 0u;
+    for (uint32_t addr = 0u; addr + 12u <= PS2_RAM_SIZE && count < maxAddrs; addr += 4u)
+    {
+        uint32_t cur[3]{};
+        std::memcpy(cur, rdram + addr, sizeof(cur));
+        if (cur[0] == target[0] && cur[1] == target[1] && cur[2] == target[2])
+        {
+            outAddrs[count++] = addr;
+        }
+    }
+    return count;
+}
+
+uint32_t findPlayerObject(const uint8_t *rdram, size_t *outMatchCount = nullptr) // DEV-TP2
+{
+    if (outMatchCount)
+    {
+        *outMatchCount = 0u;
+    }
+    if (!rdram || kPlayerPosAddr1 + 12u > PS2_RAM_SIZE)
+    {
+        return 0u;
+    }
+
+    float refPos[3]{};
+    std::memcpy(refPos, rdram + kPlayerPosAddr1, sizeof(refPos));
+    if (!std::isfinite(refPos[0]) || !std::isfinite(refPos[2]))
+    {
+        return 0u;
+    }
+
+    uint32_t bestAddr = 0u;
+    float bestDistSq = 0.0f;
+    size_t matchCount = 0u;
+
+    for (uint32_t addr = 0u; addr + 0x19Cu <= PS2_RAM_SIZE; addr += 16u)
+    {
+        uint32_t vtable = 0u;
+        std::memcpy(&vtable, rdram + addr, sizeof(vtable));
+        if (vtable != kPlayerVtable)
+        {
+            continue;
+        }
+
+        float objX = 0.0f;
+        float objZ = 0.0f;
+        std::memcpy(&objX, rdram + addr + 0x40u, sizeof(objX));
+        std::memcpy(&objZ, rdram + addr + 0x48u, sizeof(objZ));
+        if (!std::isfinite(objX) || !std::isfinite(objZ))
+        {
+            continue;
+        }
+
+        const float dx = objX - refPos[0];
+        const float dz = objZ - refPos[2];
+        if (std::fabs(dx) <= 1.0f && std::fabs(dz) <= 1.0f)
+        {
+            const float distSq = dx * dx + dz * dz;
+            if (matchCount == 0u || distSq < bestDistSq)
+            {
+                bestAddr = addr;
+                bestDistSq = distSq;
+            }
+            ++matchCount;
+        }
+    }
+
+    if (outMatchCount)
+    {
+        *outMatchCount = matchCount;
+    }
+    if (matchCount > 1u)
+    {
+        ps2xSafeLog("[dev] findPlayerObject matched %zu objects (using 0x%08x)\n", matchCount, bestAddr);
+    }
+    return bestAddr;
+}
+
+void writeCapFile(const CapSlot &slot, uint32_t capIdx, const uint8_t *rdram, const R5900Context *ctx, PS2Runtime *runtime) // DEV-TP1
+{
+    if (!rdram || !ctx || !runtime) // NATIVE-SKIN1C
+    {
+        ps2xSafeLog("[dev] cap 0x%08x skipped write (missing rdram/ctx/runtime)\n", slot.pc);
+        return;
+    }
+
+    const uint8_t *vu0Code = runtime->memory().getVU0Code(); // NATIVE-SKIN1C
+    const uint8_t *vu0Data = runtime->memory().getVU0Data(); // NATIVE-SKIN1C
+    if (!vu0Code || !vu0Data) // NATIVE-SKIN1C
+    {
+        ps2xSafeLog("[dev] cap 0x%08x skipped write (missing VU0 memory)\n", slot.pc);
+        return;
+    }
+
+    char path[128]{};
+    std::snprintf(path, sizeof(path), "logs/cap/%08x_%u.bin", slot.pc, capIdx);
+    FILE *f = std::fopen(path, "wb");
+    if (!f)
+    {
+        ps2xSafeLog("[dev] cap 0x%08x failed to open %s\n", slot.pc, path);
+        return;
+    }
+
+    const char magic[8] = {'A', 'E', '3', 'C', 'A', 'P', '2', '\0'}; // NATIVE-SKIN1C
+    const uint32_t pc = slot.pc;
+    const uint32_t ctxSize = static_cast<uint32_t>(sizeof(R5900Context));
+    const uint8_t *scratch = runtime->memory().getScratchpad();
+    uint8_t zeroScratch[PS2_SCRATCHPAD_SIZE]{};
+
+    const bool ok = // NATIVE-SKIN1C
+        std::fwrite(magic, 1u, sizeof(magic), f) == sizeof(magic) &&
+        std::fwrite(&pc, sizeof(pc), 1u, f) == 1u &&
+        std::fwrite(&ctxSize, sizeof(ctxSize), 1u, f) == 1u &&
+        std::fwrite(ctx, 1u, sizeof(R5900Context), f) == sizeof(R5900Context) &&
+        std::fwrite(scratch ? scratch : zeroScratch, 1u, PS2_SCRATCHPAD_SIZE, f) == PS2_SCRATCHPAD_SIZE &&
+        std::fwrite(rdram, 1u, PS2_RAM_SIZE, f) == PS2_RAM_SIZE &&
+        std::fwrite(vu0Code, 1u, PS2_VU0_CODE_SIZE, f) == PS2_VU0_CODE_SIZE &&
+        std::fwrite(vu0Data, 1u, PS2_VU0_DATA_SIZE, f) == PS2_VU0_DATA_SIZE;
+    std::fclose(f);
+    if (!ok) // NATIVE-SKIN1C
+    {
+        std::remove(path);
+        ps2xSafeLog("[dev] cap 0x%08x failed to write %s\n", slot.pc, path);
+    }
+}
+
+bool capReadU32(const uint8_t *rdram, uint32_t addr, uint32_t &out) // NATIVE-DRAW1E
+{
+    const uint32_t p = addr & 0x1FFFFFFFu;
+    if (!rdram || p == 0u || p + 4u > PS2_RAM_SIZE)
+    {
+        return false;
+    }
+    std::memcpy(&out, rdram + p, sizeof(out));
+    return true;
+}
+
+bool capMatchesFilter(const CapSlot &slot, const uint8_t *rdram, const R5900Context *ctx, std::string &outTypes) // NATIVE-DRAW1E
+{
+    outTypes.clear();
+    if (slot.filter == CapFilter::None)
+    {
+        return true;
+    }
+    if (slot.pc != 0x003BBB50u || !rdram || !ctx)
+    {
+        return false;
+    }
+
+    const uint32_t matDesc = GPR_U32(ctx, 5);
+    if ((matDesc & 0x1FFFFFFFu) == 0u)
+    {
+        return false;
+    }
+    uint32_t sub = 0u;
+    if (!capReadU32(rdram, matDesc + 8u, sub))
+    {
+        return false;
+    }
+    uint32_t rawN = 0u;
+    uint32_t items = 0u;
+    if (!capReadU32(rdram, sub + 4u, rawN) || !capReadU32(rdram, sub + 8u, items))
+    {
+        return false;
+    }
+    uint32_t n = rawN & 0x00FFFFFFu;
+    if (n > 256u)
+    {
+        n = 256u;
+    }
+
+    bool matched = false;
+    bool hasMorph = false;
+    bool hasUv = false;
+    for (uint32_t i = 0u; i < n; ++i)
+    {
+        const uint32_t item = items + (i << 4);
+        if (slot.filter == CapFilter::Blend)
+        {
+            uint32_t itemMat = 0u;
+            uint32_t bdIdx = 0u;
+            if (!capReadU32(rdram, item, itemMat) || !capReadU32(rdram, itemMat + 0x24u, bdIdx))
+            {
+                continue;
+            }
+            if (bdIdx == 1u || (bdIdx >= 3u && bdIdx <= 15u) || (bdIdx >= 19u && bdIdx <= 35u))
+            {
+                if (!outTypes.empty())
+                {
+                    outTypes.push_back(',');
+                }
+                outTypes += std::to_string(bdIdx);
+                matched = true;
+            }
+        }
+        else if (slot.filter == CapFilter::Uv)
+        {
+            uint32_t s0 = 0u;
+            if (!capReadU32(rdram, item + 8u, s0))
+            {
+                continue;
+            }
+            uint32_t w0 = 0u;
+            uint32_t w10 = 0u;
+            if (capReadU32(rdram, s0, w0) && w0 != 0u)
+            {
+                hasMorph = true;
+                matched = true;
+            }
+            if (capReadU32(rdram, s0 + 0x10u, w10) && w10 != 0u)
+            {
+                hasUv = true;
+                matched = true;
+            }
+        }
+    }
+
+    if (slot.filter == CapFilter::Uv && matched)
+    {
+        if (hasMorph && hasUv)
+        {
+            outTypes = "morph,uv";
+        }
+        else if (hasMorph)
+        {
+            outTypes = "morph";
+        }
+        else
+        {
+            outTypes = "uv";
+        }
+    }
+    return matched;
+}
+
+void capThunkImpl(size_t slotIdx, uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime) // DEV-TP1
+{
+    CapSlot &slot = s_capSlots[slotIdx];
+    const PS2Runtime::RecompiledFunction orig = slot.orig;
+    if (slot.active && t_isGameThread && ctx && ctx->pc == slot.pc && rdram && runtime)
+    {
+        std::string matchTypes;
+        if (capMatchesFilter(slot, rdram, ctx, matchTypes))
+        {
+            const uint32_t stride = (slot.filter != CapFilter::None) ? 1u : 37u; // NATIVE-DRAW1E
+            const uint32_t callIdx = slot.calls++;
+            if (callIdx >= slot.skip && ((callIdx - slot.skip) % stride) == 0u && slot.captured < slot.count)
+            {
+                const uint32_t k = slot.captured++;
+                writeCapFile(slot, k, rdram, ctx, runtime);
+                if (slot.filter != CapFilter::None)
+                {
+                    ps2xSafeLog("[dev] cap 0x%08x #%u filter=%s types=[%s]\n",
+                                slot.pc, k, capFilterName(slot.filter), matchTypes.c_str());
+                }
+                if (slot.captured >= slot.count)
+                {
+                    slot.active = false;
+                    runtime->replaceFunction(slot.pc, orig);
+                    ps2xSafeLog("[dev] cap 0x%08x done\n", slot.pc);
+                }
+            }
+        }
+    }
+    if (orig)
+    {
+        orig(rdram, ctx, runtime);
+    }
+}
+
+template <size_t I>
+void capThunk(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime) // DEV-TP1
+{
+    capThunkImpl(I, rdram, ctx, runtime);
+}
+
+constexpr PS2Runtime::RecompiledFunction kCapThunks[kMaxCapSlots] = { // DEV-TP1
+    &capThunk<0>, &capThunk<1>, &capThunk<2>, &capThunk<3>,
+    &capThunk<4>, &capThunk<5>, &capThunk<6>, &capThunk<7>,
+};
+
+void handleWhereCommand(const uint8_t *rdram) // FEAT-DF // DEV-TP1
+{
     uint32_t scene = 0u;
     uint32_t vtable = 0u;
     std::string stage;
@@ -102,6 +929,40 @@ void handleWhereCommand(PS2Runtime &rt) // FEAT-DF
 
     ps2xSafeLog("[dev] where scene=0x%08x vtable=0x%08x stage='%s' spawn='%s'\n",
                 scene, vtable, stage.c_str(), spawn.c_str());
+
+    if (rdram && kPlayerPosAddr1 + 12u <= PS2_RAM_SIZE) // DEV-TP1
+    {
+        float pos[3]{};
+        std::memcpy(pos, rdram + kPlayerPosAddr1, sizeof(pos));
+        uint32_t addrs[kMaxWhereAddrs]{};
+        const size_t n = collectMatchingPosAddrs(rdram, addrs, kMaxWhereAddrs);
+        char buf[256]{};
+        size_t off = 0u;
+        for (size_t i = 0u; i < n && off + 16u < sizeof(buf); ++i)
+        {
+            const int written = std::snprintf(buf + off, sizeof(buf) - off, i ? " 0x%08x" : "0x%08x", addrs[i]);
+            if (written > 0)
+            {
+                off += static_cast<size_t>(written);
+            }
+        }
+        ps2xSafeLog("[dev] where pos=%.4f %.4f %.4f addrs=[%s]\n", pos[0], pos[1], pos[2], buf);
+
+        size_t matchCount = 0u; // DEV-TP2
+        const uint32_t playerObj = findPlayerObject(rdram, &matchCount); // DEV-TP2
+        if (playerObj != 0u && playerObj + 0x4Cu <= PS2_RAM_SIZE)
+        {
+            float feet[3]{};
+            std::memcpy(feet, rdram + playerObj + 0x40u, sizeof(feet));
+            ps2xSafeLog("[dev] where player obj=0x%08x feet=%.4f %.4f %.4f matches=%zu\n",
+                        playerObj, feet[0], feet[1], feet[2], matchCount);
+        }
+        else
+        {
+            ps2xSafeLog("[dev] where player obj=0x00000000 feet=0.0000 0.0000 0.0000 matches=%zu\n",
+                        matchCount);
+        }
+    }
 }
 
 void executeCommandLine(PS2Runtime &rt, const std::string &rawLine) // FEAT-DF
@@ -163,7 +1024,396 @@ void executeCommandLine(PS2Runtime &rt, const std::string &rawLine) // FEAT-DF
 
     if (cmd == "where")
     {
-        handleWhereCommand(rt);
+        s_wherePending.store(true, std::memory_order_release); // DEV-TP1
+        return;
+    }
+
+    if (cmd == "tp") // DEV-TP1
+    {
+        float x = 0.0f;
+        float y = 0.0f;
+        float z = 0.0f;
+        if (!(iss >> x >> y >> z))
+        {
+            ps2xSafeLog("[dev] unknown\n");
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(s_tpMutex);
+            s_pendingTp.pos[0] = x;
+            s_pendingTp.pos[1] = y;
+            s_pendingTp.pos[2] = z;
+            s_pendingTp.active = true;
+            s_tpPending.store(true, std::memory_order_release);
+        }
+        return;
+    }
+
+    if (cmd == "cap") // DEV-TP1
+    {
+        std::string pcTok;
+        if (!(iss >> pcTok))
+        {
+            ps2xSafeLog("[dev] unknown\n");
+            return;
+        }
+        char *endPtr = nullptr;
+        const uint32_t pc = static_cast<uint32_t>(std::strtoul(pcTok.c_str(), &endPtr, 16));
+        if (endPtr == pcTok.c_str() || pc == 0u || (pc & 3u) != 0u)
+        {
+            ps2xSafeLog("[dev] unknown\n");
+            return;
+        }
+        uint32_t skip = 200u;
+        uint32_t count = 4u;
+        CapFilter filter = CapFilter::None; // NATIVE-DRAW1E
+        if (iss >> skip)
+        {
+            if (iss >> count)
+            {
+                std::string filterTok;
+                if (iss >> filterTok)
+                {
+                    if (filterTok == "blend")
+                    {
+                        filter = CapFilter::Blend;
+                    }
+                    else if (filterTok == "uv")
+                    {
+                        filter = CapFilter::Uv;
+                    }
+                    else
+                    {
+                        ps2xSafeLog("[dev] unknown\n");
+                        return;
+                    }
+                }
+            }
+            else
+            {
+                count = 4u;
+            }
+        }
+        if (count == 0u)
+        {
+            count = 1u;
+        }
+        {
+            std::lock_guard<std::mutex> lock(s_capMutex);
+            s_pendingCaps.push_back(PendingCap{pc, skip, count, filter});
+            s_capPending.store(true, std::memory_order_release);
+        }
+        return;
+    }
+
+    if (cmd == "rec") // DEV-REC1
+    {
+        if (!g_callRecEnabled)
+        {
+            ps2xSafeLog("[rec] needs PS2X_CALLREC=1\n");
+            return;
+        }
+        std::string sub;
+        if (!(iss >> sub))
+        {
+            ps2xSafeLog("[dev] unknown\n");
+            return;
+        }
+        if (sub == "start")
+        {
+            ps2xCallRecRequestStart();
+            return;
+        }
+        if (sub == "stop")
+        {
+            std::string rawName;
+            iss >> rawName;
+            std::string cleanName;
+            cleanName.reserve(40u);
+            for (char c : rawName)
+            {
+                if ((c >= 'A' && c <= 'Z') ||
+                    (c >= 'a' && c <= 'z') ||
+                    (c >= '0' && c <= '9') ||
+                    c == '_' || c == '-')
+                {
+                    cleanName.push_back(c);
+                    if (cleanName.size() >= 40u)
+                    {
+                        break;
+                    }
+                }
+            }
+            if (cleanName.empty())
+            {
+                cleanName = "rec";
+            }
+            ps2xCallRecRequestStop(cleanName);
+            return;
+        }
+        ps2xSafeLog("[dev] unknown\n");
+        return;
+    }
+
+    if (cmd == "count") // DEV-SPAWN1
+    {
+        s_countPending.store(true, std::memory_order_release);
+        return;
+    }
+
+    if (cmd == "pose") // NATIVE-POSE1
+    {
+        std::string arg;
+        if (iss >> arg)
+        {
+            if (arg == "on")
+            {
+                g_nativePose = true;
+                ps2xSafeLog("[pose] native=1\n");
+                return;
+            }
+            if (arg == "off")
+            {
+                g_nativePose = false;
+                ps2xSafeLog("[pose] native=0\n");
+                return;
+            }
+        }
+        ps2xSafeLog("[dev] unknown\n");
+        return;
+    }
+
+    if (cmd == "skin") // NATIVE-SKIN1
+    {
+        std::string arg;
+        if (iss >> arg)
+        {
+            if (arg == "on")
+            {
+                g_nativeSkin = true;
+                ps2xSafeLog("[skin] native=1\n");
+                return;
+            }
+            if (arg == "off")
+            {
+                g_nativeSkin = false;
+                ps2xSafeLog("[skin] native=0\n");
+                return;
+            }
+        }
+        ps2xSafeLog("[dev] unknown\n");
+        return;
+    }
+
+    if (cmd == "draw") // NATIVE-DRAW1
+    {
+        std::string arg;
+        if (iss >> arg)
+        {
+            if (arg == "on")
+            {
+                g_nativeDraw = true;
+                ps2xSafeLog("[draw] native=1\n");
+                return;
+            }
+            if (arg == "off")
+            {
+                g_nativeDraw = false;
+                ps2xSafeLog("[draw] native=0\n");
+                return;
+            }
+        }
+        ps2xSafeLog("[dev] unknown\n");
+        return;
+    }
+
+    if (cmd == "spawn") // DEV-SPAWN1
+    {
+        std::string kind;
+        if (!(iss >> kind) || (kind != "monkey" && kind != "enemy"))
+        {
+            ps2xSafeLog("[dev] unknown\n");
+            return;
+        }
+
+        const bool isMonkey = (kind == "monkey");
+        std::string name;
+        float distance = kDefaultSpawnDistance;
+
+        std::string arg1;
+        if (iss >> arg1)
+        {
+            if (arg1 != "-")
+            {
+                name = arg1;
+            }
+            std::string arg2;
+            if (iss >> arg2)
+            {
+                if (!parseDistanceToken(arg2, distance))
+                {
+                    ps2xSafeLog("[dev] unknown\n");
+                    return;
+                }
+            }
+        }
+
+        if (!isMonkey && name.empty())
+        {
+            name = kDefaultEnemyType;
+        }
+
+        PendingSpawn req;
+        req.isMonkey = isMonkey;
+        req.autoName = (isMonkey && name.empty());
+        if (!req.autoName)
+        {
+            copyZeroPadded32(req.name, name);
+        }
+        req.distance = distance;
+
+        {
+            std::lock_guard<std::mutex> lock(s_spawnMutex);
+            s_spawnQueue.push_back(req);
+            s_spawnPending.store(true, std::memory_order_release);
+        }
+        return;
+    }
+
+    if (cmd == "bench") // DEV-BENCH1
+    {
+        std::vector<std::string> tokens;
+        std::string tok;
+        while (iss >> tok)
+        {
+            tokens.push_back(tok);
+        }
+
+        if (tokens.size() == 1u && tokens[0] == "save")
+        {
+            s_benchSavePending.store(true, std::memory_order_release);
+            return;
+        }
+
+        if (s_benchRunning.load(std::memory_order_acquire) || s_benchStartPending.load(std::memory_order_acquire))
+        {
+            ps2xSafeLog("[bench] busy\n");
+            return;
+        }
+
+        int monkeys = 30;
+        double seconds = 10.0;
+        double warmup = 5.0;
+        size_t posIdx = 0u;
+        for (const std::string &t : tokens)
+        {
+            const size_t eq = t.find('=');
+            if (eq != std::string::npos)
+            {
+                const std::string k = t.substr(0u, eq);
+                const std::string v = t.substr(eq + 1u);
+                char *endPtr = nullptr;
+                if (k == "monkeys")
+                {
+                    monkeys = static_cast<int>(std::strtol(v.c_str(), &endPtr, 10));
+                    if (endPtr == v.c_str() || *endPtr != '\0')
+                    {
+                        ps2xSafeLog("[dev] unknown\n");
+                        return;
+                    }
+                }
+                else if (k == "seconds")
+                {
+                    seconds = std::strtod(v.c_str(), &endPtr);
+                    if (endPtr == v.c_str() || *endPtr != '\0')
+                    {
+                        ps2xSafeLog("[dev] unknown\n");
+                        return;
+                    }
+                }
+                else if (k == "warmup")
+                {
+                    warmup = std::strtod(v.c_str(), &endPtr);
+                    if (endPtr == v.c_str() || *endPtr != '\0')
+                    {
+                        ps2xSafeLog("[dev] unknown\n");
+                        return;
+                    }
+                }
+                else
+                {
+                    ps2xSafeLog("[dev] unknown\n");
+                    return;
+                }
+            }
+            else
+            {
+                char *endPtr = nullptr;
+                if (posIdx == 0u)
+                {
+                    monkeys = static_cast<int>(std::strtol(t.c_str(), &endPtr, 10));
+                }
+                else if (posIdx == 1u)
+                {
+                    seconds = std::strtod(t.c_str(), &endPtr);
+                }
+                else if (posIdx == 2u)
+                {
+                    warmup = std::strtod(t.c_str(), &endPtr);
+                }
+                else
+                {
+                    ps2xSafeLog("[dev] unknown\n");
+                    return;
+                }
+                if (endPtr == t.c_str() || *endPtr != '\0')
+                {
+                    ps2xSafeLog("[dev] unknown\n");
+                    return;
+                }
+                ++posIdx;
+            }
+        }
+
+        if (monkeys < 0 || !std::isfinite(seconds) || seconds <= 0.0 || !std::isfinite(warmup) || warmup < 0.0)
+        {
+            ps2xSafeLog("[dev] unknown\n");
+            return;
+        }
+
+        FILE *f = std::fopen("logs/bench_spot.txt", "r");
+        if (!f)
+        {
+            ps2xSafeLog("[bench] failed: missing logs/bench_spot.txt\n");
+            return;
+        }
+        float pos[3]{};
+        float eye[3]{};
+        float fwd[3]{};
+        const int readN = std::fscanf(f, "%f %f %f %f %f %f %f %f %f",
+                                      &pos[0], &pos[1], &pos[2],
+                                      &eye[0], &eye[1], &eye[2],
+                                      &fwd[0], &fwd[1], &fwd[2]);
+        std::fclose(f);
+        if (readN != 9 ||
+            !std::isfinite(pos[0]) || !std::isfinite(pos[1]) || !std::isfinite(pos[2]) ||
+            !std::isfinite(eye[0]) || !std::isfinite(eye[1]) || !std::isfinite(eye[2]) ||
+            !std::isfinite(fwd[0]) || !std::isfinite(fwd[1]) || !std::isfinite(fwd[2]))
+        {
+            ps2xSafeLog("[bench] failed: invalid logs/bench_spot.txt\n");
+            return;
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(s_benchMutex);
+            s_pendingBench.monkeys = monkeys;
+            s_pendingBench.seconds = seconds;
+            s_pendingBench.warmup = warmup;
+            std::memcpy(s_pendingBench.pos, pos, sizeof(pos));
+            std::memcpy(s_pendingBench.eye, eye, sizeof(eye));
+            std::memcpy(s_pendingBench.fwd, fwd, sizeof(fwd));
+            s_benchStartPending.store(true, std::memory_order_release);
+        }
         return;
     }
 
@@ -231,6 +1481,291 @@ void commandThreadLoop(PS2Runtime *rt) // FEAT-DF
     }
 }
 
+void processPerFrameDevCommands(uint8_t *rdram, PS2Runtime *runtime) // DEV-TP1
+{
+    t_isGameThread = true;
+
+    if (s_wherePending.exchange(false, std::memory_order_acq_rel))
+    {
+        handleWhereCommand(rdram);
+    }
+
+    if (g_nativePose) // NATIVE-POSE1
+    {
+        static auto s_lastPoseLog = std::chrono::steady_clock::now();
+        const auto now = std::chrono::steady_clock::now();
+        if (now - s_lastPoseLog >= std::chrono::seconds(5))
+        {
+            s_lastPoseLog = now;
+            const uint64_t calls = g_nativePoseCalls.exchange(0u, std::memory_order_relaxed);
+            const uint64_t channels = g_nativePoseChannels.exchange(0u, std::memory_order_relaxed);
+            const uint64_t trig = g_nativePoseTrig.exchange(0u, std::memory_order_relaxed);
+            ps2xSafeLog("[pose] calls=%llu channels=%llu trig=%llu\n",
+                        static_cast<unsigned long long>(calls),
+                        static_cast<unsigned long long>(channels),
+                        static_cast<unsigned long long>(trig));
+        }
+    }
+
+    if (g_nativeSkin) // NATIVE-SKIN1
+    {
+        static auto s_lastSkinLog = std::chrono::steady_clock::now();
+        const auto now = std::chrono::steady_clock::now();
+        if (now - s_lastSkinLog >= std::chrono::seconds(5))
+        {
+            s_lastSkinLog = now;
+            const uint64_t blocks = g_nativeSkinBlocks.exchange(0u, std::memory_order_relaxed);
+            const uint64_t verts = g_nativeSkinVerts.exchange(0u, std::memory_order_relaxed);
+            const uint64_t pairs = g_nativeSkinPairs.exchange(0u, std::memory_order_relaxed);
+            const uint64_t maxVerts = g_nativeSkinMaxVerts.exchange(0u, std::memory_order_relaxed);
+            const uint32_t irqFallback = g_nativeSkinIrqFallback.exchange(0u, std::memory_order_relaxed); // NATIVE-SKIN1B
+            ps2xSafeLog("[skin] blocks=%llu verts=%llu pairs=%llu maxVerts=%llu irqFallback=%u\n",
+                        static_cast<unsigned long long>(blocks),
+                        static_cast<unsigned long long>(verts),
+                        static_cast<unsigned long long>(pairs),
+                        static_cast<unsigned long long>(maxVerts),
+                        static_cast<unsigned>(irqFallback));
+        }
+    }
+
+    if (g_nativeDraw) // NATIVE-DRAW1
+    {
+        static auto s_lastDrawLog = std::chrono::steady_clock::now();
+        const auto now = std::chrono::steady_clock::now();
+        if (now - s_lastDrawLog >= std::chrono::seconds(5))
+        {
+            s_lastDrawLog = now;
+            const uint64_t calls = g_nativeDrawCalls.exchange(0u, std::memory_order_relaxed);
+            const uint64_t native = g_nativeDrawNative.exchange(0u, std::memory_order_relaxed);
+            const uint64_t fallback = g_nativeDrawFallback.exchange(0u, std::memory_order_relaxed);
+            uint64_t counts[5]{};
+            size_t order[5] = {0u, 1u, 2u, 3u, 4u};
+            for (size_t i = 0u; i < 5u; ++i)
+            {
+                counts[i] = g_nativeDrawFallbackReasons[i].exchange(0u, std::memory_order_relaxed);
+            }
+            for (size_t i = 0u; i < 3u; ++i)
+            {
+                size_t best = i;
+                for (size_t j = i + 1u; j < 5u; ++j)
+                {
+                    if (counts[order[j]] > counts[order[best]])
+                    {
+                        best = j;
+                    }
+                }
+                if (best != i)
+                {
+                    const size_t tmp = order[i];
+                    order[i] = order[best];
+                    order[best] = tmp;
+                }
+            }
+            ps2xSafeLog("[draw] calls=%llu native=%llu fallback=%llu top=(%s:%llu, %s:%llu, %s:%llu)\n",
+                        static_cast<unsigned long long>(calls),
+                        static_cast<unsigned long long>(native),
+                        static_cast<unsigned long long>(fallback),
+                        kNativeDrawFallbackNames[order[0]], static_cast<unsigned long long>(counts[order[0]]),
+                        kNativeDrawFallbackNames[order[1]], static_cast<unsigned long long>(counts[order[1]]),
+                        kNativeDrawFallbackNames[order[2]], static_cast<unsigned long long>(counts[order[2]]));
+        }
+    }
+
+    if (s_countPending.exchange(false, std::memory_order_acq_rel)) // DEV-SPAWN1
+    {
+        handleCountCommand(rdram);
+    }
+
+    if (s_benchSavePending.exchange(false, std::memory_order_acq_rel) && rdram) // DEV-BENCH1
+    {
+        handleBenchSave(rdram);
+    }
+
+    if (s_benchStartPending.exchange(false, std::memory_order_acq_rel)) // DEV-BENCH1
+    {
+        PendingBench req;
+        {
+            std::lock_guard<std::mutex> lock(s_benchMutex);
+            req = s_pendingBench;
+        }
+        s_benchRunning.store(true, std::memory_order_release);
+        s_benchMonkeys = req.monkeys;
+        s_benchMeasureSec = req.seconds;
+        s_benchWarmupSec = req.warmup;
+        s_benchFrameMs.clear();
+        s_benchFrameMs.reserve(static_cast<size_t>(req.seconds * 120.0) + 256u);
+
+        {
+            std::lock_guard<std::mutex> lock(s_tpMutex);
+            std::memcpy(s_pendingTp.pos, req.pos, sizeof(req.pos));
+            s_pendingTp.active = true;
+            s_tpPending.store(true, std::memory_order_release);
+        }
+        ps2xFreeCamHoldPose(true, req.eye, req.fwd);
+
+        s_spawnSeq = 0u;
+        if (req.monkeys > 0)
+        {
+            PendingSpawn spawnReq;
+            spawnReq.isMonkey = true;
+            spawnReq.autoName = true;
+            spawnReq.distance = kDefaultSpawnDistance;
+            std::lock_guard<std::mutex> lock(s_spawnMutex);
+            for (int i = 0; i < req.monkeys; ++i)
+            {
+                s_spawnQueue.push_back(spawnReq);
+            }
+            s_spawnPending.store(true, std::memory_order_release);
+        }
+        s_benchPhase = BenchPhase::WaitSpawns;
+    }
+
+    if (s_tpPending.load(std::memory_order_acquire))
+    {
+        bool startTp = false;
+        float pos[3]{};
+        {
+            std::lock_guard<std::mutex> lock(s_tpMutex);
+            if (s_pendingTp.active)
+            {
+                std::memcpy(pos, s_pendingTp.pos, sizeof(pos));
+                s_pendingTp.active = false;
+                startTp = true;
+            }
+            s_tpPending.store(false, std::memory_order_release);
+        }
+
+        if (startTp && rdram) // DEV-TP2
+        {
+            const uint32_t playerObj = findPlayerObject(rdram);
+            if (playerObj == 0u)
+            {
+                s_tpPlayerObj = 0u;
+                s_tpWriteFramesLeft = 0;
+                s_tpCheckFramesLeft = 0;
+                ps2xSafeLog("[dev] tp failed: no player object\n");
+            }
+            else
+            {
+                s_tpPlayerObj = playerObj;
+                std::memcpy(s_tpTargetPos, pos, sizeof(pos));
+                ps2xSafeLog("[dev] tp obj=0x%08x feet=%.4f %.4f %.4f\n",
+                            s_tpPlayerObj, s_tpTargetPos[0], s_tpTargetPos[1], s_tpTargetPos[2]);
+                s_tpWriteFramesLeft = 6;
+                s_tpCheckFramesLeft = 0;
+            }
+        }
+    }
+
+    if (s_tpWriteFramesLeft > 0 && rdram) // DEV-TP2
+    {
+        if (s_tpPlayerObj != 0u && s_tpPlayerObj + 0x19Cu <= PS2_RAM_SIZE)
+        {
+            constexpr uint32_t kPlayerFeetOffsets[] = {0x40u, 0x170u, 0x180u, 0x190u};
+            for (const uint32_t offset : kPlayerFeetOffsets)
+            {
+                std::memcpy(rdram + s_tpPlayerObj + offset, s_tpTargetPos, sizeof(s_tpTargetPos));
+            }
+        }
+
+        const float lookAtPos[3] = {
+            s_tpTargetPos[0],
+            s_tpTargetPos[1] + kPlayerLookAtYOffset,
+            s_tpTargetPos[2],
+        };
+        if (kPlayerPosAddr1 + 12u <= PS2_RAM_SIZE)
+        {
+            std::memcpy(rdram + kPlayerPosAddr1, lookAtPos, sizeof(lookAtPos));
+        }
+        if (kPlayerPosAddr2 + 12u <= PS2_RAM_SIZE)
+        {
+            std::memcpy(rdram + kPlayerPosAddr2, lookAtPos, sizeof(lookAtPos));
+        }
+
+        --s_tpWriteFramesLeft;
+        if (s_tpWriteFramesLeft == 0)
+        {
+            ps2xSafeLog("[dev] tp done\n");
+            s_tpCheckFramesLeft = 60;
+        }
+    }
+    else if (s_tpCheckFramesLeft > 0 && rdram) // DEV-TP2
+    {
+        --s_tpCheckFramesLeft;
+        if (s_tpCheckFramesLeft == 0 && s_tpPlayerObj != 0u && s_tpPlayerObj + 0x4Cu <= PS2_RAM_SIZE)
+        {
+            uint32_t vtable = 0u;
+            std::memcpy(&vtable, rdram + s_tpPlayerObj, sizeof(vtable));
+            if (vtable == kPlayerVtable)
+            {
+                float feet[3]{};
+                std::memcpy(feet, rdram + s_tpPlayerObj + 0x40u, sizeof(feet));
+                ps2xSafeLog("[dev] tp check obj=0x%08x feet=%.4f %.4f %.4f\n",
+                            s_tpPlayerObj, feet[0], feet[1], feet[2]);
+            }
+        }
+    }
+
+    if (s_capPending.load(std::memory_order_acquire) && runtime)
+    {
+        std::vector<PendingCap> pending;
+        {
+            std::lock_guard<std::mutex> lock(s_capMutex);
+            pending.swap(s_pendingCaps);
+            s_capPending.store(false, std::memory_order_release);
+        }
+
+        if (!pending.empty())
+        {
+            std::error_code ec;
+            std::filesystem::create_directories("logs/cap", ec);
+        }
+
+        for (const PendingCap &req : pending)
+        {
+            size_t slotIdx = kMaxCapSlots;
+            for (size_t i = 0u; i < kMaxCapSlots; ++i)
+            {
+                if (s_capSlots[i].active && s_capSlots[i].pc == req.pc)
+                {
+                    slotIdx = i;
+                    break;
+                }
+                if (!s_capSlots[i].active && slotIdx == kMaxCapSlots)
+                {
+                    slotIdx = i;
+                }
+            }
+            if (slotIdx >= kMaxCapSlots)
+            {
+                ps2xSafeLog("[dev] cap 0x%08x failed: max 8 armed\n", req.pc);
+                continue;
+            }
+
+            PS2Runtime::RecompiledFunction orig = s_capSlots[slotIdx].active
+                                                      ? s_capSlots[slotIdx].orig
+                                                      : runtime->lookupFunction(req.pc);
+            if (!orig)
+            {
+                ps2xSafeLog("[dev] cap 0x%08x failed: not in table\n", req.pc);
+                continue;
+            }
+
+            s_capSlots[slotIdx].active = true;
+            s_capSlots[slotIdx].pc = req.pc;
+            s_capSlots[slotIdx].skip = req.skip;
+            s_capSlots[slotIdx].count = req.count;
+            s_capSlots[slotIdx].filter = req.filter; // NATIVE-DRAW1E
+            s_capSlots[slotIdx].calls = 0u;
+            s_capSlots[slotIdx].captured = 0u;
+            s_capSlots[slotIdx].orig = orig;
+            runtime->replaceFunction(req.pc, kCapThunks[slotIdx]);
+            ps2xSafeLog("[dev] cap 0x%08x armed skip=%u count=%u filter=%s\n",
+                        req.pc, req.skip, req.count, capFilterName(req.filter));
+        }
+    }
+}
+
 void devConsoleAreaUpdateWrapper(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime) // FEAT-DF
 {
     if (s_warpState == WarpState::CallingC378 && ctx->pc == kAreaUpdateAddr)
@@ -241,6 +1776,10 @@ void devConsoleAreaUpdateWrapper(uint8_t *rdram, R5900Context *ctx, PS2Runtime *
     {
         goto resume_after_8bf4;
     }
+    if (s_spawnState == SpawnState::CallingSpawn && ctx->pc == kAreaUpdateAddr) // DEV-SPAWN1
+    {
+        goto resume_after_spawn;
+    }
 
     // FEAT-DF2: only treat as a resume of the original when ctx->pc points strictly inside its body
     // (stale pc values from the caller on a fresh call used to make us skip the warp entirely).
@@ -250,6 +1789,16 @@ void devConsoleAreaUpdateWrapper(uint8_t *rdram, R5900Context *ctx, PS2Runtime *
         return;
     }
 
+    // DEV-SPAWN1: while a spawn or warp is in progress, do not start another spawn or warp.
+    if (s_warpState != WarpState::Idle || s_spawnState != SpawnState::Idle)
+    {
+        s_origAreaUpdate(rdram, ctx, runtime);
+        return;
+    }
+
+    processPerFrameDevCommands(rdram, runtime); // DEV-TP1
+    updateBenchOnGameFrame(rdram); // DEV-BENCH1
+
     {
         static std::atomic<uint32_t> s_updPendLogs{0}; // FEAT-DF3
         const uint32_t inPc = ctx->pc; // FEAT-DF3
@@ -257,6 +1806,10 @@ void devConsoleAreaUpdateWrapper(uint8_t *rdram, R5900Context *ctx, PS2Runtime *
         const bool pend = s_warpPending.load(std::memory_order_acquire); // FEAT-DF3
         if (!pend)
         {
+            if (s_spawnPending.load(std::memory_order_acquire)) // DEV-SPAWN1
+            {
+                goto start_pending_spawn;
+            }
             s_origAreaUpdate(rdram, ctx, runtime); // FEAT-DF3: no warp pending, plain passthrough
             return;
         }
@@ -271,6 +1824,10 @@ void devConsoleAreaUpdateWrapper(uint8_t *rdram, R5900Context *ctx, PS2Runtime *
             if (!s_pendingWarp.active)
             {
                 s_warpPending.store(false, std::memory_order_release);
+                if (s_spawnPending.load(std::memory_order_acquire)) // DEV-SPAWN1
+                {
+                    goto start_pending_spawn;
+                }
                 s_origAreaUpdate(rdram, ctx, runtime); // FEAT-DF3
                 return;
             }
@@ -330,6 +1887,186 @@ resume_after_8bf4:
 
         ps2xSafeLog("[dev] warp -> '%s' spawn '%s' obj=0x%08x\n", s_activeStage, s_activeSpawn, resObj);
         g_devWarpSeq.fetch_add(1u, std::memory_order_release); // PROBE-RD78
+        return;
+    }
+
+start_pending_spawn: // DEV-SPAWN1
+    {
+        PendingSpawn req;
+        bool hasReq = false;
+        {
+            std::lock_guard<std::mutex> lock(s_spawnMutex);
+            if (!s_spawnQueue.empty())
+            {
+                req = s_spawnQueue.front();
+                s_spawnQueue.pop_front();
+                hasReq = true;
+            }
+            s_spawnPending.store(!s_spawnQueue.empty(), std::memory_order_release);
+        }
+
+        if (!hasReq)
+        {
+            s_origAreaUpdate(rdram, ctx, runtime);
+            return;
+        }
+
+        float playerPos[3]{};
+        if (rdram && kPlayerPosAddr1 + 12u <= PS2_RAM_SIZE)
+        {
+            std::memcpy(playerPos, rdram + kPlayerPosAddr1, sizeof(playerPos));
+        }
+        if (!rdram || kPlayerPosAddr1 + 12u > PS2_RAM_SIZE ||
+            !std::isfinite(playerPos[0]) || !std::isfinite(playerPos[1]) || !std::isfinite(playerPos[2]))
+        {
+            ps2xSafeLog("[spawn] rejected: non-finite player position\n");
+            s_origAreaUpdate(rdram, ctx, runtime);
+            return;
+        }
+
+        char spawnName[32]{};
+        if (req.isMonkey && req.autoName)
+        {
+            if (!resolveAutoMonkeyName(rdram, spawnName))
+            {
+                ps2xSafeLog("[spawn] no monkey type known here, give a name\n");
+                s_origAreaUpdate(rdram, ctx, runtime);
+                return;
+            }
+        }
+        else
+        {
+            std::memcpy(spawnName, req.name, sizeof(spawnName));
+        }
+
+        const uint32_t k = s_spawnSeq++;
+        constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
+        const float angle = static_cast<float>(k) * 60.0f * kDegToRad;
+        const float sx = playerPos[0] + req.distance * std::cos(angle);
+        const float sy = playerPos[1] + 5.0f;
+        const float sz = playerPos[2] + req.distance * std::sin(angle);
+        const float heading = std::atan2(playerPos[0] - sx, playerPos[2] - sz);
+        const float qy = std::sin(heading * 0.5f);
+        const float qw = std::cos(heading * 0.5f);
+
+        saveGuestRegs(s_savedSpawnRegs, ctx);
+        s_activeSpawnIsMonkey = req.isMonkey;
+        std::memcpy(s_activeSpawnName, spawnName, sizeof(s_activeSpawnName));
+        std::memset(s_activeEnemyInstName, 0, sizeof(s_activeEnemyInstName)); // DEV-SPAWN1B
+        if (!req.isMonkey) // DEV-SPAWN1B
+        {
+            std::snprintf(s_activeEnemyInstName, sizeof(s_activeEnemyInstName), "devenemy%u", k);
+        }
+        s_activeSpawnPos[0] = sx;
+        s_activeSpawnPos[1] = sy;
+        s_activeSpawnPos[2] = sz;
+
+        const uint32_t origSp = GPR_U32(ctx, 29);
+        const uint32_t sp = (origSp - 0x180u) & ~0xFu; // DEV-SPAWN1C
+        SET_GPR_S32(ctx, 29, static_cast<int32_t>(sp));
+
+        const uint32_t target = req.isMonkey ? kCreateMonkeyFn : kSpawnEnemyRecordFn; // DEV-SPAWN1C
+        if (req.isMonkey)
+        {
+            for (uint32_t i = 0u; i < 32u; ++i)
+            {
+                WRITE8(sp + 0x40u + i, static_cast<uint8_t>(s_activeSpawnName[i]));
+                WRITE8(sp + 0x60u + i, 0u);
+                WRITE8(sp + 0x80u + i, 0u);
+            }
+
+            SET_GPR_S32(ctx, 4, static_cast<int32_t>(sp + 0x40u));
+            ctx->r[5] = _mm_castps_si128(_mm_set_ps(1.0f, sz, sy, sx));
+            ctx->r[6] = _mm_castps_si128(_mm_set_ps(qw, 0.0f, qy, 0.0f));
+            SET_GPR_S32(ctx, 7, 0);
+            SET_GPR_S32(ctx, 8, 0);
+            SET_GPR_S32(ctx, 9, 0);
+            SET_GPR_S32(ctx, 10, 0);
+        }
+        else // DEV-SPAWN1C
+        {
+            const uint32_t recordAddr = sp + 0x40u;
+            const uint32_t paramAddr = sp + 0xC0u;
+            for (uint32_t i = 0u; i < 0x60u; ++i)
+            {
+                WRITE8(recordAddr + i, 0u);
+            }
+            for (uint32_t i = 0u; i < 0x40u; ++i)
+            {
+                WRITE8(paramAddr + i, 0u);
+            }
+
+            for (uint32_t i = 0u; i < 32u; ++i)
+            {
+                WRITE8(recordAddr + i, static_cast<uint8_t>(s_activeEnemyInstName[i]));
+                WRITE8(paramAddr + i, static_cast<uint8_t>(s_activeSpawnName[i]));
+            }
+
+            auto writeFloat = [&](uint32_t addr, float val)
+            {
+                uint32_t bits = 0u;
+                std::memcpy(&bits, &val, sizeof(bits));
+                WRITE32(addr, bits);
+            };
+
+            writeFloat(recordAddr + 0x20u, sx);
+            writeFloat(recordAddr + 0x24u, sy);
+            writeFloat(recordAddr + 0x28u, sz);
+            writeFloat(recordAddr + 0x2Cu, 1.0f);
+
+            writeFloat(recordAddr + 0x30u, 0.0f);
+            writeFloat(recordAddr + 0x34u, qy);
+            writeFloat(recordAddr + 0x38u, 0.0f);
+            writeFloat(recordAddr + 0x3Cu, qw);
+
+            writeFloat(recordAddr + 0x40u, 1.0f);
+            writeFloat(recordAddr + 0x44u, 1.0f);
+            writeFloat(recordAddr + 0x48u, 1.0f);
+            writeFloat(recordAddr + 0x4Cu, 0.0f);
+
+            WRITE32(recordAddr + 0x50u, 0u);
+            WRITE32(recordAddr + 0x54u, 2u);
+            WRITE32(recordAddr + 0x58u, 0u);
+            WRITE32(recordAddr + 0x5Cu, paramAddr);
+
+            SET_GPR_S32(ctx, 4, static_cast<int32_t>(recordAddr));
+            SET_GPR_S32(ctx, 5, static_cast<int32_t>(recordAddr));
+        }
+
+        SET_GPR_U32(ctx, 31, kAreaUpdateAddr);
+        ctx->pc = target;
+        s_spawnState = SpawnState::CallingSpawn;
+        if (!PS2_DCALL(target, kAreaUpdateAddr))
+        {
+            return;
+        }
+    }
+
+resume_after_spawn: // DEV-SPAWN1
+    {
+        s_spawnState = SpawnState::Idle;
+        const uint32_t obj = GPR_U32(ctx, 2);
+        const size_t liveMonkeys = scanLiveMonkeys(rdram, nullptr);
+        if (s_activeSpawnIsMonkey) // DEV-SPAWN1B
+        {
+            ps2xSafeLog("[spawn] monkey '%s' at %.4f %.4f %.4f -> obj=0x%08x live monkeys=%zu\n",
+                        s_activeSpawnName,
+                        s_activeSpawnPos[0], s_activeSpawnPos[1], s_activeSpawnPos[2],
+                        obj, liveMonkeys);
+        }
+        else // DEV-SPAWN1C
+        {
+            ps2xSafeLog("[spawn] enemy '%s' inst=%s at %.4f %.4f %.4f -> done live monkeys=%zu\n",
+                        s_activeSpawnName,
+                        s_activeEnemyInstName,
+                        s_activeSpawnPos[0], s_activeSpawnPos[1], s_activeSpawnPos[2],
+                        liveMonkeys);
+        }
+
+        restoreGuestRegs(ctx, s_savedSpawnRegs);
+        ctx->pc = kAreaUpdateAddr;
+        s_origAreaUpdate(rdram, ctx, runtime);
+        return;
     }
 }
 
