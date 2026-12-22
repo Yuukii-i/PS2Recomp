@@ -23,3 +23,6 @@ android/app/.cxx/
 android/local.properties
 android/.gradle/ 
 .idea/
+# Generated from the game's own code (kept locally, never in the repo)
+ps2xRuntime/src/lib/vu/generated/
+ps2xRuntime/src/lib/decomp/ee_gfx_decomp.cpp
