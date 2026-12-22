@@ -1098,6 +1098,7 @@ namespace
 
         void BeginTransfer(const GSTransferCommand &command) override
         {
+            const uint64_t btT0 = (command.direction == 1u) ? __rdtsc() : 0ull; // PROBE-STUDIO1b
             GwScope gwS(6); // PROBE-GW statechg (transfer setup; its flush/sync re-scope)
             std::lock_guard<std::mutex> lk(m_);
             if (g_vkStats2On && command.direction == 1u) // PROBE-RD75
@@ -1122,10 +1123,52 @@ namespace
                 {
                     PageSet pg;
                     pagesForRect(pg, bb.sbp, bb.sbw, bb.spsm, tp.ssax, tp.ssax + rw - 1u, tp.ssay, tp.ssay + rh - 1u);
-                    syncPages(pg, 1);
+                    if (dir == 1u) // FIX-STUDIO1
+                    { // FIX-STUDIO1
+                        static const bool l2hAsync = []() { const char *e = std::getenv("PS2X_L2H_ASYNC"); return !e || e[0] != '0'; }(); // FIX-STUDIO1
+                        static const bool l2hLog = []() { const char *e = std::getenv("PS2X_L2H_LOG"); return e && e[0] == '1'; }(); // FIX-STUDIO1
+                        ++l2hCalls_; // FIX-STUDIO1
+                        const uint64_t prevSyncs = syncs_; // FIX-STUDIO1
+                        if (l2hAsync) // FIX-STUDIO1
+                        { // FIX-STUDIO1
+                            const uint32_t key = 0x80000000u | ((bb.sbp & 0x3FFFu) << 16) | ((rw & 0xFFu) << 8) | (rh & 0xFFu); // FIX-STUDIO1
+                            if (!syncPagesCapture(pg, key)) // FIX-STUDIO2
+                                ++l2hStale_; // FIX-STUDIO1
+                        } // FIX-STUDIO1
+                        else // FIX-STUDIO1
+                        { // FIX-STUDIO1
+                            syncPages(pg, 1); // FIX-STUDIO1
+                        } // FIX-STUDIO1
+                        if (syncs_ > prevSyncs) // FIX-STUDIO1
+                            ++l2hSyncs_; // FIX-STUDIO1
+                        if (l2hLog) // FIX-STUDIO1
+                        { // FIX-STUDIO1
+                            const auto now = std::chrono::steady_clock::now(); // FIX-STUDIO1
+                            if (now - l2hLastLog_ >= std::chrono::seconds(1)) // FIX-STUDIO1
+                            { // FIX-STUDIO1
+                                const uint64_t nowTsc = __rdtsc(); // FIX-STUDIO2
+                                const double elapsedMs = std::chrono::duration<double, std::milli>(now - l2hLastLog_).count(); // FIX-STUDIO2
+                                const double ticksPerMs = (elapsedMs > 0.0 && nowTsc > l2hLastTsc_) ? (static_cast<double>(nowTsc - l2hLastTsc_) / elapsedMs) : 1.0; // FIX-STUDIO2
+                                const double btMs = static_cast<double>(l2hBtCyc_) / ticksPerMs; // FIX-STUDIO2
+                                std::printf("[l2h] calls=%u stale=%u recorded=%u done=%u first=%u forced=%u syncs=%u asub=%u keys=%u btMs=%.1f\n", // FIX-STUDIO4
+                                            l2hCalls_, l2hStale_, l2hRecorded_, l2hDone_, l2hFirst_, l2hForced_, l2hSyncs_, l2hAsub_, // FIX-STUDIO4
+                                            static_cast<unsigned>(capState_.size()), btMs); // FIX-STUDIO4
+                                l2hCalls_ = l2hStale_ = l2hRecorded_ = l2hDone_ = l2hFirst_ = l2hForced_ = l2hSyncs_ = l2hAsub_ = 0u; // FIX-STUDIO2b
+                                l2hBtCyc_ = 0ull; // FIX-STUDIO2
+                                l2hLastTsc_ = nowTsc; // FIX-STUDIO2
+                                l2hLastLog_ = now; // FIX-STUDIO1
+                            } // FIX-STUDIO1
+                        } // FIX-STUDIO1
+                    } // FIX-STUDIO1
+                    else // FIX-STUDIO1
+                    { // FIX-STUDIO1
+                        syncPages(pg, 1);
+                    } // FIX-STUDIO1
                 }
             }
             cpu_->BeginTransfer(command);
+            if (command.direction == 1u) // PROBE-STUDIO1b
+                l2hBtCyc_ += __rdtsc() - btT0; // PROBE-STUDIO1b
         }
 
         void UploadImage(const uint8_t *data, uint32_t sizeBytes) override
@@ -1224,6 +1267,8 @@ namespace
                 vkFailed_ = true;
                 return false;
             }
+            if (asyncSubmitSeq_ > waitedSubmits_) // FIX-STUDIO2
+                waitedSubmits_ = asyncSubmitSeq_; // FIX-STUDIO2
             if (asyncKind_ & 1)
             {
                 std::vector<std::pair<uint32_t, uint32_t>> runs;
@@ -1309,6 +1354,7 @@ namespace
                 gpuPlan_ = gp ? *gp : GpuPlan{};
                 orderAfterAsync_ = true;
                 ++submits_;
+                asyncSubmitSeq_ = submits_; // FIX-STUDIO2
                 resetRings();
                 clutChanged_ = true;
                 swapSlot();
@@ -1318,6 +1364,7 @@ namespace
                 vkResetFences(g_vk.dev, 1, &fence_);
                 vkReady_ = false;
                 vkFailed_ = true;
+                clearCapPending(); // FIX-STUDIO2
                 resetRings();
             }
         }
@@ -1695,6 +1742,7 @@ namespace
                 return false;
             if (!makeBuf(down_, kVramSize, VK_BUFFER_USAGE_TRANSFER_DST_BIT, hv, true, VK_MEMORY_PROPERTY_HOST_CACHED_BIT))
                 return false;
+            capOk_ = makeBuf(cap_, kVramSize, VK_BUFFER_USAGE_TRANSFER_DST_BIT, hv, true, VK_MEMORY_PROPERTY_HOST_CACHED_BIT); // FIX-STUDIO2
             if (!makeBuf(prims_, static_cast<VkDeviceSize>(maxPrims_) * kPrimStride * 4u, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, hv, true))
                 return false;
             if (!makeBuf(clutBuf_, static_cast<VkDeviceSize>(maxClutSlots_) * 1024u, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, hv, true))
@@ -1738,6 +1786,8 @@ namespace
             primMap_ = reinterpret_cast<uint32_t *>(prims_.map);
             if (asyncPresentWanted())
                 asyncOk_ = createAltSlot(hv);
+            static const bool l2hAsync = []() { const char *e = std::getenv("PS2X_L2H_ASYNC"); return !e || e[0] != '0'; }(); // FIX-STUDIO2b
+            altOk_ = asyncOk_ || (capOk_ && l2hAsync && createAltSlot(hv)); // FIX-STUDIO2b
             if (asyncOk_ && gpuPresentWanted())
                 gpuPresOk_ = createPresentGpu();
             if (g_gtOn && g_vk.timestampOk) // PROBE-GT
@@ -2282,6 +2332,7 @@ namespace
                 std::printf("[vk] submit/wait failed (%d): falling back to CPU rendering\n", static_cast<int>(r));
                 vkReady_ = false;
                 vkFailed_ = true;
+                clearCapPending(); // FIX-STUDIO2
                 resetRings();
                 return;
             }
@@ -2304,6 +2355,8 @@ namespace
             if (g_vkStats2On && flushMs > vk2MaxFlushMs_) // PROBE-RD75
                 vk2MaxFlushMs_ = flushMs;
             ++submits_;
+            if (submits_ > waitedSubmits_) // FIX-STUDIO2
+                waitedSubmits_ = submits_; // FIX-STUDIO2
             resetRings();
         }
 
@@ -3080,7 +3133,28 @@ namespace
 
         bool vkReady_ = false;
         bool vkFailed_ = false;
-        Buf vram_, staging_, down_, prims_, clutBuf_;
+        Buf vram_, staging_, down_, cap_, prims_, clutBuf_; // FIX-STUDIO2
+        bool capOk_ = false; // FIX-STUDIO2
+        uint64_t waitedSubmits_ = 0; // FIX-STUDIO2
+        uint64_t asyncSubmitSeq_ = 0, rtAsyncSubmitSeq_ = 0; // FIX-STUDIO2
+        static constexpr uint32_t kCapSlotPages = 64u; // FIX-STUDIO4
+        uint32_t capNextSlot_ = 0; // FIX-STUDIO4
+        struct CapState // FIX-STUDIO2
+        { // FIX-STUDIO2
+            uint32_t slotBase = 0; // FIX-STUDIO4
+            std::vector<uint32_t> pageList; // FIX-STUDIO4
+            std::vector<uint8_t> data; // FIX-STUDIO4
+            uint64_t seq = 0; // FIX-STUDIO2
+            bool pending = false; // FIX-STUDIO2
+            bool haveData = false; // FIX-STUDIO2
+            uint32_t firstPendingPresent = 0; // FIX-STUDIO2
+        }; // FIX-STUDIO2
+        std::unordered_map<uint32_t, CapState> capState_; // FIX-STUDIO2
+        void clearCapPending() // FIX-STUDIO2
+        { // FIX-STUDIO2
+            for (auto &kv : capState_) // FIX-STUDIO2
+                kv.second.pending = false; // FIX-STUDIO2
+        } // FIX-STUDIO2
         struct AltSlot
         {
             Buf staging, prims, clut;
@@ -3093,7 +3167,7 @@ namespace
         std::unique_ptr<GSCpuBackend> presCpu_;
         PageSet asyncPages_;
         GSPresentationRequest asyncReq_{};
-        bool asyncOk_ = false, asyncPending_ = false, orderAfterAsync_ = false;
+        bool asyncOk_ = false, altOk_ = false, asyncPending_ = false, orderAfterAsync_ = false; // FIX-STUDIO2b
         // FEAT-RD47: bounded-staleness async render-target sync
         bool rtAsyncPending_ = false;
         PageSet rtAsyncPages_, rtAsyncLastCompleted_, rtAsyncRedirtiedColor_, rtAsyncRedirtiedZ_;
@@ -3129,6 +3203,8 @@ namespace
                 rtAsyncRedirtiedZ_.clear();
                 return false;
             }
+            if (rtAsyncSubmitSeq_ > waitedSubmits_) // FIX-STUDIO2
+                waitedSubmits_ = rtAsyncSubmitSeq_; // FIX-STUDIO2
             std::vector<std::pair<uint32_t, uint32_t>> runs;
             pageRuns(rtAsyncPages_, runs);
             for (const auto &run : runs)
@@ -3195,6 +3271,7 @@ namespace
                 rtAsyncRedirtiedZ_.clear();
                 orderAfterAsync_ = true;
                 ++submits_;
+                rtAsyncSubmitSeq_ = submits_; // FIX-STUDIO2
                 resetRings();
                 swapSlot();
                 return true;
@@ -3202,9 +3279,48 @@ namespace
             vkResetFences(g_vk.dev, 1, &fence_);
             vkReady_ = false;
             vkFailed_ = true;
+            clearCapPending(); // FIX-STUDIO2
             resetRings();
             return false;
         }
+
+        bool submitCaptureAsync() // FIX-STUDIO2b
+        { // FIX-STUDIO2b
+            if (!altOk_ || asyncPending_ || rtAsyncPending_ || !recording_) // FIX-STUDIO2b
+                return false; // FIX-STUDIO2b
+            if (gtCbActive_) // FIX-STUDIO2b
+            { // FIX-STUDIO2b
+                vkCmdWriteTimestamp(cb_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, gtQueryPool_, gtCbSlot_ * 2u + 1u); // FIX-STUDIO2b
+                gtCbActive_ = false; // FIX-STUDIO2b
+                ++gtCbWriteIdx_; // FIX-STUDIO2b
+            } // FIX-STUDIO2b
+            vkEndCommandBuffer(cb_); // FIX-STUDIO2b
+            recording_ = false; // FIX-STUDIO2b
+            VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO}; // FIX-STUDIO2b
+            si.commandBufferCount = 1; // FIX-STUDIO2b
+            si.pCommandBuffers = &cb_; // FIX-STUDIO2b
+            GwScope gwSub(8); // FIX-STUDIO2b
+            if (vkQueueSubmit(g_vk.queue, 1, &si, fence_) == VK_SUCCESS) // FIX-STUDIO2b
+            { // FIX-STUDIO2b
+                rtAsyncPending_ = true; // FIX-STUDIO2b
+                rtAsyncPages_.clear(); // FIX-STUDIO2b
+                rtAsyncRedirtiedColor_.clear(); // FIX-STUDIO2b
+                rtAsyncRedirtiedZ_.clear(); // FIX-STUDIO2b
+                orderAfterAsync_ = true; // FIX-STUDIO2b
+                ++submits_; // FIX-STUDIO2b
+                rtAsyncSubmitSeq_ = submits_; // FIX-STUDIO2b
+                resetRings(); // FIX-STUDIO2b
+                swapSlot(); // FIX-STUDIO2b
+                ++l2hAsub_; // FIX-STUDIO2b
+                return true; // FIX-STUDIO2b
+            } // FIX-STUDIO2b
+            vkResetFences(g_vk.dev, 1, &fence_); // FIX-STUDIO2b
+            vkReady_ = false; // FIX-STUDIO2b
+            vkFailed_ = true; // FIX-STUDIO2b
+            clearCapPending(); // FIX-STUDIO2b
+            resetRings(); // FIX-STUDIO2b
+            return false; // FIX-STUDIO2b
+        } // FIX-STUDIO2b
 
         // Returns true if forced blocking sync ran (staleness > 3 consecutive frames), false if skipped
         bool handleRtAsyncNotReady(uint32_t rangeKey, const PageSet &need, PageSet &dirty) // FEAT-RD47
@@ -3230,6 +3346,180 @@ namespace
             g_rdRtAsyncSkips.fetch_add(1u, std::memory_order_relaxed);
             return false;
         }
+
+        bool syncPagesBoundedStale(const PageSet &need, uint32_t rangeKey) // FIX-STUDIO1
+        { // FIX-STUDIO1
+            PageSet dirty = gpuColor_; // FIX-STUDIO1
+            dirty.orWith(gpuZ_); // FIX-STUDIO1
+            dirty.andWith(need); // FIX-STUDIO1
+            if (!dirty.any()) // FIX-STUDIO1
+                return true; // FIX-STUDIO1
+            const uint64_t beforeBytes = downloadBytes_; // FIX-STUDIO1
+            const bool useAsyncRt = asyncRtWanted() && asyncOk_ && !asyncPending_ && !compare_ && !ref_; // FIX-STUDIO1
+            if (!useAsyncRt) // FIX-STUDIO1
+            { // FIX-STUDIO1
+                syncPages(dirty, 1); // FIX-STUDIO1
+            } // FIX-STUDIO1
+            else // FIX-STUDIO1
+            { // FIX-STUDIO1
+                bool didSync = false; // FIX-STUDIO1
+                if (rtAsyncPending_) // FIX-STUDIO1
+                { // FIX-STUDIO1
+                    if (completeRtAsync(false)) // FIX-STUDIO1
+                    { // FIX-STUDIO1
+                        dirty = gpuColor_; // FIX-STUDIO1
+                        dirty.orWith(gpuZ_); // FIX-STUDIO1
+                        dirty.andWith(need); // FIX-STUDIO1
+                        PageSet hit = rtAsyncLastCompleted_; // FIX-STUDIO1
+                        hit.andWith(need); // FIX-STUDIO1
+                        if (!dirty.any() || (downloadBytes_ > beforeBytes && hit.any())) // FIX-STUDIO1
+                        { // FIX-STUDIO1
+                            rtStale_.erase(rangeKey); // FIX-STUDIO1
+                            didSync = true; // FIX-STUDIO1
+                        } // FIX-STUDIO1
+                    } // FIX-STUDIO1
+                    else if (handleRtAsyncNotReady(rangeKey, need, dirty)) // FIX-STUDIO1
+                    { // FIX-STUDIO1
+                        didSync = true; // FIX-STUDIO1
+                    } // FIX-STUDIO1
+                    else // FIX-STUDIO1
+                    { // FIX-STUDIO1
+                        return false; // FIX-STUDIO1
+                    } // FIX-STUDIO1
+                } // FIX-STUDIO1
+                if (!didSync) // FIX-STUDIO1
+                { // FIX-STUDIO1
+                    if (!recording_) // FIX-STUDIO1
+                    { // FIX-STUDIO1
+                        rtStale_.erase(rangeKey); // FIX-STUDIO1
+                        syncPages(dirty, 1); // FIX-STUDIO1
+                    } // FIX-STUDIO1
+                    else // FIX-STUDIO1
+                    { // FIX-STUDIO1
+                        PageSet toCopy = gpuColor_; // FIX-STUDIO1
+                        toCopy.orWith(dirty); // FIX-STUDIO1
+                        if (!startRtAsync(toCopy)) // FIX-STUDIO1
+                        { // FIX-STUDIO1
+                            rtStale_.erase(rangeKey); // FIX-STUDIO1
+                            syncPages(dirty, 1); // FIX-STUDIO1
+                        } // FIX-STUDIO1
+                        else if (completeRtAsync(false)) // FIX-STUDIO1
+                        { // FIX-STUDIO1
+                            rtStale_.erase(rangeKey); // FIX-STUDIO1
+                        } // FIX-STUDIO1
+                        else if (!handleRtAsyncNotReady(rangeKey, need, dirty)) // FIX-STUDIO1
+                        { // FIX-STUDIO1
+                            return false; // FIX-STUDIO1
+                        } // FIX-STUDIO1
+                    } // FIX-STUDIO1
+                } // FIX-STUDIO1
+            } // FIX-STUDIO1
+            return true; // FIX-STUDIO1
+        } // FIX-STUDIO1
+
+        bool syncPagesCapture(const PageSet &need, uint32_t key) // FIX-STUDIO2
+        { // FIX-STUDIO2
+            if (!capOk_) // FIX-STUDIO2
+            { // FIX-STUDIO2
+                syncPages(need, 1); // FIX-STUDIO2
+                return true; // FIX-STUDIO2
+            } // FIX-STUDIO2
+            if (rtAsyncPending_) // FIX-STUDIO2b
+                completeRtAsync(false); // FIX-STUDIO2b
+            PageSet dirty = gpuColor_; // FIX-STUDIO2
+            dirty.orWith(gpuZ_); // FIX-STUDIO2
+            dirty.andWith(need); // FIX-STUDIO2
+            if (!dirty.any()) // FIX-STUDIO2
+                return true; // FIX-STUDIO2
+            std::vector<uint32_t> needList; // FIX-STUDIO4
+            for (uint32_t p = 0; p < 512u; ++p) // FIX-STUDIO4
+                if (need.test(p)) // FIX-STUDIO4
+                    needList.push_back(p); // FIX-STUDIO4
+            if (needList.size() > kCapSlotPages) // FIX-STUDIO4
+            { // FIX-STUDIO4
+                syncPages(dirty, 1); // FIX-STUDIO4
+                return true; // FIX-STUDIO4
+            } // FIX-STUDIO4
+            auto it = capState_.find(key); // FIX-STUDIO4
+            if (it == capState_.end()) // FIX-STUDIO4
+            { // FIX-STUDIO4
+                if (capNextSlot_ + kCapSlotPages > 512u) // FIX-STUDIO4
+                { // FIX-STUDIO4
+                    syncPages(dirty, 1); // FIX-STUDIO4
+                    return true; // FIX-STUDIO4
+                } // FIX-STUDIO4
+                CapState &inserted = capState_[key]; // FIX-STUDIO4
+                inserted.slotBase = capNextSlot_; // FIX-STUDIO4
+                capNextSlot_ += kCapSlotPages; // FIX-STUDIO4
+                it = capState_.find(key); // FIX-STUDIO4
+            } // FIX-STUDIO4
+            CapState &st = it->second; // FIX-STUDIO4
+            if (st.pageList != needList) // FIX-STUDIO4
+            { // FIX-STUDIO4
+                st.pageList = std::move(needList); // FIX-STUDIO4
+                st.pending = false; // FIX-STUDIO4
+                st.haveData = false; // FIX-STUDIO4
+            } // FIX-STUDIO4
+            if (st.pending && waitedSubmits_ >= st.seq) // FIX-STUDIO2
+            { // FIX-STUDIO2
+                const size_t nPages = st.pageList.size(); // FIX-STUDIO4
+                const size_t len = nPages * 8192u; // FIX-STUDIO4
+                st.data.resize(len); // FIX-STUDIO4
+                std::memcpy(st.data.data(), cap_.map + static_cast<size_t>(st.slotBase) * 8192u, len); // FIX-STUDIO4
+                downloadBytes_ += len; // FIX-STUDIO4
+                st.pending = false; // FIX-STUDIO2
+                st.haveData = true; // FIX-STUDIO2
+                ++l2hDone_; // FIX-STUDIO2
+            } // FIX-STUDIO2
+            if (!st.pending) // FIX-STUDIO2
+            { // FIX-STUDIO2
+                beginRecording(); // FIX-STUDIO2
+                endPass(); // FIX-STUDIO2
+                std::vector<VkBufferCopy> regions; // FIX-STUDIO2
+                regions.reserve(st.pageList.size()); // FIX-STUDIO4
+                for (size_t i = 0; i < st.pageList.size(); ++i) // FIX-STUDIO4
+                    regions.push_back(VkBufferCopy{static_cast<VkDeviceSize>(st.pageList[i]) * 8192u, // FIX-STUDIO4
+                                                   static_cast<VkDeviceSize>(st.slotBase + i) * 8192u, 8192u}); // FIX-STUDIO4
+                bufBarrier(VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT); // FIX-STUDIO2
+                if (!regions.empty()) // FIX-STUDIO2
+                    vkCmdCopyBuffer(cb_, vram_.b, cap_.b, static_cast<uint32_t>(regions.size()), regions.data()); // FIX-STUDIO2
+                VkBufferMemoryBarrier hb{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER}; // FIX-STUDIO2
+                hb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; // FIX-STUDIO2
+                hb.dstAccessMask = VK_ACCESS_HOST_READ_BIT; // FIX-STUDIO2
+                hb.srcQueueFamilyIndex = hb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED; // FIX-STUDIO2
+                hb.buffer = cap_.b; // FIX-STUDIO2
+                hb.size = VK_WHOLE_SIZE; // FIX-STUDIO2
+                vkCmdPipelineBarrier(cb_, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr, 1, &hb, 0, nullptr); // FIX-STUDIO2
+                st.seq = submits_ + 1; // FIX-STUDIO2
+                st.pending = true; // FIX-STUDIO2
+                st.firstPendingPresent = presents_; // FIX-STUDIO2
+                ++l2hRecorded_; // FIX-STUDIO2
+                submitCaptureAsync(); // FIX-STUDIO2b
+            } // FIX-STUDIO2
+            if (!st.haveData) // FIX-STUDIO2
+            { // FIX-STUDIO2
+                syncPages(dirty, 1); // FIX-STUDIO2
+                ++l2hFirst_; // FIX-STUDIO2
+                return true; // FIX-STUDIO2
+            } // FIX-STUDIO2
+            if (st.pending && (presents_ - st.firstPendingPresent) > 3u) // FIX-STUDIO2
+            { // FIX-STUDIO2
+                syncPages(dirty, 1); // FIX-STUDIO2
+                ++l2hForced_; // FIX-STUDIO2
+                return true; // FIX-STUDIO2
+            } // FIX-STUDIO2
+            for (size_t i = 0; i < st.pageList.size(); ++i) // FIX-STUDIO4
+            { // FIX-STUDIO4
+                const uint32_t pg = st.pageList[i]; // FIX-STUDIO4
+                if (dirty.test(pg)) // FIX-STUDIO4
+                    std::memcpy(host_ + static_cast<size_t>(pg) * 8192u, st.data.data() + i * 8192u, 8192u); // FIX-STUDIO4
+            } // FIX-STUDIO4
+            return false; // FIX-STUDIO2
+        } // FIX-STUDIO2
+
+        uint32_t l2hCalls_ = 0, l2hStale_ = 0, l2hRecorded_ = 0, l2hDone_ = 0, l2hFirst_ = 0, l2hForced_ = 0, l2hSyncs_ = 0, l2hAsub_ = 0; // FIX-STUDIO2b
+        uint64_t l2hBtCyc_ = 0, l2hLastTsc_ = __rdtsc(); // FIX-STUDIO2
+        std::chrono::steady_clock::time_point l2hLastLog_ = std::chrono::steady_clock::now(); // FIX-STUDIO1
         VkDescriptorPool descPool_ = VK_NULL_HANDLE;
         VkDescriptorSet desc_ = VK_NULL_HANDLE;
         VkCommandBuffer cb_ = VK_NULL_HANDLE;

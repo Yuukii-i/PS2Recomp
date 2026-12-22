@@ -584,6 +584,7 @@ bool PS2Memory::initialize(size_t ramSize)
 #include <intrin.h>
 // PROBE-KF: wait/busy ticks: 0 vif1 fence wait, 1 vif1 enqueue wait, 2 gs fence wait, 3 gs backpressure wait, 4 vif1 worker busy, 5 fence waits (count)
 std::atomic<uint64_t> g_waitTicks[8]{};
+std::atomic<uint64_t> g_stallTicks[8]{}; // PROBE-STALL1
 extern "C" uint64_t ps2x_ft2_waitTicks(int idx) { return (idx >= 0 && idx < 8) ? g_waitTicks[idx].load(std::memory_order_relaxed) : 0u; } // PERF-LN
 extern "C" void ps2x_sched_apply(int flags); // PERF-LU: probe_prof.cpp
 extern "C" void ps2_gs_async_fence(); // PERF-GK (gs/ps2_gif_arbiter.cpp)
@@ -622,6 +623,8 @@ namespace
         uint32_t initialMadr = 0u;  // PERF-GC
         uint32_t initialQwc = 0u;   // PERF-GC
         uint64_t copySeq = 0u;      // PERF-GC
+        void (*fn)(void *) = nullptr; // FIX-STUDIO6
+        void *user = nullptr;         // FIX-STUDIO6
     };
     struct Vif1AsyncState
     {
@@ -764,6 +767,107 @@ static thread_local bool t_vif1ScanOnly = false;   // PERF-GC tag-only pre-scan 
 static thread_local bool t_vif1ScanHitSpr = false; // PERF-GC set when scan sees a scratchpad tag/payload
 static std::atomic<uint64_t> g_ggMismatches{0};    // PERF-GG
 static thread_local uint64_t t_ggLastWalkTicks = 0; // PERF-GG
+static const bool g_vif1ScanCheck = []() { // PERF-OPT4
+    const char *e = std::getenv("PS2X_SCAN_CHECK"); // PERF-OPT4
+    return e && e[0] == '1'; // PERF-OPT4
+}(); // PERF-OPT4
+static std::atomic<uint64_t> g_vif1ScanMismatch{0}; // PERF-OPT4
+
+static bool vif1ChainTouchesSpr(const uint8_t *rdram, uint32_t chcr, uint32_t tagAddr, uint32_t asr0, uint32_t asr1) // PERF-OPT4
+{ // PERF-OPT4
+    if (!rdram) // PERF-OPT4
+        return true; // PERF-OPT4
+    uint32_t asp = (chcr >> 4) & 0x3u; // PERF-OPT4
+    const bool tieEnabled = (chcr & (1u << 7)) != 0u; // PERF-OPT4
+    constexpr int kMaxChainTags = 1 << 20; // PERF-OPT4
+    int tagsProcessed = 0; // PERF-OPT4
+
+    while (tagsProcessed < kMaxChainTags) // PERF-OPT4
+    { // PERF-OPT4
+        if (tagAddr > PS2_RAM_SIZE - 16u) // PERF-OPT4
+            return true; // PERF-OPT4
+
+        uint64_t tag = 0ull; // PERF-OPT4
+        std::memcpy(&tag, rdram + tagAddr, sizeof(tag)); // PERF-OPT4
+        const uint16_t tagQwc = static_cast<uint16_t>(tag & 0xFFFFu); // PERF-OPT4
+        const uint32_t id = static_cast<uint32_t>((tag >> 28) & 0x7u); // PERF-OPT4
+        const bool irq = ((tag >> 31) & 0x1ull) != 0ull; // PERF-OPT4
+        const uint32_t addr = static_cast<uint32_t>((tag >> 32) & 0x7FFFFFFFull); // PERF-OPT4
+        ++tagsProcessed; // PERF-OPT4
+
+        uint32_t dataAddr = 0u; // PERF-OPT4
+        const bool hasPayload = (tagQwc > 0u); // PERF-OPT4
+        bool endChain = false; // PERF-OPT4
+
+        switch (id) // PERF-OPT4
+        { // PERF-OPT4
+        case 0: // PERF-OPT4
+            dataAddr = addr; // PERF-OPT4
+            tagAddr = tagAddr + 16u; // PERF-OPT4
+            endChain = true; // PERF-OPT4
+            break; // PERF-OPT4
+        case 1: // PERF-OPT4
+            dataAddr = tagAddr + 16u; // PERF-OPT4
+            tagAddr = dataAddr + static_cast<uint32_t>(tagQwc) * 16u; // PERF-OPT4
+            break; // PERF-OPT4
+        case 2: // PERF-OPT4
+            dataAddr = tagAddr + 16u; // PERF-OPT4
+            tagAddr = addr; // PERF-OPT4
+            break; // PERF-OPT4
+        case 3: // PERF-OPT4
+        case 4: // PERF-OPT4
+            dataAddr = addr; // PERF-OPT4
+            tagAddr = tagAddr + 16u; // PERF-OPT4
+            break; // PERF-OPT4
+        case 5: // PERF-OPT4
+            dataAddr = tagAddr + 16u; // PERF-OPT4
+            { // PERF-OPT4
+                const uint32_t retAddr = dataAddr + static_cast<uint32_t>(tagQwc) * 16u; // PERF-OPT4
+                if (asp == 0u) // PERF-OPT4
+                { // PERF-OPT4
+                    asr0 = retAddr; // PERF-OPT4
+                    asp = 1u; // PERF-OPT4
+                } // PERF-OPT4
+                else if (asp == 1u) // PERF-OPT4
+                { // PERF-OPT4
+                    asr1 = retAddr; // PERF-OPT4
+                    asp = 2u; // PERF-OPT4
+                } // PERF-OPT4
+            } // PERF-OPT4
+            tagAddr = addr; // PERF-OPT4
+            break; // PERF-OPT4
+        case 6: // PERF-OPT4
+            dataAddr = tagAddr + 16u; // PERF-OPT4
+            if (asp == 2u) // PERF-OPT4
+            { // PERF-OPT4
+                tagAddr = asr1; // PERF-OPT4
+                asp = 1u; // PERF-OPT4
+            } // PERF-OPT4
+            else if (asp == 1u) // PERF-OPT4
+            { // PERF-OPT4
+                tagAddr = asr0; // PERF-OPT4
+                asp = 0u; // PERF-OPT4
+            } // PERF-OPT4
+            else // PERF-OPT4
+            { // PERF-OPT4
+                endChain = true; // PERF-OPT4
+            } // PERF-OPT4
+            break; // PERF-OPT4
+        case 7: // PERF-OPT4
+            dataAddr = tagAddr + 16u; // PERF-OPT4
+            endChain = true; // PERF-OPT4
+            break; // PERF-OPT4
+        default: // PERF-OPT4
+            return true; // PERF-OPT4
+        } // PERF-OPT4
+
+        if (hasPayload && dataAddr >= PS2_RAM_SIZE && ps2IsScratchpadAddress(dataAddr)) // PERF-OPT4
+            return true; // PERF-OPT4
+        if (endChain || (irq && tieEnabled)) // PERF-OPT4
+            return false; // PERF-OPT4
+    } // PERF-OPT4
+    return false; // PERF-OPT4
+} // PERF-OPT4
 static void waitDma1CopyDone() // PERF-GC
 {
     if (t_onVif1Worker)
@@ -784,7 +888,9 @@ static void waitDma1CopyDone() // PERF-GC
         _mm_pause();
     }
     std::unique_lock<std::mutex> lock(st.copyDoneMtx);
+    const uint64_t stallT0 = __rdtsc(); // PROBE-STALL1
     st.copyDoneCv.wait(lock, [&] { return st.copyDoneSeq.load(std::memory_order_acquire) >= want; });
+    g_stallTicks[1].fetch_add(__rdtsc() - stallT0, std::memory_order_relaxed); // PROBE-STALL1
     if (trackWait) st.copierEeWaitTicks.fetch_add(__rdtsc() - wT0, std::memory_order_relaxed); // PERF-GF
 }
 static void syncDma1PublishedToIoRegs(std::unordered_map<uint32_t, uint32_t> &ioRegs) // PERF-GC
@@ -993,6 +1099,14 @@ static void vif1Worker()
             if (s_vif1DrainArbiter)
                 s_vif1DrainArbiter();
         }
+        else if (job.fn) // FIX-STUDIO6
+        { // FIX-STUDIO6
+            vwP0 = vwOn ? __rdtsc() : 0ull; // FIX-STUDIO6
+            job.fn(job.user); // FIX-STUDIO6
+            vwP1 = vwOn ? __rdtsc() : 0ull; // FIX-STUDIO6
+            if (g_ps2Ft2On) ps2_ft2_ev(3, ft2Seq++); // FIX-STUDIO6
+            g_waitTicks[4].fetch_add(__rdtsc() - wkT0, std::memory_order_relaxed); // FIX-STUDIO6
+        } // FIX-STUDIO6
         else
         {
             vwP0 = vwOn ? __rdtsc() : 0ull; // PROBE-VW
@@ -1233,6 +1347,23 @@ static void vif1EnqueueCopy(const uint8_t *p, uint32_t n)
 }
 extern "C" bool ps2_vif1_on_worker() { return t_onVif1Worker; }
 extern "C" void ps2_vif1_mark_worker_thread() { t_onVif1Worker = true; }
+extern "C" bool ps2_vif1_post_host(void (*fn)(void *), void *user) // FIX-STUDIO6
+{ // FIX-STUDIO6
+    if (!fn || !vif1AsyncEnabled()) // FIX-STUDIO6
+        return false; // FIX-STUDIO6
+    Vif1AsyncState &st = vifAsync(); // FIX-STUDIO6
+    std::lock_guard<std::mutex> lock(st.m); // FIX-STUDIO6
+    if (!st.started) // FIX-STUDIO6
+        return false; // FIX-STUDIO6
+    Vif1Job job; // FIX-STUDIO6
+    job.fn = fn; // FIX-STUDIO6
+    job.user = user; // FIX-STUDIO6
+    if (dma1CopierActive()) // FIX-STUDIO6
+        vif1PushCopierJobLocked(st, std::move(job)); // FIX-STUDIO6
+    else // FIX-STUDIO6
+        vif1PushJobLocked(st, std::move(job)); // FIX-STUDIO6
+    return true; // FIX-STUDIO6
+} // FIX-STUDIO6
 bool ps2xAxActive() // FIX-AX
 { // FIX-AX
     static const bool s_on = []() { const char *e = std::getenv("PS2X_VIF1_ISTALL"); return e && e[0] == '1'; }(); // FIX-AX
@@ -1294,12 +1425,63 @@ extern "C" void ps2_gs_async_stats(uint64_t *out); // PROBE-GQ
 extern "C" void ps2_gs_front_stats(uint64_t *out); // PROBE-GQ2
 extern "C" void ps2_gs_vk_stats(uint64_t *out);
 extern "C" uint32_t probe_getNewestDistinctFn(); // PROBE-FS
-extern thread_local uint32_t g_currentExecutingFunction;
+extern constinit thread_local uint32_t g_currentExecutingFunction; // BIG1
 struct FenceSite { uint32_t fn, cur; uintptr_t ra; uint64_t ticks, n; };
 static FenceSite s_fenceSites[24]; // PROBE-FS: EE thread only (the worker returns before the wait)
 std::atomic<uint32_t> g_vif1PublishedMark{0u};     // PERF-V1K
 std::atomic<uint32_t> g_vif1PublishedStatBits{0u}; // PERF-V1K
 std::atomic<bool> g_vif1PendingStc{false};         // PERF-V1K
+std::atomic<uint32_t> g_vif1PendingMark{0u};       // PERF-MK1
+std::atomic<bool> g_vif1PendingMarkSet{false};     // PERF-MK1
+
+static inline bool mkLogEnabled() // PERF-MK1
+{ // PERF-MK1
+    static const bool on = []() { // PERF-MK1
+        const char *s = std::getenv("PS2X_STALL_LOG"); // PERF-MK1
+        const char *l = std::getenv("PS2X_L2H_LOG"); // PERF-MK1
+        return (s && s[0] == '1') || (l && l[0] == '1'); // PERF-MK1
+    }(); // PERF-MK1
+    return on; // PERF-MK1
+} // PERF-MK1
+
+static inline void mkRecordWrite(bool nofence) // PERF-MK1
+{ // PERF-MK1
+    if (!mkLogEnabled()) // PERF-MK1
+        return; // PERF-MK1
+    static std::atomic<uint32_t> s_mkNoFence{0u}; // PERF-MK1
+    static std::atomic<uint32_t> s_mkFenced{0u}; // PERF-MK1
+    static std::atomic<int64_t> s_mkLastNs{0}; // PERF-MK1
+    if (nofence) // PERF-MK1
+        s_mkNoFence.fetch_add(1u, std::memory_order_relaxed); // PERF-MK1
+    else // PERF-MK1
+        s_mkFenced.fetch_add(1u, std::memory_order_relaxed); // PERF-MK1
+    const int64_t nowNs = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); // PERF-MK1
+    int64_t prevNs = s_mkLastNs.load(std::memory_order_relaxed); // PERF-MK1
+    if (prevNs == 0) // PERF-MK1
+    { // PERF-MK1
+        s_mkLastNs.compare_exchange_strong(prevNs, nowNs, std::memory_order_relaxed); // PERF-MK1
+        return; // PERF-MK1
+    } // PERF-MK1
+    if (nowNs - prevNs >= 1000000000LL && s_mkLastNs.compare_exchange_strong(prevNs, nowNs, std::memory_order_relaxed)) // PERF-MK1
+    { // PERF-MK1
+        ps2xSafeLog("[mk] nofence=%u fenced=%u\n", // PERF-MK1
+                    s_mkNoFence.exchange(0u, std::memory_order_relaxed), // PERF-MK1
+                    s_mkFenced.exchange(0u, std::memory_order_relaxed)); // PERF-MK1
+    } // PERF-MK1
+} // PERF-MK1
+
+static inline void applyPendingVif1Mark(VIFRegisters &vif1Regs, std::unordered_map<uint32_t, uint32_t> &ioRegs, bool onWorker) // PERF-MK1
+{ // PERF-MK1
+    if (g_vif1PendingMarkSet.load(std::memory_order_relaxed) && // PERF-MK1
+        g_vif1PendingMarkSet.exchange(false, std::memory_order_acq_rel)) // PERF-MK1
+    { // PERF-MK1
+        const uint32_t pending = g_vif1PendingMark.load(std::memory_order_acquire) & 0xFFFFu; // PERF-MK1
+        vif1Regs.mark = pending; // PERF-MK1
+        if (!onWorker) // PERF-MK1
+            ioRegs[0x10003C30u] = pending; // PERF-MK1
+        vif1Regs.stat &= ~(1u << 6); // PERF-MK1
+    } // PERF-MK1
+} // PERF-MK1
 
 void recordCompletedIntcCause(uint32_t cause); // FIX-BB
 static std::mutex s_mqMutex; // FIX-BB
@@ -2575,10 +2757,24 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                 ps2xMqOnStc(); // FIX-BB
             return true;
         }
+        if (address == 0x10003C30u && !t_onVif1Worker && markNoFenceEnabled() && ps2xMqActive() && !(ps2xAxActive() && s_axStalled)) // PERF-MK1
+        { // PERF-MK1
+            const uint32_t markVal = value & 0xFFFFu; // PERF-MK1
+            m_vifWriteCount.fetch_add(1, std::memory_order_relaxed); // PERF-MK1
+            m_ioRegisters[0x10003C30u] = markVal; // PERF-MK1
+            g_vif1PublishedMark.store(markVal, std::memory_order_release); // PERF-MK1
+            g_vif1PublishedStatBits.fetch_and(~(1u << 6), std::memory_order_acq_rel); // PERF-MK1
+            ps2xMqSetFront(markVal); // PERF-MK1
+            g_vif1PendingMark.store(markVal, std::memory_order_release); // PERF-MK1
+            g_vif1PendingMarkSet.store(true, std::memory_order_release); // PERF-MK1
+            mkRecordWrite(true); // PERF-MK1
+            return true; // PERF-MK1
+        } // PERF-MK1
 
         ps2_vif1_fence(); // PERF-HN
         if (g_vif1PendingStc.exchange(false, std::memory_order_acq_rel)) // PERF-V1K
             vif1_regs.stat &= ~kVif1StcClearMask;
+        applyPendingVif1Mark(vif1_regs, m_ioRegisters, t_onVif1Worker); // PERF-MK1
         m_vifWriteCount.fetch_add(1, std::memory_order_relaxed);
 
         switch (address)
@@ -2596,6 +2792,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                 g_vif1PublishedMark.store(0u, std::memory_order_release);     // PERF-V1K
                 g_vif1PublishedStatBits.store(0u, std::memory_order_release); // PERF-V1K
                 g_vif1PendingStc.store(false, std::memory_order_release);     // PERF-V1K
+                g_vif1PendingMarkSet.store(false, std::memory_order_release); // PERF-MK1
                 m_vif1PendingPath2ImageQwc = 0u;
                 m_vif1PendingPath2DirectHl = false;
                 m_path3Masked = false;
@@ -2627,6 +2824,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
             }
             break;
         case 0x10003C30u:
+            mkRecordWrite(false); // PERF-MK1
             vif1_regs.mark = value & 0xFFFFu;
             m_ioRegisters[0x10003C30u] = value & 0xFFFFu;
             vif1_regs.stat &= ~(1u << 6); // clear MRK flag on CPU write
@@ -3618,13 +3816,22 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                             ++s_gcSprInit;
                         else
                         {
-                            t_vif1ScanOnly = true;
-                            t_vif1ScanHitSpr = false;
-                            std::vector<uint8_t> scanDummy;
                             const uint64_t pT0 = __rdtsc(); // PERF-GG
-                            s_vif1WalkChain(channelBase, chcr, tagAddr, asr0, asr1, scanDummy);
+                            t_vif1ScanHitSpr = vif1ChainTouchesSpr(m_rdram, chcr, tagAddr, asr0, asr1); // PERF-OPT4
                             const uint64_t pTicks = __rdtsc() - pT0; // PERF-GG
-                            t_vif1ScanOnly = false;
+                            if (g_vif1ScanCheck) [[unlikely]] // PERF-OPT4
+                            { // PERF-OPT4
+                                const bool newAns = t_vif1ScanHitSpr; // PERF-OPT4
+                                t_vif1ScanOnly = true; // PERF-OPT4
+                                t_vif1ScanHitSpr = false; // PERF-OPT4
+                                std::vector<uint8_t> scanDummy; // PERF-OPT4
+                                s_vif1WalkChain(channelBase, chcr, tagAddr, asr0, asr1, scanDummy); // PERF-OPT4
+                                t_vif1ScanOnly = false; // PERF-OPT4
+                                const bool oldAns = t_vif1ScanHitSpr; // PERF-OPT4
+                                if (!newAns && oldAns) // PERF-OPT4
+                                    g_vif1ScanMismatch.fetch_add(1, std::memory_order_relaxed); // PERF-OPT4
+                                t_vif1ScanHitSpr = newAns; // PERF-OPT4
+                            } // PERF-OPT4
                             if (dma1CopierActive()) // PERF-GG
                             {
                                 Vif1AsyncState &st = vifAsync();
@@ -3643,8 +3850,9 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                         if (gcNow - s_gcLast >= std::chrono::seconds(5))
                         {
                             s_gcLast = gcNow;
-                            ps2xSafeLog("[gc] worker=%llu spr_init=%llu spr_scan=%llu\n",
-                                        (unsigned long long)s_gcWorker, (unsigned long long)s_gcSprInit, (unsigned long long)s_gcSprScan);
+                            ps2xSafeLog("[gc] worker=%llu spr_init=%llu spr_scan=%llu scan_mismatch=%llu\n", // PERF-OPT4
+                                        (unsigned long long)s_gcWorker, (unsigned long long)s_gcSprInit, (unsigned long long)s_gcSprScan, // PERF-OPT4
+                                        (unsigned long long)g_vif1ScanMismatch.load(std::memory_order_relaxed)); // PERF-OPT4
                         }
                         if (useWorker)
                         {
@@ -4829,6 +5037,7 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
         ps2_vif1_fence(); // PERF-HN
         if (g_vif1PendingStc.exchange(false, std::memory_order_acq_rel)) // PERF-V1K
             vif1_regs.stat &= ~kVif1StcClearMask;
+        applyPendingVif1Mark(vif1_regs, m_ioRegisters, t_onVif1Worker); // PERF-MK1
         return vif1_regs.stat;
     }
 
@@ -4843,6 +5052,7 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
         if (!t_onVif1Worker && markNoFenceEnabled()) // PERF-V1K
             return g_vif1PublishedMark.load(std::memory_order_acquire);
         ps2_vif1_fence(); // PERF-HN
+        applyPendingVif1Mark(vif1_regs, m_ioRegisters, t_onVif1Worker); // PERF-MK1
         return vif1_regs.mark;
     }
 

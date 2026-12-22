@@ -5,9 +5,15 @@
 #include "runtime/gs/ps2_gs_psmct16.h"
 #include "runtime/ee_scheduler.h"
 #include "probe_ae.h"
+#include <atomic> // FIX-STUDIO3
+#include <chrono> // FIX-STUDIO3
 #include <cstdio>
+#include <cstdlib> // FIX-STUDIO3
+#include <mutex> // FIX-STUDIO3
 #include <vector>
 extern bool g_ps2Ft2On; extern "C" void ps2_ft2_ev(uint32_t type, uint64_t arg); // PROBE-FT2
+extern "C" bool ps2_gs_async_post(void (*fn)(void *), void *user); // FIX-STUDIO3
+extern "C" bool ps2_vif1_post_host(void (*fn)(void *), void *user); // FIX-STUDIO6
 
 void ps2xSafeLog(const char *fmt, ...); // PROBE-LH (global, defined elsewhere)
 int g_ps2M13SyncVIfreq = 0; // PROBE-M13
@@ -674,6 +680,102 @@ namespace ps2_stubs
         setReturnS32(ctx, 0);
     }
 
+    namespace // FIX-STUDIO3
+    { // FIX-STUDIO3
+        struct StoreImgKey // FIX-STUDIO3
+        { // FIX-STUDIO3
+            uint32_t vramAddr = 0; // FIX-STUDIO3
+            uint32_t x = 0; // FIX-STUDIO3
+            uint32_t y = 0; // FIX-STUDIO3
+            uint32_t width = 0; // FIX-STUDIO3
+            uint32_t height = 0; // FIX-STUDIO3
+            uint32_t psm = 0; // FIX-STUDIO3
+            uint32_t vramWidth = 0; // FIX-STUDIO3
+            uint32_t dstAddr = 0; // FIX-STUDIO3
+            bool operator==(const StoreImgKey &o) const // FIX-STUDIO3
+            { // FIX-STUDIO3
+                return vramAddr == o.vramAddr && x == o.x && y == o.y && // FIX-STUDIO3
+                       width == o.width && height == o.height && psm == o.psm && // FIX-STUDIO3
+                       vramWidth == o.vramWidth && dstAddr == o.dstAddr; // FIX-STUDIO3
+            } // FIX-STUDIO3
+        }; // FIX-STUDIO3
+
+        struct StoreImgEntry // FIX-STUDIO3
+        { // FIX-STUDIO3
+            StoreImgKey key{}; // FIX-STUDIO3
+            std::vector<uint8_t> front; // FIX-STUDIO3
+            std::vector<uint8_t> back; // FIX-STUDIO3
+            std::atomic<int> state{0}; // FIX-STUDIO3
+            std::mutex mtx; // FIX-STUDIO3
+            uint32_t pktAddr = 0; // FIX-STUDIO3
+            uint32_t totalImageBytes = 0; // FIX-STUDIO3
+            PS2Runtime *runtime = nullptr; // FIX-STUDIO3
+            bool haveData = false; // FIX-STUDIO3
+        }; // FIX-STUDIO3
+
+        void storeImgCallback(void *user) // FIX-STUDIO3
+        { // FIX-STUDIO3
+            auto *entry = static_cast<StoreImgEntry *>(user); // FIX-STUDIO3
+            if (!entry || !entry->runtime) // FIX-STUDIO3
+                return; // FIX-STUDIO3
+            const uint32_t sz = entry->totalImageBytes; // FIX-STUDIO3
+            entry->back.resize(sz); // FIX-STUDIO3
+            entry->runtime->gs().consumeLocalToHostBytes(entry->back.data(), sz); // FIX-STUDIO3
+            { // FIX-STUDIO3
+                std::lock_guard<std::mutex> lk(entry->mtx); // FIX-STUDIO3
+                entry->front.swap(entry->back); // FIX-STUDIO3
+                entry->haveData = true; // FIX-STUDIO3
+            } // FIX-STUDIO3
+            entry->state.store(2, std::memory_order_release); // FIX-STUDIO3
+        } // FIX-STUDIO3
+
+        void simgLog(uint64_t calls, uint64_t served, uint64_t kicked, uint64_t sync, uint64_t busy, uint64_t posted = 0) // FIX-STUDIO3 // FIX-STUDIO6
+        { // FIX-STUDIO3
+            static const bool s_l2hLog = []() { const char *e = std::getenv("PS2X_L2H_LOG"); return e && e[0] == '1'; }(); // FIX-STUDIO3
+            if (!s_l2hLog) // FIX-STUDIO3
+                return; // FIX-STUDIO3
+            static std::mutex s_logMtx; // FIX-STUDIO3
+            static uint64_t s_c = 0, s_sv = 0, s_k = 0, s_sy = 0, s_b = 0, s_p = 0; // FIX-STUDIO3 // FIX-STUDIO6
+            static auto s_last = std::chrono::steady_clock::now(); // FIX-STUDIO3
+            std::lock_guard<std::mutex> lk(s_logMtx); // FIX-STUDIO3
+            s_c += calls; s_sv += served; s_k += kicked; s_sy += sync; s_b += busy; s_p += posted; // FIX-STUDIO3 // FIX-STUDIO6
+            const auto now = std::chrono::steady_clock::now(); // FIX-STUDIO3
+            if (now - s_last >= std::chrono::seconds(1)) // FIX-STUDIO3
+            { // FIX-STUDIO3
+                s_last = now; // FIX-STUDIO3
+                ps2xSafeLog("[simg] calls=%llu served=%llu kicked=%llu sync=%llu busy=%llu posted=%llu\n", // FIX-STUDIO3 // FIX-STUDIO6
+                            (unsigned long long)s_c, (unsigned long long)s_sv, (unsigned long long)s_k, // FIX-STUDIO3
+                            (unsigned long long)s_sy, (unsigned long long)s_b, (unsigned long long)s_p); // FIX-STUDIO3 // FIX-STUDIO6
+                s_c = s_sv = s_k = s_sy = s_b = s_p = 0; // FIX-STUDIO3 // FIX-STUDIO6
+            } // FIX-STUDIO3
+        } // FIX-STUDIO3
+
+        void kickCallback(void *user) // FIX-STUDIO6
+        { // FIX-STUDIO6
+            auto *entry = static_cast<StoreImgEntry *>(user); // FIX-STUDIO6
+            if (!entry || !entry->runtime) // FIX-STUDIO6
+                return; // FIX-STUDIO6
+            auto &mem = entry->runtime->memory(); // FIX-STUDIO6
+            const uint8_t *pkt = getMemPtr(mem.getRDRAM(), entry->pktAddr); // FIX-STUDIO6
+            if (!pkt) // FIX-STUDIO6
+            { // FIX-STUDIO6
+                entry->state.store(2, std::memory_order_release); // FIX-STUDIO6
+                return; // FIX-STUDIO6
+            } // FIX-STUDIO6
+            mem.submitGifPacket(GifPathId::Path3, pkt, 80u, true); // FIX-STUDIO6
+            if (!ps2_gs_async_post(storeImgCallback, entry)) // FIX-STUDIO6
+            { // FIX-STUDIO6
+                { // FIX-STUDIO6
+                    std::lock_guard<std::mutex> lk(entry->mtx); // FIX-STUDIO6
+                    entry->front.resize(entry->totalImageBytes); // FIX-STUDIO6
+                    entry->runtime->gs().consumeLocalToHostBytes(entry->front.data(), entry->totalImageBytes); // FIX-STUDIO6
+                    entry->haveData = true; // FIX-STUDIO6
+                } // FIX-STUDIO6
+                entry->state.store(2, std::memory_order_release); // FIX-STUDIO6
+            } // FIX-STUDIO6
+        } // FIX-STUDIO6
+    } // FIX-STUDIO3
+
     void sceGsExecStoreImage(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         uint32_t imgAddr = getRegU32(ctx, 4);
@@ -716,6 +818,184 @@ namespace ps2_stubs
                           (static_cast<uint64_t>(0u) << 48);
         uint64_t trxreg = static_cast<uint64_t>(img.height) << 32 | static_cast<uint64_t>(img.width);
 
+        auto buildPkt = [&](uint32_t pa) -> bool { // FIX-STUDIO6
+            uint8_t *pkt = getMemPtr(rdram, pa); // FIX-STUDIO3
+            if (!pkt) // FIX-STUDIO3
+                return false; // FIX-STUDIO3
+            uint64_t *q = reinterpret_cast<uint64_t *>(pkt); // FIX-STUDIO3
+            q[0] = makeGiftagAplusD(4u); // FIX-STUDIO3
+            q[1] = 0xEULL; // FIX-STUDIO3
+            q[2] = bitbltbuf; // FIX-STUDIO3
+            q[3] = 0x50ULL; // FIX-STUDIO3
+            q[4] = trxpos; // FIX-STUDIO3
+            q[5] = 0x51ULL; // FIX-STUDIO3
+            q[6] = trxreg; // FIX-STUDIO3
+            q[7] = 0x52ULL; // FIX-STUDIO3
+            q[8] = 1ULL; // FIX-STUDIO3
+            q[9] = 0x53ULL; // FIX-STUDIO3
+            return true; // FIX-STUDIO6
+        }; // FIX-STUDIO6
+
+        auto buildAndKick = [&](uint32_t pa) -> bool { // FIX-STUDIO3
+            if (!buildPkt(pa)) // FIX-STUDIO6
+                return false; // FIX-STUDIO6
+
+            constexpr uint32_t GIF_CHANNEL = 0x1000A000; // FIX-STUDIO3
+            constexpr uint32_t CHCR_STR_MODE0 = 0x101u; // FIX-STUDIO3
+            auto &mem = runtime->memory(); // FIX-STUDIO3
+            mem.writeIORegister(GIF_CHANNEL + 0x10u, pa); // FIX-STUDIO3
+            mem.writeIORegister(GIF_CHANNEL + 0x20u, 5u); // FIX-STUDIO3
+            mem.writeIORegister(GIF_CHANNEL + 0x00u, CHCR_STR_MODE0); // FIX-STUDIO3
+            mem.processPendingTransfers(); // FIX-STUDIO3
+            return true; // FIX-STUDIO3
+        }; // FIX-STUDIO3
+
+        static const bool s_storeImgAsync = []() { const char *e = std::getenv("PS2X_STOREIMG_ASYNC"); return !(e && e[0] == '0'); }(); // FIX-STUDIO3
+        static const bool s_storeImgVifPost = []() { const char *e = std::getenv("PS2X_STOREIMG_VIFPOST"); return !(e && e[0] == '0'); }(); // FIX-STUDIO6
+        static const bool s_gsAsyncOn = []() { const char *e = std::getenv("PS2X_GS_ASYNC"); return e && e[0] == '1'; }(); // FIX-STUDIO3
+        if (s_storeImgAsync && s_gsAsyncOn) // FIX-STUDIO3
+        { // FIX-STUDIO3
+            static constexpr size_t kMaxKeys = 16u; // FIX-STUDIO3
+            static StoreImgEntry s_entries[kMaxKeys]; // FIX-STUDIO3
+            static size_t s_entryCount = 0u; // FIX-STUDIO3
+            static std::mutex s_tableMtx; // FIX-STUDIO3
+
+            const StoreImgKey key{ // FIX-STUDIO3
+                static_cast<uint32_t>(img.vram_addr), // FIX-STUDIO3
+                static_cast<uint32_t>(img.x), // FIX-STUDIO3
+                static_cast<uint32_t>(img.y), // FIX-STUDIO3
+                static_cast<uint32_t>(img.width), // FIX-STUDIO3
+                static_cast<uint32_t>(img.height), // FIX-STUDIO3
+                static_cast<uint32_t>(img.psm), // FIX-STUDIO3
+                static_cast<uint32_t>(img.vram_width), // FIX-STUDIO3
+                dstAddr // FIX-STUDIO3
+            }; // FIX-STUDIO3
+
+            StoreImgEntry *entry = nullptr; // FIX-STUDIO3
+            { // FIX-STUDIO3
+                std::lock_guard<std::mutex> lk(s_tableMtx); // FIX-STUDIO3
+                for (size_t i = 0; i < s_entryCount; ++i) // FIX-STUDIO3
+                { // FIX-STUDIO3
+                    if (s_entries[i].key == key) // FIX-STUDIO3
+                    { // FIX-STUDIO3
+                        entry = &s_entries[i]; // FIX-STUDIO3
+                        break; // FIX-STUDIO3
+                    } // FIX-STUDIO3
+                } // FIX-STUDIO3
+                if (!entry && s_entryCount < kMaxKeys) // FIX-STUDIO3
+                { // FIX-STUDIO3
+                    const uint32_t pa = runtime->guestMalloc(80u, 16u); // FIX-STUDIO3
+                    if (pa != 0u) // FIX-STUDIO3
+                    { // FIX-STUDIO3
+                        entry = &s_entries[s_entryCount++]; // FIX-STUDIO3
+                        entry->key = key; // FIX-STUDIO3
+                        entry->pktAddr = pa; // FIX-STUDIO3
+                        entry->totalImageBytes = totalImageBytes; // FIX-STUDIO3
+                        entry->runtime = runtime; // FIX-STUDIO3
+                        entry->state.store(0, std::memory_order_relaxed); // FIX-STUDIO3
+                        entry->haveData = false; // FIX-STUDIO3
+                    } // FIX-STUDIO3
+                } // FIX-STUDIO3
+            } // FIX-STUDIO3
+
+            if (entry) // FIX-STUDIO3
+            { // FIX-STUDIO3
+                const int st = entry->state.load(std::memory_order_acquire); // FIX-STUDIO3
+                if (st == 0) // FIX-STUDIO3
+                { // FIX-STUDIO3
+                    if (!buildAndKick(entry->pktAddr)) // FIX-STUDIO3
+                    { // FIX-STUDIO3
+                        setReturnS32(ctx, -1); // FIX-STUDIO3
+                        return; // FIX-STUDIO3
+                    } // FIX-STUDIO3
+                    ps2TraceGuestRangeWrite(rdram, dstAddr, totalImageBytes, "sceGsExecStoreImage", ctx); // FIX-STUDIO3
+                    runtime->gs().consumeLocalToHostBytes(dst, totalImageBytes); // FIX-STUDIO3
+                    { // FIX-STUDIO3
+                        std::lock_guard<std::mutex> lk(entry->mtx); // FIX-STUDIO3
+                        entry->front.resize(totalImageBytes); // FIX-STUDIO3
+                        std::memcpy(entry->front.data(), dst, totalImageBytes); // FIX-STUDIO3
+                        entry->haveData = true; // FIX-STUDIO3
+                    } // FIX-STUDIO3
+                    entry->state.store(2, std::memory_order_release); // FIX-STUDIO3
+                    simgLog(1, 0, 0, 1, 0); // FIX-STUDIO3
+                    setReturnS32(ctx, 0); // FIX-STUDIO3
+                    return; // FIX-STUDIO3
+                } // FIX-STUDIO3
+                else if (st == 2) // FIX-STUDIO3
+                { // FIX-STUDIO3
+                    uint64_t served = 0; // FIX-STUDIO3
+                    { // FIX-STUDIO3
+                        std::lock_guard<std::mutex> lk(entry->mtx); // FIX-STUDIO3
+                        if (entry->haveData && entry->front.size() >= totalImageBytes) // FIX-STUDIO3
+                        { // FIX-STUDIO3
+                            std::memcpy(dst, entry->front.data(), totalImageBytes); // FIX-STUDIO3
+                            served = 1; // FIX-STUDIO3
+                        } // FIX-STUDIO3
+                    } // FIX-STUDIO3
+                    if (served) // FIX-STUDIO3
+                        ps2TraceGuestRangeWrite(rdram, dstAddr, totalImageBytes, "sceGsExecStoreImage", ctx); // FIX-STUDIO3
+                    entry->runtime = runtime; // FIX-STUDIO3
+                    entry->totalImageBytes = totalImageBytes; // FIX-STUDIO3
+                    entry->state.store(1, std::memory_order_release); // FIX-STUDIO3
+                    if (s_storeImgVifPost) // FIX-STUDIO6
+                    { // FIX-STUDIO6
+                        if (!buildPkt(entry->pktAddr)) // FIX-STUDIO6
+                        { // FIX-STUDIO6
+                            entry->state.store(2, std::memory_order_release); // FIX-STUDIO6
+                            setReturnS32(ctx, -1); // FIX-STUDIO6
+                            return; // FIX-STUDIO6
+                        } // FIX-STUDIO6
+                        if (ps2_vif1_post_host(kickCallback, entry)) // FIX-STUDIO6
+                        { // FIX-STUDIO6
+                            simgLog(1, served, 1, 0, 0, 1); // FIX-STUDIO6
+                            setReturnS32(ctx, 0); // FIX-STUDIO6
+                            return; // FIX-STUDIO6
+                        } // FIX-STUDIO6
+                    } // FIX-STUDIO6
+                    if (!buildAndKick(entry->pktAddr)) // FIX-STUDIO3
+                    { // FIX-STUDIO3
+                        entry->state.store(2, std::memory_order_release); // FIX-STUDIO3
+                        setReturnS32(ctx, -1); // FIX-STUDIO3
+                        return; // FIX-STUDIO3
+                    } // FIX-STUDIO3
+                    if (!ps2_gs_async_post(storeImgCallback, entry)) // FIX-STUDIO3
+                    { // FIX-STUDIO3
+                        { // FIX-STUDIO3
+                            std::lock_guard<std::mutex> lk(entry->mtx); // FIX-STUDIO3
+                            entry->front.resize(totalImageBytes); // FIX-STUDIO3
+                            runtime->gs().consumeLocalToHostBytes(entry->front.data(), totalImageBytes); // FIX-STUDIO3
+                            entry->haveData = true; // FIX-STUDIO3
+                        } // FIX-STUDIO3
+                        entry->state.store(2, std::memory_order_release); // FIX-STUDIO3
+                        simgLog(1, served, 0, 1, 0); // FIX-STUDIO3
+                    } // FIX-STUDIO3
+                    else // FIX-STUDIO3
+                    { // FIX-STUDIO3
+                        simgLog(1, served, 1, 0, 0); // FIX-STUDIO3
+                    } // FIX-STUDIO3
+                    setReturnS32(ctx, 0); // FIX-STUDIO3
+                    return; // FIX-STUDIO3
+                } // FIX-STUDIO3
+                else // st == 1 // FIX-STUDIO3
+                { // FIX-STUDIO3
+                    uint64_t served = 0; // FIX-STUDIO3
+                    { // FIX-STUDIO3
+                        std::lock_guard<std::mutex> lk(entry->mtx); // FIX-STUDIO3
+                        if (entry->haveData && entry->front.size() >= totalImageBytes) // FIX-STUDIO3
+                        { // FIX-STUDIO3
+                            std::memcpy(dst, entry->front.data(), totalImageBytes); // FIX-STUDIO3
+                            served = 1; // FIX-STUDIO3
+                        } // FIX-STUDIO3
+                    } // FIX-STUDIO3
+                    if (served) // FIX-STUDIO3
+                        ps2TraceGuestRangeWrite(rdram, dstAddr, totalImageBytes, "sceGsExecStoreImage", ctx); // FIX-STUDIO3
+                    simgLog(1, served, 0, 0, 1); // FIX-STUDIO3
+                    setReturnS32(ctx, 0); // FIX-STUDIO3
+                    return; // FIX-STUDIO3
+                } // FIX-STUDIO3
+            } // FIX-STUDIO3
+        } // FIX-STUDIO3
+
         uint32_t pktAddr = runtime->guestMalloc(80u, 16u);
         if (pktAddr == 0)
         {
@@ -723,37 +1003,17 @@ namespace ps2_stubs
             return;
         }
 
-        uint8_t *pkt = getMemPtr(rdram, pktAddr);
-        if (!pkt)
+        if (!buildAndKick(pktAddr))
         {
             runtime->guestFree(pktAddr);
             setReturnS32(ctx, -1);
             return;
         }
 
-        uint64_t *q = reinterpret_cast<uint64_t *>(pkt);
-        q[0] = makeGiftagAplusD(4u);
-        q[1] = 0xEULL;
-        q[2] = bitbltbuf;
-        q[3] = 0x50ULL;
-        q[4] = trxpos;
-        q[5] = 0x51ULL;
-        q[6] = trxreg;
-        q[7] = 0x52ULL;
-        q[8] = 1ULL;
-        q[9] = 0x53ULL;
-
-        constexpr uint32_t GIF_CHANNEL = 0x1000A000;
-        constexpr uint32_t CHCR_STR_MODE0 = 0x101u;
-        auto &mem = runtime->memory();
-        mem.writeIORegister(GIF_CHANNEL + 0x10u, pktAddr);
-        mem.writeIORegister(GIF_CHANNEL + 0x20u, 5u);
-        mem.writeIORegister(GIF_CHANNEL + 0x00u, CHCR_STR_MODE0);
-        mem.processPendingTransfers();
-
         ps2TraceGuestRangeWrite(rdram, dstAddr, totalImageBytes, "sceGsExecStoreImage", ctx);
         runtime->gs().consumeLocalToHostBytes(dst, totalImageBytes);
         runtime->guestFree(pktAddr);
+        simgLog(1, 0, 0, 1, 0); // FIX-STUDIO3
 
         setReturnS32(ctx, 0);
     }

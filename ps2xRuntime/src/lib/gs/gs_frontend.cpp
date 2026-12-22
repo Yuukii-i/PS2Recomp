@@ -454,6 +454,91 @@ struct Rd2DBatch // FEAT-RD8
 
 extern void ps2xRdPublish2D(const RdVert *v, size_t n, const Rd2DBatch *b, size_t nb, uint32_t rtSkipped, uint32_t pointLineSkipped, uint32_t gMin, uint32_t gMax, const uint32_t *mainRangePairs, size_t numMainRanges); // FEAT-RD8 // FEAT-RD13 // FEAT-RD33
 
+static inline bool rdDofSkipOn() // T144: default ON, PS2X_RD_DOFSKIP=0 disables
+{
+    static const bool s_on = []() {
+        const char *e = std::getenv("PS2X_RD_DOFSKIP");
+        return !(e && e[0] == '0');
+    }();
+    return s_on;
+}
+
+static inline bool rdDofNativeOn() // FIX-T181
+{
+    static const bool s_on = []() {
+        const char *e = std::getenv("PS2X_RD_DOF");
+        return !(e && e[0] == '0');
+    }();
+    return s_on;
+}
+
+static inline uint32_t rdClassifyDofBatch(uint64_t prim, uint64_t tex0, uint64_t frame, uint64_t alpha, uint64_t test, uint32_t flipDispFbp, uint32_t privDisp1, uint32_t privDisp2) // FIX-T192
+{
+    if (((prim >> 4) & 1ull) == 0ull)
+    {
+        const bool isMask = (((prim >> 6) & 1ull) != 0ull) &&
+                            ((alpha & 0xFFull) == 0x64ull) &&
+                            (((alpha >> 32) & 0xFFull) == 0ull) &&
+                            ((test & 0x300Full) == 0x1001ull); // FIX-T146
+        return isMask ? 4u : 0u;
+    }
+    const uint32_t psm = static_cast<uint32_t>((tex0 >> 20) & 0x3Full);
+    if (psm != 0u)
+        return 0u;
+    const uint32_t tbp0 = static_cast<uint32_t>(tex0 & 0x3FFFull);
+    const uint32_t tw = static_cast<uint32_t>((tex0 >> 26) & 0xFull);
+    const uint32_t th = static_cast<uint32_t>((tex0 >> 30) & 0xFull);
+    if (tbp0 == 0x2A00u && tw == 10u && th == 10u)
+        return 2u;
+    const uint32_t fbp = static_cast<uint32_t>(frame & 0x1FFull);
+    if (fbp == 0x150u && (tbp0 & 31u) == 0u)
+    {
+        const uint32_t srcFbp = tbp0 >> 5;
+        if (srcFbp != 0x150u &&
+            ((flipDispFbp != 0xFFFFFFFFu && srcFbp == flipDispFbp) ||
+             (privDisp1 != 0xFFFFFFFFu && srcFbp == privDisp1) ||
+             (privDisp2 != 0xFFFFFFFFu && srcFbp == privDisp2) ||
+             ps2xRdIsDisplayFbp(srcFbp)))
+        {
+            return 1u;
+        }
+    }
+    return 0u;
+}
+
+static inline bool rdIsDofSkipBatch(uint64_t prim, uint64_t tex0, uint64_t frame, uint64_t alpha, uint64_t test, uint32_t flipDispFbp, uint32_t privDisp1, uint32_t privDisp2) // T144 // FIX-T146
+{
+    if (((prim >> 4) & 1ull) == 0ull)
+    {
+        return (((prim >> 6) & 1ull) != 0ull) &&
+               ((alpha & 0xFFull) == 0x64ull) &&
+               (((alpha >> 32) & 0xFFull) == 0ull) &&
+               ((test & 0x300Full) == 0x1001ull); // FIX-T146
+    }
+    const uint32_t psm = static_cast<uint32_t>((tex0 >> 20) & 0x3Full);
+    if (psm != 0u)
+        return false;
+    const uint32_t tbp0 = static_cast<uint32_t>(tex0 & 0x3FFFull);
+    const uint32_t tw = static_cast<uint32_t>((tex0 >> 26) & 0xFull);
+    const uint32_t th = static_cast<uint32_t>((tex0 >> 30) & 0xFull);
+    if (tbp0 == 0x2A00u && tw == 10u && th == 10u)
+        return true;
+    const uint32_t fbp = static_cast<uint32_t>(frame & 0x1FFull);
+    if (fbp == 0x150u && (tbp0 & 31u) == 0u)
+    {
+        const uint32_t srcFbp = tbp0 >> 5;
+        if (srcFbp != 0x150u &&
+            ((flipDispFbp != 0xFFFFFFFFu && srcFbp == flipDispFbp) ||
+             (privDisp1 != 0xFFFFFFFFu && srcFbp == privDisp1) ||
+             (privDisp2 != 0xFFFFFFFFu && srcFbp == privDisp2) ||
+             ps2xRdIsDisplayFbp(srcFbp)))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 static inline bool t1TransLogOn() // PROBE-T1
 {
     static const bool s_on = []() {
@@ -1546,10 +1631,12 @@ static uint32_t s_rdCutPub = 0u; // FEAT-RD54
 static uint32_t s_rdCutHold = 0u; // FEAT-RD54
 static uint32_t s_rdCutFlush = 0u; // FEAT-RD54
 static const bool s_rdSplitOn = []() { const char *e = std::getenv("PS2X_RD_SPLIT"); return !(e && e[0] == '0' && e[1] == '\0'); }(); // FIX-T91
+static const bool s_rdSplit2dMergeOn = []() { const char *e = std::getenv("PS2X_RD_SPLIT2D_MERGE"); return !(e && e[0] == '0' && e[1] == '\0'); }(); // FIX-BLK2
 static uint32_t s_rdCutFlipsB0 = 0u; // PROBE-T91
 static uint32_t s_rdCutFlipsB1 = 0u; // PROBE-T91
 static uint32_t s_rdCutFlipsB2p = 0u; // PROBE-T91
 static uint32_t s_rdCutSplitPubs = 0u; // PROBE-T91
+static uint32_t s_rdCutBlkMerged = 0u; // FIX-BLK2
 static uint32_t s_rdCutRej = 0u; // PROBE-CUT1
 static uint32_t s_rdRejSinceLastPub = 0u; // PROBE-CUT1
 static uint32_t s_rdHoldRej = 0u; // PROBE-CUT1
@@ -2800,7 +2887,16 @@ void GS::latchHostPresentationFrame()
     const bool frameHasGeom = s_rdFrameHasGeom.exchange(false, std::memory_order_acq_rel); // FEAT-RD18
     rdRollPassFrame(); // FEAT-RD23
     static uint32_t s_rdEmptyLatches = 0u; // FEAT-RD33c
-    if (frameHasGeom) s_rdEmptyLatches = 0u; else if (s_rdEmptyLatches < 1000000u) ++s_rdEmptyLatches; // FEAT-RD33c
+    extern std::atomic<uint64_t> g_gsFrameKicks; // FIX-T203
+    const uint64_t t203Kicks = g_gsFrameKicks.load(std::memory_order_relaxed); // FIX-T203
+    static uint64_t s_t203LastKicks = 0ull; // FIX-T203
+    const bool guestDrew = (t203Kicks != s_t203LastKicks); // FIX-T203
+    s_t203LastKicks = t203Kicks; // FIX-T203
+    static const bool s_t203IdleFixOn = []() { // FIX-T203
+        const char *e = std::getenv("PS2X_RD_IDLE_FIX");
+        return !(e && e[0] == '0');
+    }();
+    if (frameHasGeom) s_rdEmptyLatches = 0u; else if ((!s_t203IdleFixOn || guestDrew) && s_rdEmptyLatches < 1000000u) ++s_rdEmptyLatches; // FEAT-RD33c // FIX-T203
     const uint32_t latchPrims = s_rdLatchPrims.exchange(0u, std::memory_order_acq_rel); // FEAT-RD50
     static uint32_t s_rdLowPrimLatches = 0u; // FEAT-RD50
     if (latchPrims < 64u) { if (s_rdLowPrimLatches < 1000000u) ++s_rdLowPrimLatches; } // FEAT-RD50
@@ -3424,6 +3520,132 @@ void GS::latchHostPresentationFrame()
                             if (s_rdKickRecs.empty())
                                 s_rdLastKickRecSerial = 0u;
                         }
+                        if (s_rdSplit2dMergeOn && pubFrameCount > 1u) // FIX-BLK2
+                        { // FIX-BLK2
+                            auto segHasMain3D = [&](const RdPubFrameData &pf) -> bool { // FIX-BLK2
+                                const bool hasDisp = ps2xRdHasDisplayFbp(); // FIX-BLK2
+                                for (const RdKickRec &rec : pf.kickRecs) // FIX-BLK2
+                                { // FIX-BLK2
+                                    if (hasDisp && !ps2xRdIsDisplayFbp(rec.fbp)) // FIX-BLK2
+                                        continue; // FIX-BLK2
+                                    if (!rdScissorQualifies(rec.scW, rec.scH)) // FIX-BLK2
+                                        continue; // FIX-BLK2
+                                    return true; // FIX-BLK2
+                                } // FIX-BLK2
+                                return false; // FIX-BLK2
+                            }; // FIX-BLK2
+                            size_t firstMain = pubFrameCount; // FIX-BLK2
+                            for (size_t fi = 0u; fi < pubFrameCount; ++fi) // FIX-BLK2
+                            { // FIX-BLK2
+                                if (segHasMain3D(s_pubFrames[fi])) // FIX-BLK2
+                                { // FIX-BLK2
+                                    firstMain = fi; // FIX-BLK2
+                                    break; // FIX-BLK2
+                                } // FIX-BLK2
+                            } // FIX-BLK2
+                            if (firstMain < pubFrameCount) // FIX-BLK2
+                            { // FIX-BLK2
+                                auto mergeSegs = [](RdPubFrameData &dst, RdPubFrameData &src, bool prepend) { // FIX-BLK2
+                                    const size_t dstOldB = dst.batches.size(); // FIX-BLK2
+                                    const size_t srcOldB = src.batches.size(); // FIX-BLK2
+                                    const bool anyFba = !dst.fba.empty() || !src.fba.empty(); // FIX-BLK2
+                                    const bool anyCutSeq = !dst.cutSeqRecs.empty() || !src.cutSeqRecs.empty(); // FIX-BLK2
+                                    if (anyFba) // FIX-BLK2
+                                    { // FIX-BLK2
+                                        if (dst.fba.size() < dstOldB) dst.fba.resize(dstOldB, 0u); // FIX-BLK2
+                                        if (src.fba.size() < srcOldB) src.fba.resize(srcOldB, 0u); // FIX-BLK2
+                                    } // FIX-BLK2
+                                    if (anyCutSeq) // FIX-BLK2
+                                    { // FIX-BLK2
+                                        if (dst.cutSeqRecs.size() < dstOldB) dst.cutSeqRecs.resize(dstOldB); // FIX-BLK2
+                                        if (src.cutSeqRecs.size() < srcOldB) src.cutSeqRecs.resize(srcOldB); // FIX-BLK2
+                                    } // FIX-BLK2
+                                    if (prepend) // FIX-BLK2
+                                    { // FIX-BLK2
+                                        const uint32_t vOff = static_cast<uint32_t>(src.verts.size()); // FIX-BLK2
+                                        for (Rd2DBatch &b : dst.batches) // FIX-BLK2
+                                            b.first += vOff; // FIX-BLK2
+                                        src.verts.insert(src.verts.end(), dst.verts.begin(), dst.verts.end()); // FIX-BLK2
+                                        dst.verts.swap(src.verts); // FIX-BLK2
+                                        src.batches.insert(src.batches.end(), dst.batches.begin(), dst.batches.end()); // FIX-BLK2
+                                        dst.batches.swap(src.batches); // FIX-BLK2
+                                        if (anyFba) // FIX-BLK2
+                                        { // FIX-BLK2
+                                            src.fba.insert(src.fba.end(), dst.fba.begin(), dst.fba.end()); // FIX-BLK2
+                                            dst.fba.swap(src.fba); // FIX-BLK2
+                                        } // FIX-BLK2
+                                        if (anyCutSeq) // FIX-BLK2
+                                        { // FIX-BLK2
+                                            src.cutSeqRecs.insert(src.cutSeqRecs.end(), dst.cutSeqRecs.begin(), dst.cutSeqRecs.end()); // FIX-BLK2
+                                            dst.cutSeqRecs.swap(src.cutSeqRecs); // FIX-BLK2
+                                        } // FIX-BLK2
+                                        src.kickRecs.insert(src.kickRecs.end(), dst.kickRecs.begin(), dst.kickRecs.end()); // FIX-BLK2
+                                        dst.kickRecs.swap(src.kickRecs); // FIX-BLK2
+                                    } // FIX-BLK2
+                                    else // FIX-BLK2
+                                    { // FIX-BLK2
+                                        const uint32_t vOff = static_cast<uint32_t>(dst.verts.size()); // FIX-BLK2
+                                        dst.verts.insert(dst.verts.end(), src.verts.begin(), src.verts.end()); // FIX-BLK2
+                                        dst.batches.reserve(dstOldB + srcOldB); // FIX-BLK2
+                                        for (Rd2DBatch b : src.batches) // FIX-BLK2
+                                        { // FIX-BLK2
+                                            b.first += vOff; // FIX-BLK2
+                                            dst.batches.push_back(b); // FIX-BLK2
+                                        } // FIX-BLK2
+                                        if (anyFba) // FIX-BLK2
+                                            dst.fba.insert(dst.fba.end(), src.fba.begin(), src.fba.end()); // FIX-BLK2
+                                        if (anyCutSeq) // FIX-BLK2
+                                            dst.cutSeqRecs.insert(dst.cutSeqRecs.end(), src.cutSeqRecs.begin(), src.cutSeqRecs.end()); // FIX-BLK2
+                                        dst.kickRecs.insert(dst.kickRecs.end(), src.kickRecs.begin(), src.kickRecs.end()); // FIX-BLK2
+                                    } // FIX-BLK2
+                                    dst.rtSk += src.rtSk; // FIX-BLK2
+                                    dst.plSk += src.plSk; // FIX-BLK2
+                                    if (src.gMax > 0u || src.gMin > 0u) // FIX-BLK2
+                                    { // FIX-BLK2
+                                        if (dst.gMax == 0u && dst.gMin == 0u) // FIX-BLK2
+                                        { // FIX-BLK2
+                                            dst.gMin = src.gMin; // FIX-BLK2
+                                            dst.gMax = src.gMax; // FIX-BLK2
+                                        } // FIX-BLK2
+                                        else // FIX-BLK2
+                                        { // FIX-BLK2
+                                            dst.gMin = std::min(dst.gMin, src.gMin); // FIX-BLK2
+                                            dst.gMax = std::max(dst.gMax, src.gMax); // FIX-BLK2
+                                        } // FIX-BLK2
+                                    } // FIX-BLK2
+                                }; // FIX-BLK2
+                                uint32_t mergedCount = 0u; // FIX-BLK2
+                                if (firstMain > 0u) // FIX-BLK2
+                                { // FIX-BLK2
+                                    for (size_t fi = firstMain; fi > 0u; --fi) // FIX-BLK2
+                                    { // FIX-BLK2
+                                        mergeSegs(s_pubFrames[firstMain], s_pubFrames[fi - 1u], true); // FIX-BLK2
+                                        ++mergedCount; // FIX-BLK2
+                                    } // FIX-BLK2
+                                } // FIX-BLK2
+                                if (firstMain != 0u) // FIX-BLK2
+                                    s_pubFrames[0u] = std::move(s_pubFrames[firstMain]); // FIX-BLK2
+                                size_t writeIdx = 1u; // FIX-BLK2
+                                for (size_t fi = firstMain + 1u; fi < pubFrameCount; ++fi) // FIX-BLK2
+                                { // FIX-BLK2
+                                    if (segHasMain3D(s_pubFrames[fi])) // FIX-BLK2
+                                    { // FIX-BLK2
+                                        if (writeIdx != fi) // FIX-BLK2
+                                            s_pubFrames[writeIdx] = std::move(s_pubFrames[fi]); // FIX-BLK2
+                                        ++writeIdx; // FIX-BLK2
+                                    } // FIX-BLK2
+                                    else // FIX-BLK2
+                                    { // FIX-BLK2
+                                        mergeSegs(s_pubFrames[writeIdx - 1u], s_pubFrames[fi], false); // FIX-BLK2
+                                        ++mergedCount; // FIX-BLK2
+                                    } // FIX-BLK2
+                                } // FIX-BLK2
+                                pubFrameCount = writeIdx; // FIX-BLK2
+                                s_rdCutBlkMerged += mergedCount; // FIX-BLK2
+                                if (s_rdCutPub >= mergedCount) s_rdCutPub -= mergedCount; // FIX-BLK2
+                                if (s_rdCutSplitPubs >= mergedCount) s_rdCutSplitPubs -= mergedCount; // FIX-BLK2
+                            } // FIX-BLK2
+                        } // FIX-BLK2
                         // Keep tail [startB .. totalBatches) for the next flip
                         const size_t keptVertCnt = (totalVerts > startV) ? (totalVerts - startV) : 0u;
                         if (keptVertCnt > 0u && startV > 0u)
@@ -3935,6 +4157,11 @@ void GS::latchHostPresentationFrame()
                     keepBatch = true;
                     rd78Why = "kept-main"; // PROBE-RD78
                 }
+                if (!keepBatch && ((b.prim >> 56) & 1ull) != 0ull) // FIX-T199: always keep bar candidates
+                {
+                    keepBatch = true;
+                    rd78Why = "kept-bar";
+                }
                 if (!keepBatch && s_rd2dFeedback && !s_copySrcFbps.empty() &&
                     (tex == 1 || abe == 1) &&
                     std::find(s_copySrcFbps.begin(), s_copySrcFbps.end(), bFbp) != s_copySrcFbps.end()) // FIX-RD61
@@ -3942,39 +4169,66 @@ void GS::latchHostPresentationFrame()
                     keepBatch = true;
                     rd78Why = "kept-feedback"; // PROBE-RD78
                 }
-                const bool needBbox = rd78LogFrame || rd78cFrame || (do2dLog && logRows.size() < 39u) || (!keepBatch && s_rd2dKeepSmall && tex == 1); // FIX-RD58 // PROBE-RD78 // PROBE-RD78C
+                static const bool s_rdBarsFeOn = []() { const char *e = std::getenv("PS2X_RD_BARS"); return !e || e[0] != '0'; }(); // FIX-T199e
+                const bool isBarCopyCandidate = s_rdBarsFeOn && (b.prim & 7ull) == 6ull && tex == 1; // FIX-T199e // FIX-T200
+                const bool needBbox = rd78LogFrame || rd78cFrame || (do2dLog && logRows.size() < 39u) || (!keepBatch && s_rd2dKeepSmall && tex == 1) || isBarCopyCandidate; // FIX-RD58 // PROBE-RD78 // PROBE-RD78C // FIX-T199e
                 float x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f;
                 if (needBbox)
                     computeBatchBbox(b, x0, y0, x1, y1);
+                if (isBarCopyCandidate) // FIX-T199e // FIX-T200c: keep letterbox copy batch for rd bar detection, mark bit 57 so rd skips drawing copy
+                {
+                    const uint32_t tbp0 = static_cast<uint32_t>(b.tex0 & 0x3FFFull);
+                    const uint32_t psm = static_cast<uint32_t>((b.tex0 >> 20) & 0x3Full);
+                    if (psm == 0u && (tbp0 >> 5) != bFbp)
+                    {
+                        constexpr float fbW = 512.0f;
+                        constexpr float fbH = 448.0f;
+                        if (x0 <= 1.0f && x1 >= fbW - 1.0f &&
+                            y0 >= 8.0f && y0 <= 96.0f && y1 <= fbH - 8.0f && y1 >= fbH - 96.0f)
+                        {
+                            b.prim |= (1ull << 57);
+                            keepBatch = true;
+                            rd78Why = "kept-bar-copy";
+                        }
+                    }
+                }
                 if (rd81SnapOn() && frameHasGeom && tex == 1 && b.count >= 3u &&
                     bFbp != displayFbp && bFbp != frameGeomFbp && bFbp != 0xFFFFFFFFu) // FIX-RD81 // FIX-RD81b
                 {
-                    const uint32_t tbp0 = static_cast<uint32_t>(b.tex0 & 0x3FFFull);
-                    const uint32_t tbw = static_cast<uint32_t>((b.tex0 >> 14) & 0x3Full);
-                    const uint8_t psm = static_cast<uint8_t>((b.tex0 >> 20) & 0x3Full);
-                    const uint32_t tw = static_cast<uint32_t>((b.tex0 >> 26) & 0xFull);
-                    const uint32_t th = static_cast<uint32_t>((b.tex0 >> 30) & 0xFull);
-                    bool fbOverlap = false;
-                    if (rd78FbCnt > 0u)
+                    const uint32_t dofPriv1 = ((request.pmode & 1ull) != 0ull) ? static_cast<uint32_t>(request.dispfb1 & 0x1FFull) : 0xFFFFFFFFu; // FIX-T196b
+                    const uint32_t dofPriv2 = ((request.pmode & 2ull) != 0ull) ? static_cast<uint32_t>(request.dispfb2 & 0x1FFull) : 0xFFFFFFFFu; // FIX-T196b
+                    const bool isDofSkipSnap = rdDofNativeOn() &&
+                        ((rdClassifyDofBatch(b.prim, b.tex0, b.frame, b.alpha, b.test, displayFbp, dofPriv1, dofPriv2) != 0u) ||
+                         rdIsDofSkipBatch(b.prim, b.tex0, b.frame, b.alpha, b.test, displayFbp, dofPriv1, dofPriv2)); // FIX-T196b
+                    if (!isDofSkipSnap) // FIX-T196b: the game's own DoF composite is skipped, so its source needs no snapshot
                     {
-                        uint32_t tf = 0u, tl = 0u;
-                        rtt0PageRange(tbp0, tbw, psm, 1u << std::min<uint32_t>(tw, 10u), 1u << std::min<uint32_t>(th, 10u), tf, tl);
-                        for (uint32_t fi = 0u; fi < rd78FbCnt; ++fi)
+                        const uint32_t tbp0 = static_cast<uint32_t>(b.tex0 & 0x3FFFull);
+                        const uint32_t tbw = static_cast<uint32_t>((b.tex0 >> 14) & 0x3Full);
+                        const uint8_t psm = static_cast<uint8_t>((b.tex0 >> 20) & 0x3Full);
+                        const uint32_t tw = static_cast<uint32_t>((b.tex0 >> 26) & 0xFull);
+                        const uint32_t th = static_cast<uint32_t>((b.tex0 >> 30) & 0xFull);
+                        bool fbOverlap = false;
+                        if (rd78FbCnt > 0u)
                         {
-                            if (tf <= rd78FbLast[fi] && tl >= rd78FbFirst[fi]) { fbOverlap = true; break; }
+                            uint32_t tf = 0u, tl = 0u;
+                            rtt0PageRange(tbp0, tbw, psm, 1u << std::min<uint32_t>(tw, 10u), 1u << std::min<uint32_t>(th, 10u), tf, tl);
+                            for (uint32_t fi = 0u; fi < rd78FbCnt; ++fi)
+                            {
+                                if (tf <= rd78FbLast[fi] && tl >= rd78FbFirst[fi]) { fbOverlap = true; break; }
+                            }
                         }
-                    }
-                    if (fbOverlap || ps2xRdIsFbFeedback(b.texSerial))
-                    {
-                        if (!needBbox)
-                            computeBatchBbox(b, x0, y0, x1, y1);
-                        const float bw = (x1 > x0) ? (x1 - x0) : 0.0f;
-                        const float bh = (y1 > y0) ? (y1 - y0) : 0.0f;
-                        if (bw * bh >= 2000.0f)
+                        if (fbOverlap || ps2xRdIsFbFeedback(b.texSerial))
                         {
-                            const int snapW = std::max(1, static_cast<int>(std::lround(bw)));
-                            const int snapH = std::max(1, static_cast<int>(std::lround(bh)));
-                            ps2xRdNoteSnapshot(bFbp, snapW, snapH);
+                            if (!needBbox)
+                                computeBatchBbox(b, x0, y0, x1, y1);
+                            const float bw = (x1 > x0) ? (x1 - x0) : 0.0f;
+                            const float bh = (y1 > y0) ? (y1 - y0) : 0.0f;
+                            if (bw * bh >= 2000.0f)
+                            {
+                                const int snapW = std::max(1, static_cast<int>(std::lround(bw)));
+                                const int snapH = std::max(1, static_cast<int>(std::lround(bh)));
+                                ps2xRdNoteSnapshot(bFbp, snapW, snapH);
+                            }
                         }
                     }
                 }
@@ -4354,7 +4608,7 @@ void GS::latchHostPresentationFrame()
                     float cgBbW = 0.0f, cgBbH = 0.0f; // PROBE-CUT2B
                     uint32_t fxMark = 0u; // FIX-FX1
                     uint32_t fxTint = 0u, fxBlur = 0u; // FIX-FX2
-                    uint32_t cutB0 = 0u, cutB1 = 0u, cutB2p = 0u, cutSplitPub = 0u; // PROBE-T91
+                    uint32_t cutB0 = 0u, cutB1 = 0u, cutB2p = 0u, cutSplitPub = 0u, cutBlkMerged = 0u; // PROBE-T91 // FIX-BLK2
                     size_t batchesSz = 0u;
                     {
                         std::lock_guard<std::mutex> capLock(s_rd2dCapMutex);
@@ -4387,15 +4641,17 @@ void GS::latchHostPresentationFrame()
                         cutB1 = s_rdCutFlipsB1; s_rdCutFlipsB1 = 0u; // PROBE-T91
                         cutB2p = s_rdCutFlipsB2p; s_rdCutFlipsB2p = 0u; // PROBE-T91
                         cutSplitPub = s_rdCutSplitPubs; s_rdCutSplitPubs = 0u; // PROBE-T91
+                        cutBlkMerged = s_rdCutBlkMerged; s_rdCutBlkMerged = 0u; // FIX-BLK2
                     }
-                    ps2xSafeLog("[cut] rej=%u holdRej=%u holdNoClear=%u rejGap min/avg/max=%u/%u/%u ema=%.0f batches=%zu copyB=%u copyRej=%u armedAcc=%u clrIgn=%u cg=%u/%u/%u/%u/%u/%u last{fbp=%u psm=%u sc=%u,%u,%u,%u scWH=%ux%u bb=%.0fx%.0f} fxMark=%u fxClassic=%u fxTint=%u fxBlur=%u fxHeld=%u b0=%.1f/s b1=%.1f/s b2p=%.1f/s splitPub=%.1f/s\n", // FIX-CUT2 // PROBE-CUT2B // FIX-CUT2D // FIX-CUT3 // FIX-FX1 // FIX-FX2 // FIX-FX3 // PROBE-T91
+                    ps2xSafeLog("[cut] rej=%u holdRej=%u holdNoClear=%u rejGap min/avg/max=%u/%u/%u ema=%.0f batches=%zu copyB=%u copyRej=%u armedAcc=%u clrIgn=%u cg=%u/%u/%u/%u/%u/%u last{fbp=%u psm=%u sc=%u,%u,%u,%u scWH=%ux%u bb=%.0fx%.0f} fxMark=%u fxClassic=%u fxTint=%u fxBlur=%u fxHeld=%u b0=%.1f/s b1=%.1f/s b2p=%.1f/s splitPub=%.1f/s blkMerged=%.1f/s\n", // FIX-CUT2 // PROBE-CUT2B // FIX-CUT2D // FIX-CUT3 // FIX-FX1 // FIX-FX2 // FIX-FX3 // PROBE-T91 // FIX-BLK2
                                 cutRej, holdRej, holdNoClear, gMin, gAvg, gMax, logEmaSpacing, batchesSz, copyB, copyRej, armedAcc, clrIgn,
                                 cg0, cg1, cg2, cg3, cg4, cg5, cgFbp, cgPsm, cgScX0, cgScX1, cgScY0, cgScY1, cgScW, cgScH, cgBbW, cgBbH,
                                 fxMark, s_rdFxClassic, fxTint, fxBlur, s_rdFxHeld,
                                 static_cast<double>(cutB0) / cutWinSec,
                                 static_cast<double>(cutB1) / cutWinSec,
                                 static_cast<double>(cutB2p) / cutWinSec,
-                                static_cast<double>(cutSplitPub) / cutWinSec);
+                                static_cast<double>(cutSplitPub) / cutWinSec,
+                                static_cast<double>(cutBlkMerged) / cutWinSec); // FIX-BLK2
                 }
             }
         }
@@ -6565,7 +6821,58 @@ void GS::queueDraw(const GSPrimitiveBatch &batch)
                 s_rd78GeomRecs.push_back(rec);
         }
     }
-    if (ps2xRdActive() && !isGeomKick) // FEAT-RD8 // FEAT-RD10 // FEAT-RD18 // FEAT-RD49: capture all 2D candidates; FBP filtered at flip time
+    // FIX-T199: letterbox bar candidate detection & stopgap admission
+    static const bool s_rdBarsOn = []() {
+        const char *e = std::getenv("PS2X_RD_BARS");
+        return !e || !*e || e[0] != '0';
+    }();
+    constexpr uint64_t kRd2dBarBit = 1ull << 56;
+    bool isBarCand = false;
+    float barX0 = 0.0f, barY0 = 0.0f, barX1 = 0.0f, barY1 = 0.0f;
+    if (ps2xRdActive())
+    {
+        const GSContext &bctx = batch.state.context;
+        const GSPrimReg &bprim = batch.state.prim;
+        const bool is2dPrim = (bprim.type == GS_PRIM_SPRITE && batch.vertexCount >= 2u) ||
+                              ((bprim.type == GS_PRIM_TRIANGLE || bprim.type == GS_PRIM_TRISTRIP || bprim.type == GS_PRIM_TRIFAN) && batch.vertexCount >= 3u);
+        if (!bprim.tme && is2dPrim)
+        {
+            const uint32_t dispFbpNow = s_censusDisplayFbp.load(std::memory_order_relaxed);
+            const bool toDispFbp = (dispFbpNow != 0xFFFFFFFFu)
+                ? (static_cast<uint32_t>(bctx.frame.fbp) == dispFbpNow)
+                : (!ps2xRdHasDisplayFbp() || ps2xRdIsDisplayFbp(bctx.frame.fbp));
+            if (toDispFbp)
+            {
+                const float bofx = static_cast<float>(bctx.xyoffset.ofx) * (1.0f / 16.0f);
+                const float bofy = static_cast<float>(bctx.xyoffset.ofy) * (1.0f / 16.0f);
+                const uint8_t nChk = (bprim.type == GS_PRIM_SPRITE) ? 2u : 3u;
+                bool rgbBlack = true;
+                barX0 = 1e30f; barY0 = 1e30f; barX1 = -1e30f; barY1 = -1e30f;
+                for (uint8_t vi = 0u; vi < nChk && vi < batch.vertexCount; ++vi)
+                {
+                    const GSVertex &v = m_vtxQueue[vi];
+                    if (v.r > 8u || v.g > 8u || v.b > 8u)
+                        rgbBlack = false;
+                    const float px = v.x - bofx;
+                    const float py = v.y - bofy;
+                    barX0 = std::min(barX0, px);
+                    barX1 = std::max(barX1, px);
+                    barY0 = std::min(barY0, py);
+                    barY1 = std::max(barY1, py);
+                }
+                const float frameW = (bctx.scissor.x1 >= bctx.scissor.x0) ? static_cast<float>(bctx.scissor.x1 + 1u - bctx.scissor.x0) : 512.0f;
+                const float frameH = (bctx.scissor.y1 >= bctx.scissor.y0) ? static_cast<float>(bctx.scissor.y1 + 1u - bctx.scissor.y0) : 448.0f;
+                const float barW = barX1 - barX0;
+                const float barH = barY1 - barY0;
+                const bool touchesEdge = (barY0 <= 2.0f) || (barY1 >= frameH - 2.0f);
+                if (rgbBlack && barW >= 0.90f * frameW && barH >= 8.0f && barH <= 120.0f && touchesEdge)
+                {
+                    isBarCand = true;
+                }
+            }
+        }
+    }
+    if (ps2xRdActive() && (!isGeomKick || (s_rdBarsOn && isBarCand))) // FEAT-RD8 // FEAT-RD10 // FEAT-RD18 // FEAT-RD49 // FIX-T199
     {
         const GSContext &ctx = batch.state.context;
         const GSPrimReg &prim = batch.state.prim;
@@ -6577,6 +6884,17 @@ void GS::queueDraw(const GSPrimitiveBatch &batch)
         else if ((prim.type == GS_PRIM_SPRITE && batch.vertexCount >= 2u) ||
                  ((prim.type == GS_PRIM_TRIANGLE || prim.type == GS_PRIM_TRISTRIP || prim.type == GS_PRIM_TRIFAN) && batch.vertexCount >= 3u))
         {
+            const uint64_t rawTex0 = rdPackTex0(ctx.tex0);
+            const uint64_t rawFrame = rdPackFrame(ctx.frame);
+            const uint64_t rawPrim = rdPackPrim(prim);
+            const uint32_t flipDispFbp = s_censusDisplayFbp.load(std::memory_order_relaxed);
+            const uint32_t privDisp1 = (m_privRegs && (m_privRegs->pmode & 1ull) != 0ull) ? static_cast<uint32_t>(m_privRegs->dispfb1 & 0x1FFull) : 0xFFFFFFFFu;
+            const uint32_t privDisp2 = (m_privRegs && (m_privRegs->pmode & 2ull) != 0ull) ? static_cast<uint32_t>(m_privRegs->dispfb2 & 0x1FFull) : 0xFFFFFFFFu;
+            const uint32_t dofType = rdClassifyDofBatch(rawPrim, rawTex0, rawFrame, ctx.alpha, ctx.test, flipDispFbp, privDisp1, privDisp2); // FIX-T192
+            const bool isDofBatch = (dofType != 0u) || rdIsDofSkipBatch(rawPrim, rawTex0, rawFrame, ctx.alpha, ctx.test, flipDispFbp, privDisp1, privDisp2); // T144 // FIX-T146 // FIX-T192
+            const bool dropDof = rdDofSkipOn() && isDofBatch && !rdDofNativeOn(); // T144 // FIX-T181: with the hybrid blur the composites are skipped later (dofType 2), masks drawn
+            if (!dropDof || (s_rdBarsOn && isBarCand)) // T144 // FIX-T181 // FIX-T199
+            {
             const float ofx = static_cast<float>(ctx.xyoffset.ofx) * (1.0f / 16.0f);
             const float ofy = static_cast<float>(ctx.xyoffset.ofy) * (1.0f / 16.0f);
             const float texW = static_cast<float>(1u << std::min<uint32_t>(ctx.tex0.tw, 10u));
@@ -6642,14 +6960,18 @@ void GS::queueDraw(const GSPrimitiveBatch &batch)
             uint32_t texSerial = 0u;
             if (prim.tme)
             {
-                static const bool s_rd2dUniqTex = []() {
-                    const char *e = std::getenv("PS2X_RD_2DUNIQTEX");
-                    return !(e && e[0] == '0');
-                }(); // FIX-RD67
-                texSerial = (!s_rd2dUniqTex && s_rdCurSerial != 0u)
-                    ? s_rdCurSerial
-                    : ((s_rd2dTexCounter++ & 0x7FFFFFFFu) | 0x80000000u); // FIX-RD67
-                ps2xRdNoteDraw(texSerial, rawTex0, rawTexa, m_localMemoryStorage, ps2xRdActiveClut());
+                const bool skipDofTex = rdDofNativeOn() && (dofType == 2u); // FIX-T197 // FIX-T198b: composite (dofType 2) is skipped by draw2dUntil, so its texture is not uploaded
+                if (!skipDofTex)
+                {
+                    static const bool s_rd2dUniqTex = []() {
+                        const char *e = std::getenv("PS2X_RD_2DUNIQTEX");
+                        return !(e && e[0] == '0');
+                    }(); // FIX-RD67
+                    texSerial = (!s_rd2dUniqTex && s_rdCurSerial != 0u)
+                        ? s_rdCurSerial
+                        : ((s_rd2dTexCounter++ & 0x7FFFFFFFu) | 0x80000000u); // FIX-RD67
+                    ps2xRdNoteDraw(texSerial, rawTex0, rawTexa, m_localMemoryStorage, ps2xRdActiveClut());
+                }
             }
 
             Rd2DBatch b2d{};
@@ -6668,19 +6990,34 @@ void GS::queueDraw(const GSPrimitiveBatch &batch)
             b2d.zbuf = rdPackZbuf(ctx.zbuf);
             b2d.scissor = rdPackScissor(ctx); // FEAT-RD22
 
+            if (s_rdBarsOn && isBarCand) // FIX-T199: mark bar candidate, force opaque black, exclude from clear/cut/fade
+            {
+                b2d.prim |= kRd2dBarBit;
+                b2d.prim &= ~(1ull << 6); // ABE=0 (opaque)
+                b2d.test = 0ull;
+                b2d.zbuf = 0ull;
+                for (uint32_t vi = 0u; vi < addCount; ++vi)
+                {
+                    triVerts[vi].rgba[0] = 0u;
+                    triVerts[vi].rgba[1] = 0u;
+                    triVerts[vi].rgba[2] = 0u;
+                    triVerts[vi].rgba[3] = 128u;
+                }
+            }
+
             bool isFullScreenClear = false;
             bool isCopyBoundary = false; // FIX-CUT2
             bool isSwapCopyArm = false; // FIX-PA1d
             bool isFxCandidate = false; // FIX-FX1
-            const bool isFadeQuad = prim.abe && ((ctx.test & 1ull) != 0ull) &&
+            const bool isFadeQuad = !isBarCand && prim.abe && ((ctx.test & 1ull) != 0ull) &&
                                     (((ctx.test >> 1u) & 7ull) == 6ull) &&
-                                    (((ctx.test >> 4u) & 0xFFull) == 0ull); // FIX-E5c
+                                    (((ctx.test >> 4u) & 0xFFull) == 0ull); // FIX-E5c // FIX-T199
             const bool noColour = writesNoColour(ctx.test, ctx.frame.fbmsk); // PROBE-PA1c
             // FIX-SAVE2: the save menu draws a dim overlay between the 3D scene and the menu; counting it as a screen clear cut the
             // frame there and put the menu before the next frame's scene. PS2X_RD_DIMCLEAR=1 restores.
             static const bool s_rdDimNoClear = []() { const char *e = std::getenv("PS2X_RD_DIMCLEAR"); return !(e && e[0] == '1'); }();
             const bool isDimOverlay = prim.abe && (ctx.test & 1ull) != 0ull && ((ctx.test >> 1u) & 7ull) == 0ull && ((ctx.test >> 12u) & 3ull) == 1ull;
-            const bool wantClearCheck = rdFrameCutOn() && !prim.tme && addCount > 0u && !isFadeQuad && !(isDimOverlay && s_rdDimNoClear) && // FEAT-RD55: O(1) early-out when FRAMECUT=0, TME=1, or count==0 // FIX-E5c
+            const bool wantClearCheck = rdFrameCutOn() && !isBarCand && !isDofBatch && !prim.tme && addCount > 0u && !isFadeQuad && !(isDimOverlay && s_rdDimNoClear) && // FEAT-RD55: O(1) early-out when FRAMECUT=0, TME=1, or count==0 // FIX-E5c // FIX-T181 // FIX-T199
                                         (!prim.abe || ((b2d.alpha & 0xFFull) == 0x44ull)) &&
                                         ((b2d.frame >> 32) & 0xFFFFFFull) == 0ull &&
                                         !noColour; // FIX-E8b
@@ -6697,20 +7034,20 @@ void GS::queueDraw(const GSPrimitiveBatch &batch)
             const uint32_t copySrcFbp = (static_cast<uint32_t>(ctx.tex0.tbp0) & 0x3FFFu) >> 5; // FIX-PA1b
             const uint32_t flipDispFbp = s_censusDisplayFbp.load(std::memory_order_relaxed); // FIX-PA1e
             const bool hasFlipDisp = s_rdPauseFixOn && (flipDispFbp != 0xFFFFFFFFu); // FIX-PA1e
-            const bool copyCand = rdFrameCutOn() && (s_rdCutCopy || s_rdPauseFixOn) && prim.tme && addCount == 6u && // FIX-PA1b
+            const bool copyCand = rdFrameCutOn() && !isDofBatch && (s_rdCutCopy || s_rdPauseFixOn) && prim.tme && addCount == 6u && // FIX-PA1b // FIX-T181
                                   ctx.frame.fbp != 0u && ctx.frame.psm == 0u;
             const bool copyDstIsDisp = hasFlipDisp ? (static_cast<uint32_t>(ctx.frame.fbp) == flipDispFbp) : (!ps2xRdHasDisplayFbp() || ps2xRdIsDisplayFbp(ctx.frame.fbp)); // FIX-PA1b // FIX-PA1e
             const bool copySrcNotDisp = hasFlipDisp ? (copySrcFbp != flipDispFbp) : (!ps2xRdHasDisplayFbp() || !ps2xRdIsDisplayFbp(copySrcFbp)); // FIX-PA1b // FIX-PA1e
             const bool wantCopyCheck = copyCand && (!s_rdPauseFixOn || (copyDstIsDisp && copySrcNotDisp && copySrcFbp != static_cast<uint32_t>(ctx.frame.fbp))); // FIX-CUT2 // FIX-CUT2C // FIX-PA1 // FIX-PA1b
-            const bool wantSwapArmCheck = rdFrameCutOn() && s_rdPauseFixOn && prim.tme && addCount > 0u && !isFadeQuad && // FIX-PA1d
+            const bool wantSwapArmCheck = rdFrameCutOn() && !isDofBatch && s_rdPauseFixOn && prim.tme && addCount > 0u && !isFadeQuad && // FIX-PA1d // FIX-T181
                                           (!prim.abe || ((b2d.alpha & 0xFFull) == 0x44ull)) &&
                                           ((b2d.frame >> 32) & 0xFFFFFFull) == 0ull &&
                                           ((b2d.frame >> 32) & 0xFF000000ull) == 0xFF000000ull &&
                                           !noColour && (hasFlipDisp ? copyDstIsDisp : (ps2xRdHasDisplayFbp() && ps2xRdIsDisplayFbp(ctx.frame.fbp))) && // FIX-PA1e
                                           copySrcNotDisp && copySrcFbp != static_cast<uint32_t>(ctx.frame.fbp);
             const bool fxActive = s_rdFxOn && ps2xRdTakeoverOn(); // FIX-FX4
-            const bool wantFxCheck = fxActive && prim.tme && addCount == 6u; // FIX-FX1 // FIX-FX4
-            const bool cg0 = rdFrameCutOn() && prim.tme && addCount > 0u; // PROBE-CUT2B
+            const bool wantFxCheck = fxActive && !isDofBatch && prim.tme && addCount == 6u; // FIX-FX1 // FIX-FX4 // FIX-T181
+            const bool cg0 = rdFrameCutOn() && !isDofBatch && prim.tme && addCount > 0u; // PROBE-CUT2B // FIX-T181
             const bool cg1 = cg0 && (addCount == 6u); // PROBE-CUT2B
             const bool cg2 = cg1 && (ctx.frame.fbp != 0u); // PROBE-CUT2B
             const bool cg3 = cg2 && (ctx.frame.psm == 0u); // PROBE-CUT2B // FIX-CUT2C
@@ -6756,7 +7093,7 @@ void GS::queueDraw(const GSPrimitiveBatch &batch)
             }
 
             std::lock_guard<std::mutex> capLock(s_rd2dCapMutex);
-            if (fxActive) // FIX-FX1 // FIX-FX4
+            if (fxActive && !isDofBatch) // FIX-FX1 // FIX-FX4 // FIX-T181
             {
                 const uint32_t dstFbp = static_cast<uint32_t>(ctx.frame.fbp);
                 if (s_rdFxPause && isFxCandidate && !ps2xRdIsDisplayFbp(dstFbp) && dstFbp != 0u && ctx.frame.psm == 0u) // FIX-FX2
@@ -7012,6 +7349,7 @@ void GS::queueDraw(const GSPrimitiveBatch &batch)
                 rec.noColour = noColour;
                 s_rdCutSeqRecs.push_back(rec);
             }
+            } // T144
         }
     }
     if (g_rdpOn) { ++s_rdpQueueDraws; if ((s_rdpQueueDraws & 1023u) == 0u) rdpMaybeReport(); } // PROBE-RDP
