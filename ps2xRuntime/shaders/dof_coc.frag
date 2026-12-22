@@ -9,7 +9,9 @@ layout(std140, set = 0, binding = 0) uniform DofUniforms {
     vec4 uHalfTarget;
     vec4 uParams;     // x = strength, y = focus, z = range, w = blur (%)
     vec4 uFocusParam;
-    vec4 uExtra;
+    vec4 uExtra;      // x = highlights, y = debugFocus (0/1), z = hybrid (0/1), w = debugWeight (0/1) // FIX-T191 // FIX-T194
+    vec4 uHybridInfo; // FIX-T191: x = opCount, w = zLessEqual (0/1) // FIX-T196 // FIX-T223
+    vec4 uHybridOps[33]; // FIX-T196 // FIX-T223: x = depth, y = val, z = always (0/1), w = kind (0=MASK, 1=C44, 2=FIX)
 };
 
 layout(set = 0, binding = 1) uniform sampler2D uColor;
@@ -49,9 +51,44 @@ float signedCoc(float d, float focus)
     return (farCoc - nearCoc) * uParams.x;
 }
 
+float hybridWeight(vec2 p) // FIX-T191 // FIX-T194
+{
+    ivec2 ip = ivec2(clamp(p, vec2(0.0), uTarget.xy - 1.0));
+    float sceneDepth = texelFetch(uDepth, ip, 0).r;
+    bool zLessEq = (uHybridInfo.w > 0.5);
+    int opN = int(uHybridInfo.x + 0.5);
+    float A = 0.0;
+    float w = 0.0;
+    for (int i = 0; i < 33; ++i) // FIX-T223: op-order version, as in dof_comp.frag
+    {
+        if (i >= opN)
+            break;
+        vec4 op = uHybridOps[i];
+        int kind = int(op.w + 0.5);
+        if (kind == 0)
+        {
+            bool pass = (op.z > 0.5) || (zLessEq ? (op.x <= sceneDepth) : (op.x >= sceneDepth));
+            if (pass)
+                A = clamp(op.y, 0.0, 1.0);
+        }
+        else if (kind == 1)
+        {
+            w = 1.0 - (1.0 - w) * (1.0 - A);
+        }
+        else
+        {
+            bool pass = (op.z > 0.5) || (zLessEq ? (op.x <= sceneDepth) : (op.x >= sceneDepth));
+            if (pass)
+                w = 1.0 - (1.0 - w) * (1.0 - clamp(op.y, 0.0, 1.0));
+        }
+    }
+    return clamp(w, 0.0, 1.0);
+}
+
 void main()
 {
-    float focus = texelFetch(uFocusTex, ivec2(0, 0), 0).r;
+    bool hybrid = (uExtra.z > 0.5); // FIX-T191
+    float focus = hybrid ? 0.0 : texelFetch(uFocusTex, ivec2(0, 0), 0).r;
     vec2 baseP = floor(gl_FragCoord.xy) * 2.0 + 0.5;
     vec2 vpMin = max(uViewport.xy, vec2(0.0));
     vec2 vpMax = min(uViewport.xy + uViewport.zw, uTarget.xy);
@@ -59,6 +96,7 @@ void main()
     vec3 colSum = vec3(0.0);
     float cnt = 0.0;
     float minDist = kSkyDistance;
+    float maxHybridW = 0.0; // FIX-T191
     for (int dy = 0; dy < 2; ++dy)
     {
         for (int dx = 0; dx < 2; ++dx)
@@ -67,7 +105,10 @@ void main()
             if (all(greaterThanEqual(q, vpMin)) && all(lessThan(q, vpMax)))
             {
                 colSum += texelFetch(uColor, ivec2(q), 0).rgb;
-                minDist = min(minDist, distAt(q));
+                if (hybrid) // FIX-T191
+                    maxHybridW = max(maxHybridW, hybridWeight(q));
+                else
+                    minDist = min(minDist, distAt(q));
                 cnt += 1.0;
             }
         }
@@ -78,5 +119,5 @@ void main()
         oHalf = vec4(texelFetch(uColor, ivec2(clamped), 0).rgb, 0.0);
         return;
     }
-    oHalf = vec4(colSum / cnt, signedCoc(minDist, focus));
+    oHalf = vec4(colSum / cnt, hybrid ? maxHybridW : signedCoc(minDist, focus)); // FIX-T191
 }

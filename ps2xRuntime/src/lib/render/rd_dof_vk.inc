@@ -12,14 +12,22 @@ struct DofUniforms
     float halfTarget[4];
     float params[4];     // x = strength, y = focus, z = range, w = blur (%)
     float focusParam[4]; // x = effectiveMode, y = targetFocus, z = dt, w = reset (0/1)
-    float extra[4];      // x = highlights, y = debugFocus (0/1)
+    float extra[4];      // x = highlights, y = debugFocus (0/1), z = hybrid (0/1), w = debugWeight (0/1) // FIX-T191 // FIX-T194
+    float hybridInfo[4]; // FIX-T191: x = opCount, w = zLessEqual // FIX-T196
+    float hybridOps[33][4]; // FIX-T196: x = depth, y = val, z = always, w = kind (0=MASK, 1=C44, 2=FIX)
 };
-static_assert(sizeof(DofUniforms) == (16 + 7 * 4) * sizeof(float), "DofUniforms std140 layout");
+static_assert(sizeof(DofUniforms) == (16 + 41 * 4) * sizeof(float), "DofUniforms std140 layout"); // FIX-T191 // FIX-T194
 
 struct RdDofVkState
 {
+    uint32_t fullW = 0; // FIX-T191
+    uint32_t fullH = 0; // FIX-T191
     uint32_t halfW = 0;
     uint32_t halfH = 0;
+
+    VkImage hybridCopyImg = VK_NULL_HANDLE; // FIX-T191
+    VkDeviceMemory hybridCopyMem = VK_NULL_HANDLE; // FIX-T191
+    VkImageView hybridCopyView = VK_NULL_HANDLE; // FIX-T191
 
     VkImage focusImg[2] = {};
     VkDeviceMemory focusMem[2] = {};
@@ -75,6 +83,7 @@ struct RdDofVkState
 };
 
 RdDofVkState s_dof;
+uint32_t s_dofVkCreateCount = 0u; // DOF_ZLOG
 
 bool dofCreatePipe(VkShaderModule vert, VkShaderModule frag, VkPipelineLayout layout,
                    VkFormat colorFmt, VkSampleCountFlagBits samples, VkPipeline &outPipe)
@@ -133,16 +142,26 @@ bool dofCreatePipe(VkShaderModule vert, VkShaderModule frag, VkPipelineLayout la
 
 bool dofEnsureResources(bool useMsaa)
 {
+    const uint32_t fw = std::max(1u, s_vk.targetW); // FIX-T191
+    const uint32_t fh = std::max(1u, s_vk.targetH); // FIX-T191
     const uint32_t hw = std::max(1u, s_vk.targetW / 2u);
     const uint32_t hh = std::max(1u, s_vk.targetH / 2u);
-    if (s_dof.ready && s_dof.halfW == hw && s_dof.halfH == hh && s_dof.builtMsaa == useMsaa)
+    if (s_dof.ready && s_dof.fullW == fw && s_dof.fullH == fh && s_dof.halfW == hw && s_dof.halfH == hh && s_dof.builtMsaa == useMsaa) // FIX-T191
         return true;
+    ++s_dofVkCreateCount; // DOF_ZLOG
     if (s_dof.ready)
         dofDestroy();
 
+    s_dof.fullW = fw; // FIX-T191
+    s_dof.fullH = fh; // FIX-T191
     s_dof.halfW = hw;
     s_dof.halfH = hh;
     s_dof.builtMsaa = useMsaa;
+
+    if (!createImageAndView(fw, fh, VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_1_BIT, // FIX-T191
+                            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                            VK_IMAGE_ASPECT_COLOR_BIT, s_dof.hybridCopyImg, s_dof.hybridCopyMem, s_dof.hybridCopyView))
+        return false;
 
     for (int i = 0; i < 2; ++i)
     {
@@ -349,10 +368,231 @@ void dofDestroy()
         if (img != VK_NULL_HANDLE) vkDestroyImage(s_vk.device, img, nullptr);
         if (mem != VK_NULL_HANDLE) vkFreeMemory(s_vk.device, mem, nullptr);
     };
+    destroyHalf(s_dof.hybridCopyImg, s_dof.hybridCopyMem, s_dof.hybridCopyView); // FIX-T191
     destroyHalf(s_dof.halfCocImg, s_dof.halfCocMem, s_dof.halfCocView);
     destroyHalf(s_dof.halfGatherImg, s_dof.halfGatherMem, s_dof.halfGatherView);
     destroyHalf(s_dof.halfSmoothImg, s_dof.halfSmoothMem, s_dof.halfSmoothView);
     s_dof = RdDofVkState{};
+}
+
+static inline int dofDebugMode() // FIX-T194 // DOF_ZLOG
+{
+    static const int s_mode = []() {
+        const char *e = std::getenv("PS2X_DOF_DEBUG");
+        if (!e) return 0;
+        if (e[0] == '3') return 3; // DOF_DEBUG
+        if (e[0] == '2') return 2;
+        if (e[0] == '1') return 1;
+        return 0;
+    }();
+    return s_mode;
+}
+
+static inline bool dofZLogOn() // DOF_ZLOG
+{
+    static const bool s_on = []() {
+        const char *e = std::getenv("PS2X_DOF_ZLOG");
+        return e && e[0] == '1';
+    }();
+    return s_on;
+}
+
+// FIX-T191: hybrid DoF driven by PS2 mask/composite depth ops + Enhanced blur kernel
+bool dofDrawHybrid(const float *maskDepths, const float *maskAlphas, const uint8_t *maskAlways, uint32_t maskCount,
+                   const float *compDepths, const float *compFixes, const uint8_t *compAlways, uint32_t compCount,
+                   uint32_t comp44Count, float comp44Alpha, bool zLessEqual, int levels,
+                   int vx, int vy, int vw, int vh)
+{
+    if (!s_vk.initialized || !s_vk.frameActive || s_vk.cmd == VK_NULL_HANDLE ||
+        s_vk.targetW == 0u || s_vk.targetH == 0u || vw <= 0 || vh <= 0)
+        return false;
+
+    const bool zlog = dofZLogOn(); // DOF_ZLOG
+    const auto t0 = zlog ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}; // DOF_ZLOG
+    const uint32_t createsBefore = s_dofVkCreateCount; // DOF_ZLOG
+    const VkImageLayout depthLayoutEntry = s_vk.depthLayout; // DOF_ZLOG
+
+    const bool useMsaa = (s_vk.msaaSamples > VK_SAMPLE_COUNT_1_BIT && s_vk.resolveImage != VK_NULL_HANDLE);
+    enhEndRendering();
+    if (!dofEnsureResources(useMsaa))
+        return false;
+
+    if (zlog) // DOF_ZLOG
+    {
+        static uint32_t s_vkDofFrame = 0u;
+        static uint32_t s_vkLogLines = 0u;
+        if ((s_vkDofFrame < 3u || (s_vkDofFrame % 120u) == 0u) && s_vkLogLines < 60u)
+        {
+            ++s_vkLogLines;
+            ps2xSafeLog("[dofz-vk] dofFrame=%u depthImg=0x%llx depthView=0x%llx depthLayoutEntry=%d useMsaa=%d\n",
+                        s_vkDofFrame,
+                        static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(s_vk.depthImage)),
+                        static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(s_vk.depthView)),
+                        static_cast<int>(depthLayoutEntry),
+                        useMsaa ? 1 : 0);
+        }
+        ++s_vkDofFrame;
+    }
+
+    constexpr float kHybridBlurPct[3] = {1.0f, 2.0f, 3.2f};
+    const int lvlIdx = std::clamp(levels, 1, 3) - 1;
+
+    DofUniforms u{};
+    u.viewport[0] = static_cast<float>(vx);
+    u.viewport[1] = static_cast<float>(s_vk.targetH) - static_cast<float>(vy + vh);
+    u.viewport[2] = static_cast<float>(vw);
+    u.viewport[3] = static_cast<float>(vh);
+    u.target[0] = static_cast<float>(s_vk.targetW);
+    u.target[1] = static_cast<float>(s_vk.targetH);
+    u.target[2] = 1.0f / u.target[0];
+    u.target[3] = 1.0f / u.target[1];
+    u.halfTarget[0] = static_cast<float>(s_dof.halfW);
+    u.halfTarget[1] = static_cast<float>(s_dof.halfH);
+    u.halfTarget[2] = 1.0f / u.halfTarget[0];
+    u.halfTarget[3] = 1.0f / u.halfTarget[1];
+    u.params[3] = kHybridBlurPct[lvlIdx];
+    u.extra[0] = 0.0f;
+    u.extra[1] = 0.0f;
+    u.extra[2] = 1.0f;
+    u.extra[3] = static_cast<float>(dofDebugMode()); // FIX-T194 // DOF_ZLOG
+
+    (void)compDepths; (void)compFixes; (void)compAlways; (void)compCount; (void)comp44Count; (void)comp44Alpha; // FIX-T196
+    const uint32_t nOps = std::min<uint32_t>(maskCount, 33u); // FIX-T196
+    u.hybridInfo[0] = static_cast<float>(nOps);
+    u.hybridInfo[3] = zLessEqual ? 1.0f : 0.0f;
+    for (uint32_t i = 0u; i < nOps; ++i)
+    {
+        u.hybridOps[i][0] = maskDepths[i];
+        u.hybridOps[i][1] = maskAlphas[i];
+        u.hybridOps[i][2] = (maskAlways[i] & 1u) ? 1.0f : 0.0f;
+        u.hybridOps[i][3] = static_cast<float>((maskAlways[i] >> 1) & 3u);
+    }
+
+    if (s_dof.ubos[s_vk.curFrame].mapped)
+        std::memcpy(s_dof.ubos[s_vk.curFrame].mapped, &u, sizeof(u));
+
+    const VkImage srcImage = useMsaa ? s_vk.resolveImage : s_vk.colorImage;
+    VkImageLayout &srcLayout = useMsaa ? s_vk.resolveLayout : s_vk.colorLayout;
+    enhColorToTransferSrc(srcImage, srcLayout);
+
+    imageBarrier(s_vk.cmd, s_dof.hybridCopyImg, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                 VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0,
+                 VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                 VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    VkImageCopy region{};
+    region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.extent = {s_vk.targetW, s_vk.targetH, 1u};
+    vkCmdCopyImage(s_vk.cmd, srcImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                   s_dof.hybridCopyImg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+    imageBarrier(s_vk.cmd, s_dof.hybridCopyImg, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                 VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                 VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+
+    const VkPipelineStageFlags2 depthStages = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                                              VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+    imageBarrier(s_vk.cmd, s_vk.depthImage, VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1,
+                 depthStages, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                 VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+                 s_vk.depthLayout, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+    s_vk.depthLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+
+    if (!s_dof.focusInit[0])
+    {
+        imageBarrier(s_vk.cmd, s_dof.focusImg[0], VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                     VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+                     VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+                     VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        s_dof.focusInit[0] = true;
+    }
+
+    const VkSampler nearest = getOrCreateSampler(SamplerKey{rdgfx::TextureFilter::Nearest, rdgfx::TextureFilter::Nearest,
+                                                            rdgfx::TextureWrap::Clamp, rdgfx::TextureWrap::Clamp});
+    const VkSampler linear = getOrCreateSampler(SamplerKey{rdgfx::TextureFilter::Linear, rdgfx::TextureFilter::Linear,
+                                                           rdgfx::TextureWrap::Clamp, rdgfx::TextureWrap::Clamp});
+    const VkDescriptorBufferInfo uboInfo{s_dof.ubos[s_vk.curFrame].buffer, 0, sizeof(DofUniforms)};
+    const VkDescriptorImageInfo colorImg{nearest, s_dof.hybridCopyView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    const VkDescriptorImageInfo depthImg{nearest, s_vk.depthView, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
+    const VkDescriptorImageInfo dummyFocusImg{nearest, s_dof.focusView[0], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    const VkDescriptorImageInfo halfCocImg{linear, s_dof.halfCocView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    const VkDescriptorImageInfo halfGatherImg{linear, s_dof.halfGatherView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    const VkDescriptorImageInfo halfSmoothImg{linear, s_dof.halfSmoothView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+
+    {
+        VkWriteDescriptorSet w[4]{};
+        w[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s_dof.cocSets[s_vk.curFrame], 0, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &uboInfo, nullptr};
+        w[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s_dof.cocSets[s_vk.curFrame], 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &colorImg, nullptr, nullptr};
+        w[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s_dof.cocSets[s_vk.curFrame], 2, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &depthImg, nullptr, nullptr};
+        w[3] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s_dof.cocSets[s_vk.curFrame], 3, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &dummyFocusImg, nullptr, nullptr};
+        vkUpdateDescriptorSets(s_vk.device, 4, w, 0, nullptr);
+        dofRenderQuad(s_dof.halfCocImg, s_dof.halfCocView, s_dof.halfCocLayout, s_dof.halfW, s_dof.halfH,
+                      s_dof.cocPipeline, s_dof.cocPipeLayout, s_dof.cocSets[s_vk.curFrame]);
+    }
+    {
+        VkWriteDescriptorSet w[2]{};
+        w[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s_dof.gatherSets[s_vk.curFrame], 0, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &uboInfo, nullptr};
+        w[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s_dof.gatherSets[s_vk.curFrame], 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &halfCocImg, nullptr, nullptr};
+        vkUpdateDescriptorSets(s_vk.device, 2, w, 0, nullptr);
+        dofRenderQuad(s_dof.halfGatherImg, s_dof.halfGatherView, s_dof.halfGatherLayout, s_dof.halfW, s_dof.halfH,
+                      s_dof.gatherPipeline, s_dof.singleTexPipeLayout, s_dof.gatherSets[s_vk.curFrame]);
+    }
+    {
+        VkWriteDescriptorSet w[2]{};
+        w[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s_dof.smoothSets[s_vk.curFrame], 0, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &uboInfo, nullptr};
+        w[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s_dof.smoothSets[s_vk.curFrame], 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &halfGatherImg, nullptr, nullptr};
+        vkUpdateDescriptorSets(s_vk.device, 2, w, 0, nullptr);
+        dofRenderQuad(s_dof.halfSmoothImg, s_dof.halfSmoothView, s_dof.halfSmoothLayout, s_dof.halfW, s_dof.halfH,
+                      s_dof.smoothPipeline, s_dof.singleTexPipeLayout, s_dof.smoothSets[s_vk.curFrame]);
+    }
+
+    enhColorToAttachment(srcImage, srcLayout);
+    enhAttachmentBarrier();
+    {
+        VkWriteDescriptorSet w[5]{};
+        w[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s_dof.compSets[s_vk.curFrame], 0, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &uboInfo, nullptr};
+        w[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s_dof.compSets[s_vk.curFrame], 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &colorImg, nullptr, nullptr};
+        w[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s_dof.compSets[s_vk.curFrame], 2, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &depthImg, nullptr, nullptr};
+        w[3] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s_dof.compSets[s_vk.curFrame], 3, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &dummyFocusImg, nullptr, nullptr};
+        w[4] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s_dof.compSets[s_vk.curFrame], 4, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &halfSmoothImg, nullptr, nullptr};
+        vkUpdateDescriptorSets(s_vk.device, 5, w, 0, nullptr);
+
+        dofRenderQuad(s_vk.colorImage, s_vk.colorView, s_vk.colorLayout, s_vk.targetW, s_vk.targetH,
+                      s_dof.compPipeline, s_dof.compPipeLayout, s_dof.compSets[s_vk.curFrame],
+                      useMsaa, s_vk.resolveView, true);
+        if (useMsaa)
+            s_vk.resolveLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    }
+
+    imageBarrier(s_vk.cmd, s_vk.depthImage, VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1,
+                 VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0,
+                 depthStages,
+                 VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                 s_vk.depthLayout, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+    s_vk.depthLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+
+    enhAttachmentBarrier();
+    invalidateCommandBufferState();
+    if (zlog) // DOF_ZLOG
+    {
+        const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+        static uint32_t s_calls = 0u;
+        static double s_sumUs = 0.0, s_maxUs = 0.0;
+        static uint32_t s_creates = 0u;
+        ++s_calls;
+        s_sumUs += us;
+        if (us > s_maxUs) s_maxUs = us;
+        s_creates += (s_dofVkCreateCount - createsBefore);
+        if ((s_calls % 60u) == 0u)
+        {
+            ps2xSafeLog("[dofperf-vk] calls=%u meanUs=%.1f maxUs=%.1f creates=%u waits=0\n",
+                        s_calls, s_sumUs / 60.0, s_maxUs, s_creates);
+            s_sumUs = 0.0;
+            s_maxUs = 0.0;
+            s_creates = 0u;
+        }
+    }
+    return true;
 }
 
 void dofDraw(const RdEnhanceFrame &frame, bool useMsaa, bool debugFocus)
@@ -449,6 +689,7 @@ void dofDraw(const RdEnhanceFrame &frame, bool useMsaa, bool debugFocus)
     u.focusParam[3] = resetFocus ? 1.0f : 0.0f;
     u.extra[0] = settings.dof.highlights;
     u.extra[1] = debugFocus ? 1.0f : 0.0f;
+    u.extra[3] = (dofDebugMode() == 1) ? 1.0f : 0.0f; // FIX-T194 // DOF_ZLOG
 
     if (s_dof.ubos[s_vk.curFrame].mapped)
         std::memcpy(s_dof.ubos[s_vk.curFrame].mapped, &u, sizeof(u));
