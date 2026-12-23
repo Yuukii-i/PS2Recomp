@@ -12,6 +12,22 @@
 #include <cstdio> // FEAT-KBM5m
 #include <cstring>
 #include <mutex>
+#include <thread> // DIAG-OCC1
+#include <string> // DIAG-SIM1
+#include <unordered_map> // DIAG-SIM1
+#include <unordered_set> // DIAG-SIM1
+#include <utility> // DIAG-SIM1
+#include <vector> // DIAG-SIM1
+#include <iterator> // DIAG-SIM1
+#ifdef _WIN32 // DIAG-OCC1
+#ifndef NOMINMAX // DIAG-OCC1
+#define NOMINMAX // DIAG-OCC1
+#endif // DIAG-OCC1
+#ifndef WIN32_LEAN_AND_MEAN // DIAG-OCC1
+#define WIN32_LEAN_AND_MEAN // DIAG-OCC1
+#endif // DIAG-OCC1
+#include <windows.h> // DIAG-OCC1
+#endif // DIAG-OCC1
 
 extern void ps2xSafeLog(const char *fmt, ...);
 extern bool ps2xKbmViewOverride(uint8_t *, float *, float *); // FEAT-KBM3
@@ -199,6 +215,463 @@ void camHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     if (s_camOrig)
         s_camOrig(rdram, ctx, runtime);
 }
+
+// DIAG-OCC1: occluder / visibility diagnostic (PS2X_OCC_TEST, PS2X_OCC_LOG)
+PS2Runtime::RecompiledFunction s_occBuildOrig = nullptr; // DIAG-OCC1
+PS2Runtime::RecompiledFunction s_occClearFn = nullptr; // DIAG-OCC1
+PS2Runtime::RecompiledFunction s_occVisOrig = nullptr; // DIAG-OCC1
+bool s_occTest = false; // DIAG-OCC1
+std::atomic<uint32_t> s_occBuilt{0}, s_occTests{0}, s_occPass{0}; // DIAG-OCC1
+std::mutex s_occMutex; // DIAG-OCC1: guards the phase clock and the logged-mesh table
+
+void occBeep(int count) // DIAG-OCC1
+{ // DIAG-OCC1
+#ifdef _WIN32 // DIAG-OCC1
+    std::thread([count]() { // DIAG-OCC1
+        for (int i = 0; i < count; ++i) // DIAG-OCC1
+        { // DIAG-OCC1
+            ::Beep(1000, 90); // DIAG-OCC1
+            std::this_thread::sleep_for(std::chrono::milliseconds(90)); // DIAG-OCC1
+        } // DIAG-OCC1
+    }).detach(); // DIAG-OCC1
+#else // DIAG-OCC1
+    (void)count; // DIAG-OCC1
+#endif // DIAG-OCC1
+} // DIAG-OCC1
+
+int occTick() // DIAG-OCC1: ends an interval every 4 s and returns the current phase
+{ // DIAG-OCC1
+    std::lock_guard<std::mutex> lock(s_occMutex); // DIAG-OCC1
+    static int s_phase = 0; // DIAG-OCC1
+    static unsigned s_lines = 0; // DIAG-OCC1
+    static auto s_start = std::chrono::steady_clock::now(); // DIAG-OCC1
+    const auto now = std::chrono::steady_clock::now(); // DIAG-OCC1
+    if (now - s_start >= std::chrono::seconds(4)) // DIAG-OCC1
+    { // DIAG-OCC1
+        s_start = now; // DIAG-OCC1
+        const uint32_t built = s_occBuilt.exchange(0); // DIAG-OCC1
+        const uint32_t tests = s_occTests.exchange(0); // DIAG-OCC1
+        const uint32_t pass = s_occPass.exchange(0); // DIAG-OCC1
+        if (s_lines < 300) // DIAG-OCC1
+        { // DIAG-OCC1
+            ++s_lines; // DIAG-OCC1
+            ps2xSafeLog("[occ] phase=%d built=%u tests=%u pass=%u\n", s_phase, built, tests, pass); // DIAG-OCC1
+        } // DIAG-OCC1
+        if (s_occTest) // DIAG-OCC1
+        { // DIAG-OCC1
+            s_phase = (s_phase + 1) % 3; // DIAG-OCC1
+            occBeep(s_phase + 1); // DIAG-OCC1
+        } // DIAG-OCC1
+    } // DIAG-OCC1
+    return s_phase; // DIAG-OCC1
+} // DIAG-OCC1
+
+void occLogMesh(const uint8_t *rdram, uint32_t mesh, const float cam[3]) // DIAG-OCC1
+{ // DIAG-OCC1
+    const uint32_t m = mesh & 0x1FFFFFFu; // DIAG-OCC1
+    if (m + 0x70u > PS2_RAM_SIZE) return; // DIAG-OCC1
+    { // DIAG-OCC1
+        std::lock_guard<std::mutex> lock(s_occMutex); // DIAG-OCC1
+        static uint32_t s_seen[60]; // DIAG-OCC1
+        static unsigned s_count = 0; // DIAG-OCC1
+        for (unsigned i = 0; i < s_count; ++i) // DIAG-OCC1
+            if (s_seen[i] == mesh) return; // DIAG-OCC1
+        if (s_count >= 60) return; // DIAG-OCC1
+        s_seen[s_count++] = mesh; // DIAG-OCC1
+    } // DIAG-OCC1
+    char name[33] = {}; // DIAG-OCC1
+    std::memcpy(name, rdram + m, 32); // DIAG-OCC1
+    for (int i = 0; i < 32 && name[i] != '\0'; ++i) // DIAG-OCC1
+        if (name[i] < 0x20 || name[i] > 0x7E) name[i] = '.'; // DIAG-OCC1
+    auto rd32 = [rdram](uint32_t addr) -> uint32_t { // DIAG-OCC1
+        const uint32_t p = addr & 0x1FFFFFFu; // DIAG-OCC1
+        uint32_t v = 0; // DIAG-OCC1
+        if (p + 4u <= PS2_RAM_SIZE) std::memcpy(&v, rdram + p, 4); // DIAG-OCC1
+        return v; // DIAG-OCC1
+    }; // DIAG-OCC1
+    const int32_t faces = static_cast<int32_t>(rd32(m + 0x6Cu)); // DIAG-OCC1
+    const uint32_t list = rd32(m + 0x64u); // DIAG-OCC1
+    int edges = -1, planes = -1; // DIAG-OCC1
+    if (list != 0u) // DIAG-OCC1
+    { // DIAG-OCC1
+        planes = static_cast<int32_t>(rd32(list + 4u) - rd32(list)) / 16; // DIAG-OCC1
+        edges = static_cast<int32_t>(rd32(list + 0x10u) - rd32(list + 0xCu)) / 4; // DIAG-OCC1
+    } // DIAG-OCC1
+    ps2xSafeLog("[occ] mesh=%08x name=%.31s faces=%d edges=%d planes=%d cam=%.0f,%.0f,%.0f\n", // DIAG-OCC1
+                mesh, name, faces, edges, planes, cam[0], cam[1], cam[2]); // DIAG-OCC1
+} // DIAG-OCC1
+
+void occBuildHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime) // DIAG-OCC1: 0x26BF30
+{ // DIAG-OCC1
+    const int phase = occTick(); // DIAG-OCC1
+    s_occBuilt.fetch_add(1, std::memory_order_relaxed); // DIAG-OCC1
+    const uint32_t ra = GPR_U32(ctx, 31); // DIAG-OCC1
+    const uint32_t mesh = GPR_U32(ctx, 4); // DIAG-OCC1
+    float cam[4]; // DIAG-OCC1
+    _mm_storeu_ps(cam, _mm_castsi128_ps(ctx->r[5])); // DIAG-OCC1
+    if (phase == 1 && s_occClearFn) // DIAG-OCC1
+    { // DIAG-OCC1
+        ctx->pc = 0x26C180u; // DIAG-OCC1
+        s_occClearFn(rdram, ctx, runtime); // DIAG-OCC1
+        return; // DIAG-OCC1
+    } // DIAG-OCC1
+    s_occBuildOrig(rdram, ctx, runtime); // DIAG-OCC1
+    if (phase == 0 && static_cast<uint32_t>(ctx->pc) == ra) // DIAG-OCC1
+        occLogMesh(rdram, mesh, cam); // DIAG-OCC1
+} // DIAG-OCC1
+
+void occVisHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime) // DIAG-OCC1: 0x26C4B0
+{ // DIAG-OCC1
+    const int phase = occTick(); // DIAG-OCC1
+    const uint32_t ra = GPR_U32(ctx, 31); // DIAG-OCC1
+    s_occVisOrig(rdram, ctx, runtime); // DIAG-OCC1
+    if (static_cast<uint32_t>(ctx->pc) != ra) return; // DIAG-OCC1
+    s_occTests.fetch_add(1, std::memory_order_relaxed); // DIAG-OCC1
+    if (GPR_U32(ctx, 2) != 0u) s_occPass.fetch_add(1, std::memory_order_relaxed); // DIAG-OCC1
+    if (phase == 2) ctx->r[2] = _mm_set_epi64x(0, 1); // DIAG-OCC1
+} // DIAG-OCC1
+// DIAG-SIM1: model pose / spring / chain sanity diagnostic (PS2X_SIM_LOG=1). Read-only on guest state.
+PS2Runtime::RecompiledFunction s_simPoseOrig = nullptr; // DIAG-SIM1
+PS2Runtime::RecompiledFunction s_simSpringOrig = nullptr; // DIAG-SIM1
+PS2Runtime::RecompiledFunction s_simChainOrig = nullptr; // DIAG-SIM1
+std::mutex s_simMutex; // DIAG-SIM1: guards everything below
+struct SimModel // DIAG-SIM1
+{ // DIAG-SIM1
+    uint32_t joints = 0; // DIAG-SIM1
+    uint32_t mats = 0; // DIAG-SIM1
+    int32_t count = 0; // DIAG-SIM1
+    std::vector<float> firstDist; // DIAG-SIM1: -1 = not measured yet
+    std::vector<float> lastDist; // DIAG-SIM1
+    std::chrono::steady_clock::time_point seen; // DIAG-SIM1
+}; // DIAG-SIM1
+std::unordered_map<uint32_t, SimModel> s_simModels; // DIAG-SIM1
+std::unordered_map<std::string, int> s_simPoseNameLines; // DIAG-SIM1
+std::unordered_map<std::string, int> s_simSpringBadNames; // DIAG-SIM1
+std::unordered_set<std::string> s_simSpringSeen; // DIAG-SIM1
+std::unordered_set<uint32_t> s_simChainSeen; // DIAG-SIM1
+unsigned s_simPoseLines = 0, s_simSpringBadTotal = 0, s_simChainLines = 0; // DIAG-SIM1
+uint32_t s_simPose = 0, s_simSpring = 0, s_simChain = 0; // DIAG-SIM1: counts since last heartbeat
+uint32_t s_simBadPose = 0, s_simBadSpring = 0, s_simBadChain = 0; // DIAG-SIM1
+float s_simDtMin = 0.0f, s_simDtMax = 0.0f; // DIAG-SIM1
+bool s_simDtAny = false; // DIAG-SIM1
+const uint8_t *simPtr(const uint8_t *rdram, uint32_t addr, uint32_t len) // DIAG-SIM1
+{ // DIAG-SIM1
+    const uint32_t p = addr & 0x1FFFFFFu; // DIAG-SIM1
+    return (len <= PS2_RAM_SIZE && p <= PS2_RAM_SIZE - len) ? rdram + p : nullptr; // DIAG-SIM1
+} // DIAG-SIM1
+uint32_t simRd32(const uint8_t *rdram, uint32_t addr) // DIAG-SIM1
+{ // DIAG-SIM1
+    uint32_t v = 0; // DIAG-SIM1
+    if (const uint8_t *p = simPtr(rdram, addr, 4u)) std::memcpy(&v, p, 4); // DIAG-SIM1
+    return v; // DIAG-SIM1
+} // DIAG-SIM1
+int32_t simRdS16(const uint8_t *rdram, uint32_t addr) // DIAG-SIM1
+{ // DIAG-SIM1
+    int16_t v = 0; // DIAG-SIM1
+    if (const uint8_t *p = simPtr(rdram, addr, 2u)) std::memcpy(&v, p, 2); // DIAG-SIM1
+    return v; // DIAG-SIM1
+} // DIAG-SIM1
+float simRdF(const uint8_t *rdram, uint32_t addr) // DIAG-SIM1
+{ // DIAG-SIM1
+    float v = 0.0f; // DIAG-SIM1
+    if (const uint8_t *p = simPtr(rdram, addr, 4u)) std::memcpy(&v, p, 4); // DIAG-SIM1
+    return v; // DIAG-SIM1
+} // DIAG-SIM1
+void simRdVec4(const uint8_t *rdram, uint32_t addr, float out[4]) // DIAG-SIM1
+{ // DIAG-SIM1
+    out[0] = out[1] = out[2] = out[3] = 0.0f; // DIAG-SIM1
+    if (const uint8_t *p = simPtr(rdram, addr, 16u)) std::memcpy(out, p, 16); // DIAG-SIM1
+} // DIAG-SIM1
+void simRdMat(const uint8_t *rdram, uint32_t addr, float out[4][4]) // DIAG-SIM1
+{ // DIAG-SIM1
+    for (int r = 0; r < 4; ++r) simRdVec4(rdram, addr + static_cast<uint32_t>(r) * 16u, out[r]); // DIAG-SIM1
+} // DIAG-SIM1
+bool simFinite(float f) // DIAG-SIM1: bit test, safe under fast math
+{ // DIAG-SIM1
+    uint32_t b = 0; // DIAG-SIM1
+    std::memcpy(&b, &f, 4); // DIAG-SIM1
+    return (b & 0x7F800000u) != 0x7F800000u; // DIAG-SIM1
+} // DIAG-SIM1
+bool simFinite3(const float v[3]) // DIAG-SIM1
+{ // DIAG-SIM1
+    return simFinite(v[0]) && simFinite(v[1]) && simFinite(v[2]); // DIAG-SIM1
+} // DIAG-SIM1
+float simLen3(const float v[3]) // DIAG-SIM1
+{ // DIAG-SIM1
+    return std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]); // DIAG-SIM1
+} // DIAG-SIM1
+float simDist3(const float a[3], const float b[3]) // DIAG-SIM1
+{ // DIAG-SIM1
+    const float d[3] = {a[0] - b[0], a[1] - b[1], a[2] - b[2]}; // DIAG-SIM1
+    return simLen3(d); // DIAG-SIM1
+} // DIAG-SIM1
+int simMatBad(const float m[4][4]) // DIAG-SIM1: 0 ok, 1 NONFINITE, 2 ROWLEN
+{ // DIAG-SIM1
+    for (int r = 0; r < 4; ++r) // DIAG-SIM1
+        for (int c = 0; c < 4; ++c) // DIAG-SIM1
+            if (!simFinite(m[r][c])) return 1; // DIAG-SIM1
+    for (int r = 0; r < 3; ++r) // DIAG-SIM1
+        if (simLen3(m[r]) > 20.0f) return 2; // DIAG-SIM1
+    return 0; // DIAG-SIM1
+} // DIAG-SIM1
+void simName(const uint8_t *rdram, uint32_t addr, char out[33]) // DIAG-SIM1
+{ // DIAG-SIM1
+    std::memset(out, 0, 33); // DIAG-SIM1
+    if (const uint8_t *p = simPtr(rdram, addr, 32u)) std::memcpy(out, p, 32); // DIAG-SIM1
+    for (int i = 0; i < 32 && out[i] != '\0'; ++i) // DIAG-SIM1
+        if (out[i] < 0x20 || out[i] > 0x7E) out[i] = '.'; // DIAG-SIM1
+} // DIAG-SIM1
+void simHeartbeat(const uint8_t *rdram) // DIAG-SIM1: caller holds s_simMutex
+{ // DIAG-SIM1
+    static unsigned s_beats = 0; // DIAG-SIM1
+    static auto s_last = std::chrono::steady_clock::now(); // DIAG-SIM1
+    const float dt = simRdF(rdram, 0x635488u); // DIAG-SIM1
+    if (simFinite(dt)) // DIAG-SIM1
+    { // DIAG-SIM1
+        s_simDtMin = s_simDtAny ? (std::min)(s_simDtMin, dt) : dt; // DIAG-SIM1
+        s_simDtMax = s_simDtAny ? (std::max)(s_simDtMax, dt) : dt; // DIAG-SIM1
+        s_simDtAny = true; // DIAG-SIM1
+    } // DIAG-SIM1
+    const auto now = std::chrono::steady_clock::now(); // DIAG-SIM1
+    if (now - s_last < std::chrono::seconds(4)) return; // DIAG-SIM1
+    s_last = now; // DIAG-SIM1
+    if (s_beats < 400) // DIAG-SIM1
+    { // DIAG-SIM1
+        ++s_beats; // DIAG-SIM1
+        ps2xSafeLog("[sim] hb pose=%u spring=%u chain=%u badpose=%u badspring=%u badchain=%u models=%zu dtmin=%g dtmax=%g\n", // DIAG-SIM1
+                    s_simPose, s_simSpring, s_simChain, s_simBadPose, s_simBadSpring, s_simBadChain, // DIAG-SIM1
+                    s_simModels.size(), s_simDtMin, s_simDtMax); // DIAG-SIM1
+    } // DIAG-SIM1
+    s_simPose = s_simSpring = s_simChain = 0; // DIAG-SIM1
+    s_simBadPose = s_simBadSpring = s_simBadChain = 0; // DIAG-SIM1
+    s_simDtMin = s_simDtMax = 0.0f; // DIAG-SIM1
+    s_simDtAny = false; // DIAG-SIM1
+} // DIAG-SIM1
+void simF12Dump(const uint8_t *rdram) // DIAG-SIM1: caller holds s_simMutex
+{ // DIAG-SIM1
+#ifdef _WIN32 // DIAG-SIM1
+    static bool s_down = false; // DIAG-SIM1
+    const bool down = (::GetAsyncKeyState(VK_F12) & 0x8000) != 0; // DIAG-SIM1
+    const bool pressed = down && !s_down; // DIAG-SIM1
+    s_down = down; // DIAG-SIM1
+    if (!pressed) return; // DIAG-SIM1
+    occBeep(1); // DIAG-SIM1
+    const auto now = std::chrono::steady_clock::now(); // DIAG-SIM1
+    int lines = 0; // DIAG-SIM1
+    for (const auto &kv : s_simModels) // DIAG-SIM1
+    { // DIAG-SIM1
+        const SimModel &e = kv.second; // DIAG-SIM1
+        if (now - e.seen > std::chrono::milliseconds(500)) continue; // DIAG-SIM1
+        if (lines >= 400) break; // DIAG-SIM1
+        ++lines; // DIAG-SIM1
+        ps2xSafeLog("[sim] F12 model=%08x joints=%d\n", kv.first, e.count); // DIAG-SIM1
+        std::vector<std::pair<float, int>> ratios; // DIAG-SIM1
+        for (int i = 0; i < e.count; ++i) // DIAG-SIM1
+            if (e.firstDist[i] >= 0.0f) // DIAG-SIM1
+                ratios.emplace_back(e.lastDist[i] / (std::max)(e.firstDist[i], 0.1f), i); // DIAG-SIM1
+        std::sort(ratios.begin(), ratios.end(), [](const std::pair<float, int> &a, const std::pair<float, int> &b) { return a.first > b.first; }); // DIAG-SIM1
+        std::vector<int> pick; // DIAG-SIM1
+        for (size_t k = 0; k < ratios.size() && k < 6; ++k) pick.push_back(ratios[k].second); // DIAG-SIM1
+        for (int i = 0; i < e.count; ++i) // DIAG-SIM1
+        { // DIAG-SIM1
+            char name[33]; // DIAG-SIM1
+            simName(rdram, e.joints + static_cast<uint32_t>(i) * 0x30u, name); // DIAG-SIM1
+            if (std::strncmp(name, "prg_", 4) == 0 && std::find(pick.begin(), pick.end(), i) == pick.end()) pick.push_back(i); // DIAG-SIM1
+        } // DIAG-SIM1
+        for (int i : pick) // DIAG-SIM1
+        { // DIAG-SIM1
+            if (lines >= 400) break; // DIAG-SIM1
+            ++lines; // DIAG-SIM1
+            const uint32_t joint = e.joints + static_cast<uint32_t>(i) * 0x30u; // DIAG-SIM1
+            char name[33]; // DIAG-SIM1
+            simName(rdram, joint, name); // DIAG-SIM1
+            float m[4][4]; // DIAG-SIM1
+            simRdMat(rdram, e.mats + static_cast<uint32_t>(i) * 0x40u, m); // DIAG-SIM1
+            ps2xSafeLog("[sim] F12  joint=%d name=%.31s parent=%d first=%.2f last=%.2f trans=%g,%g,%g rowlen=%g,%g,%g\n", // DIAG-SIM1
+                        i, name, static_cast<int32_t>(simRd32(rdram, joint + 0x20u)), e.firstDist[i], e.lastDist[i], // DIAG-SIM1
+                        m[3][0], m[3][1], m[3][2], simLen3(m[0]), simLen3(m[1]), simLen3(m[2])); // DIAG-SIM1
+        } // DIAG-SIM1
+    } // DIAG-SIM1
+#else // DIAG-SIM1
+    (void)rdram; // DIAG-SIM1
+#endif // DIAG-SIM1
+} // DIAG-SIM1
+void simPoseHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime) // DIAG-SIM1: 0x23CE90
+{ // DIAG-SIM1
+    if (static_cast<uint32_t>(ctx->pc) != 0x23CE90u) // DIAG-SIM1: resume after a yield
+    { // DIAG-SIM1
+        s_simPoseOrig(rdram, ctx, runtime); // DIAG-SIM1
+        return; // DIAG-SIM1
+    } // DIAG-SIM1
+    const uint32_t ra = GPR_U32(ctx, 31); // DIAG-SIM1
+    const uint32_t model = GPR_U32(ctx, 4); // DIAG-SIM1
+    s_simPoseOrig(rdram, ctx, runtime); // DIAG-SIM1
+    if (static_cast<uint32_t>(ctx->pc) != ra) return; // DIAG-SIM1
+    const uint32_t mats = GPR_U32(ctx, 2); // DIAG-SIM1
+    const int32_t count = static_cast<int32_t>(simRd32(rdram, model + 0xC4u)); // DIAG-SIM1
+    const uint32_t joints = simRd32(rdram, model + 0xD0u); // DIAG-SIM1
+    std::lock_guard<std::mutex> lock(s_simMutex); // DIAG-SIM1
+    ++s_simPose; // DIAG-SIM1
+    simHeartbeat(rdram); // DIAG-SIM1
+    if (mats != 0u && joints != 0u && count > 0 && count <= 256) // DIAG-SIM1
+    { // DIAG-SIM1
+        const auto now = std::chrono::steady_clock::now(); // DIAG-SIM1
+        if (s_simModels.size() > 512) // DIAG-SIM1
+            for (auto it = s_simModels.begin(); it != s_simModels.end();) // DIAG-SIM1
+                it = (now - it->second.seen > std::chrono::seconds(5)) ? s_simModels.erase(it) : std::next(it); // DIAG-SIM1
+        SimModel &e = s_simModels[model]; // DIAG-SIM1
+        if (e.joints != joints || e.count != count) // DIAG-SIM1
+        { // DIAG-SIM1
+            e.joints = joints; // DIAG-SIM1
+            e.count = count; // DIAG-SIM1
+            e.firstDist.assign(count, -1.0f); // DIAG-SIM1
+            e.lastDist.assign(count, 0.0f); // DIAG-SIM1
+        } // DIAG-SIM1
+        e.mats = mats; // DIAG-SIM1
+        e.seen = now; // DIAG-SIM1
+        for (int i = 0; i < count; ++i) // DIAG-SIM1
+        { // DIAG-SIM1
+            const uint32_t joint = joints + static_cast<uint32_t>(i) * 0x30u; // DIAG-SIM1
+            const int32_t parent = static_cast<int32_t>(simRd32(rdram, joint + 0x20u)); // DIAG-SIM1
+            float m[4][4]; // DIAG-SIM1
+            simRdMat(rdram, mats + static_cast<uint32_t>(i) * 0x40u, m); // DIAG-SIM1
+            int reason = simMatBad(m); // DIAG-SIM1
+            float dist = 0.0f; // DIAG-SIM1
+            if (parent >= 0 && parent < count && simFinite3(m[3])) // DIAG-SIM1
+            { // DIAG-SIM1
+                float pt[4]; // DIAG-SIM1
+                simRdVec4(rdram, mats + static_cast<uint32_t>(parent) * 0x40u + 0x30u, pt); // DIAG-SIM1
+                if (simFinite3(pt)) // DIAG-SIM1
+                { // DIAG-SIM1
+                    dist = simDist3(m[3], pt); // DIAG-SIM1
+                    if (e.firstDist[i] < 0.0f) e.firstDist[i] = dist; // DIAG-SIM1
+                    e.lastDist[i] = dist; // DIAG-SIM1
+                    if (reason == 0 && dist > 4.0f * e.firstDist[i] + 5.0f) reason = 3; // DIAG-SIM1
+                } // DIAG-SIM1
+            } // DIAG-SIM1
+            if (reason == 0) continue; // DIAG-SIM1
+            ++s_simBadPose; // DIAG-SIM1
+            if (s_simPoseLines >= 300) continue; // DIAG-SIM1
+            char name[33]; // DIAG-SIM1
+            simName(rdram, joint, name); // DIAG-SIM1
+            int &perName = s_simPoseNameLines[name]; // DIAG-SIM1
+            if (perName >= 4) continue; // DIAG-SIM1
+            ++perName; // DIAG-SIM1
+            ++s_simPoseLines; // DIAG-SIM1
+            ps2xSafeLog("[sim] pose BAD reason=%d model=%08x ra=%08x joint=%d/%d name=%.31s parent=%d first=%.2f dist=%.2f row0=%g,%g,%g row1=%g,%g,%g row2=%g,%g,%g trans=%g,%g,%g\n", // DIAG-SIM1
+                        reason, model, ra, i, count, name, parent, e.firstDist[i], dist, // DIAG-SIM1
+                        m[0][0], m[0][1], m[0][2], m[1][0], m[1][1], m[1][2], // DIAG-SIM1
+                        m[2][0], m[2][1], m[2][2], m[3][0], m[3][1], m[3][2]); // DIAG-SIM1
+        } // DIAG-SIM1
+    } // DIAG-SIM1
+    simF12Dump(rdram); // DIAG-SIM1
+} // DIAG-SIM1
+void simSpringHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime) // DIAG-SIM1: 0x4FC7B4
+{ // DIAG-SIM1
+    const uint32_t obj = GPR_U32(ctx, 4); // DIAG-SIM1
+    const uint8_t *p = simPtr(rdram, obj, 0xD0u); // DIAG-SIM1
+    if (static_cast<uint32_t>(ctx->pc) != 0x4FC7B4u || !p) // DIAG-SIM1
+    { // DIAG-SIM1
+        s_simSpringOrig(rdram, ctx, runtime); // DIAG-SIM1
+        return; // DIAG-SIM1
+    } // DIAG-SIM1
+    const uint32_t ra = GPR_U32(ctx, 31); // DIAG-SIM1
+    uint8_t before[0x90]; // DIAG-SIM1: obj+0x40..0xCF
+    std::memcpy(before, p + 0x40, sizeof(before)); // DIAG-SIM1
+    s_simSpringOrig(rdram, ctx, runtime); // DIAG-SIM1
+    if (static_cast<uint32_t>(ctx->pc) != ra) return; // DIAG-SIM1
+    // rest, pivot, anchor, tip, direction, velocity, home: 16 bytes apart from obj+0x40 // DIAG-SIM1
+    float after[7][4]; // DIAG-SIM1
+    std::memcpy(after, p + 0x40, sizeof(after)); // DIAG-SIM1
+    int reason = 0; // DIAG-SIM1
+    for (int v = 0; v < 7; ++v) // DIAG-SIM1
+        if (!simFinite3(after[v])) reason = 1; // DIAG-SIM1
+    if (reason == 0) // DIAG-SIM1
+    { // DIAG-SIM1
+        const float dirLen = simLen3(after[4]); // DIAG-SIM1
+        if (dirLen < 0.5f || dirLen > 1.5f) reason = 2; // DIAG-SIM1
+        else if (simLen3(after[5]) > 1000.0f) reason = 3; // DIAG-SIM1
+    } // DIAG-SIM1
+    char name[33]; // DIAG-SIM1
+    simName(rdram, obj + 0x10u, name); // DIAG-SIM1
+    std::lock_guard<std::mutex> lock(s_simMutex); // DIAG-SIM1
+    ++s_simSpring; // DIAG-SIM1
+    if (s_simSpringSeen.size() < 80 && s_simSpringSeen.insert(name).second) // DIAG-SIM1
+        ps2xSafeLog("[sim] spring name=%s model=%08x joint=%d\n", name, simRd32(rdram, obj + 4u), static_cast<int32_t>(simRd32(rdram, obj + 0x30u))); // DIAG-SIM1
+    if (reason == 0) return; // DIAG-SIM1
+    ++s_simBadSpring; // DIAG-SIM1
+    if (s_simSpringBadTotal >= 100) return; // DIAG-SIM1
+    int &perName = s_simSpringBadNames[name]; // DIAG-SIM1
+    if (perName >= 3) return; // DIAG-SIM1
+    ++perName; // DIAG-SIM1
+    ++s_simSpringBadTotal; // DIAG-SIM1
+    float tail[7]; // DIAG-SIM1: restLength, damping, minCosine, stiffness, gravity, length, jitter
+    std::memcpy(tail, p + 0xB0, sizeof(tail)); // DIAG-SIM1
+    ps2xSafeLog("[sim] spring BAD name=%s reason=%d dt=%g restlen=%g damp=%g mincos=%g stiff=%g grav=%g len=%g jitter=%g\n", // DIAG-SIM1
+                name, reason, simRdF(rdram, 0x635488u), tail[0], tail[1], tail[2], tail[3], tail[4], tail[5], tail[6]); // DIAG-SIM1
+    float prev[7][4]; // DIAG-SIM1
+    std::memcpy(prev, before, sizeof(prev)); // DIAG-SIM1
+    auto dump = [](const char *tag, const float s[7][4]) { // DIAG-SIM1
+        ps2xSafeLog("[sim] spring %s tip=%g,%g,%g dir=%g,%g,%g vel=%g,%g,%g home=%g,%g,%g anchor=%g,%g,%g\n", tag, // DIAG-SIM1
+                    s[3][0], s[3][1], s[3][2], s[4][0], s[4][1], s[4][2], s[5][0], s[5][1], s[5][2], // DIAG-SIM1
+                    s[6][0], s[6][1], s[6][2], s[2][0], s[2][1], s[2][2]); // DIAG-SIM1
+    }; // DIAG-SIM1
+    dump("before", prev); // DIAG-SIM1
+    dump("after", after); // DIAG-SIM1
+} // DIAG-SIM1
+void simChainHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime) // DIAG-SIM1: 0x33B374
+{ // DIAG-SIM1
+    if (static_cast<uint32_t>(ctx->pc) != 0x33B374u) // DIAG-SIM1
+    { // DIAG-SIM1
+        s_simChainOrig(rdram, ctx, runtime); // DIAG-SIM1
+        return; // DIAG-SIM1
+    } // DIAG-SIM1
+    const uint32_t ra = GPR_U32(ctx, 31); // DIAG-SIM1
+    const uint32_t chain = GPR_U32(ctx, 4); // DIAG-SIM1
+    s_simChainOrig(rdram, ctx, runtime); // DIAG-SIM1
+    if (static_cast<uint32_t>(ctx->pc) != ra) return; // DIAG-SIM1
+    const int32_t count = static_cast<int32_t>(simRd32(rdram, chain)); // DIAG-SIM1
+    if (count <= 0 || count > 64) return; // DIAG-SIM1
+    const float gain = simRdF(rdram, chain + 0x30u); // DIAG-SIM1
+    const float stretch = simRdF(rdram, chain + 0x34u); // DIAG-SIM1
+    const uint32_t links = simRd32(rdram, chain + 0x44u); // DIAG-SIM1
+    if (links == 0u) return; // DIAG-SIM1
+    std::lock_guard<std::mutex> lock(s_simMutex); // DIAG-SIM1
+    ++s_simChain; // DIAG-SIM1
+    if (s_simChainSeen.size() < 60 && s_simChainSeen.insert(chain).second) // DIAG-SIM1
+        ps2xSafeLog("[sim] chain=%08x count=%d stretch=%g gain=%g root=%d\n", chain, count, stretch, gain, static_cast<int32_t>(simRd32(rdram, chain + 0x50u))); // DIAG-SIM1
+    for (int i = 0; i < count; ++i) // DIAG-SIM1
+    { // DIAG-SIM1
+        const uint32_t link = links + static_cast<uint32_t>(i) * 0xA0u; // DIAG-SIM1
+        const int32_t parent = simRdS16(rdram, link + 0x04u); // DIAG-SIM1
+        const float angle = simRdF(rdram, link + 0x14u); // DIAG-SIM1
+        const float length = simRdF(rdram, link + 0x18u); // DIAG-SIM1
+        float w[4][4]; // DIAG-SIM1
+        simRdMat(rdram, link + 0x60u, w); // DIAG-SIM1
+        float pt[4] = {0.0f, 0.0f, 0.0f, 0.0f}; // DIAG-SIM1
+        float dist = 0.0f; // DIAG-SIM1
+        int reason = simMatBad(w); // DIAG-SIM1
+        if (reason == 0 && (!simFinite(angle) || !simFinite(length))) reason = 1; // DIAG-SIM1
+        if (parent >= 0 && parent < count) // DIAG-SIM1: parent taken as a link number
+        { // DIAG-SIM1
+            simRdVec4(rdram, links + static_cast<uint32_t>(parent) * 0xA0u + 0x90u, pt); // DIAG-SIM1
+            if (simFinite3(w[3]) && simFinite3(pt)) // DIAG-SIM1
+            { // DIAG-SIM1
+                dist = simDist3(w[3], pt); // DIAG-SIM1
+                if (reason == 0 && simFinite(length) && simFinite(stretch) && dist > length * (1.0f + stretch) * 1.5f + 1.0f) reason = 3; // DIAG-SIM1
+            } // DIAG-SIM1
+        } // DIAG-SIM1
+        if (reason == 0) continue; // DIAG-SIM1
+        ++s_simBadChain; // DIAG-SIM1
+        if (s_simChainLines >= 100) continue; // DIAG-SIM1
+        ++s_simChainLines; // DIAG-SIM1
+        ps2xSafeLog("[sim] chain BAD chain=%08x link=%d reason=%d index=%d parent=%d obstacle=%d weight=%g low=%g high=%g angle=%g length=%g stretch=%g dist=%g dt=%g trans=%g,%g,%g ptrans=%g,%g,%g row0=%g,%g,%g row1=%g,%g,%g row2=%g,%g,%g\n", // DIAG-SIM1
+                    chain, i, reason, simRdS16(rdram, link + 0x02u), parent, simRdS16(rdram, link + 0x06u), // DIAG-SIM1
+                    simRdF(rdram, link + 0x08u), simRdF(rdram, link + 0x0Cu), simRdF(rdram, link + 0x10u), // DIAG-SIM1
+                    angle, length, stretch, dist, simRdF(rdram, 0x635488u), w[3][0], w[3][1], w[3][2], pt[0], pt[1], pt[2], // DIAG-SIM1
+                    w[0][0], w[0][1], w[0][2], w[1][0], w[1][1], w[1][2], w[2][0], w[2][1], w[2][2]); // DIAG-SIM1
+    } // DIAG-SIM1
+} // DIAG-SIM1
 } // namespace
 
 bool ps2xFreeCamEnabled()
@@ -322,6 +795,43 @@ void ps2xFreeCamInstall(PS2Runtime &runtime)
             if (s_lselOrig) runtime.registerFunction(0x2B8D34u, &lselHook); // FIX-UI12
         } // FIX-UI12
     } // FIX-UI12
+    { // DIAG-OCC1
+        const char *eTest = std::getenv("PS2X_OCC_TEST"); // DIAG-OCC1
+        const char *eLog = std::getenv("PS2X_OCC_LOG"); // DIAG-OCC1
+        s_occTest = eTest && eTest[0] == '1'; // DIAG-OCC1
+        if (s_occTest || (eLog && eLog[0] == '1')) // DIAG-OCC1
+        { // DIAG-OCC1
+            s_occClearFn = runtime.lookupFunction(0x26C180u); // DIAG-OCC1
+            s_occBuildOrig = runtime.lookupFunction(0x26BF30u); // DIAG-OCC1
+            if (s_occBuildOrig) runtime.registerFunction(0x26BF30u, &occBuildHook); // DIAG-OCC1
+            s_occVisOrig = runtime.lookupFunction(0x26C4B0u); // DIAG-OCC1
+            if (s_occVisOrig) runtime.registerFunction(0x26C4B0u, &occVisHook); // DIAG-OCC1
+            ps2xSafeLog("[occ] install test=%d build=%d clear=%d vis=%d\n", s_occTest ? 1 : 0, // DIAG-OCC1
+                        s_occBuildOrig ? 1 : 0, s_occClearFn ? 1 : 0, s_occVisOrig ? 1 : 0); // DIAG-OCC1
+        } // DIAG-OCC1
+    } // DIAG-OCC1
+    { // DIAG-SIM1
+        const char *eSim = std::getenv("PS2X_SIM_LOG"); // DIAG-SIM1
+        if (eSim && eSim[0] == '1') // DIAG-SIM1
+        { // DIAG-SIM1
+            s_simPoseOrig = runtime.lookupFunction(0x23CE90u); // DIAG-SIM1
+            if (s_simPoseOrig) runtime.registerFunction(0x23CE90u, &simPoseHook); // DIAG-SIM1
+            s_simSpringOrig = runtime.lookupFunction(0x4FC7B4u); // DIAG-SIM1
+            if (s_simSpringOrig) runtime.registerFunction(0x4FC7B4u, &simSpringHook); // DIAG-SIM1
+            s_simChainOrig = runtime.lookupFunction(0x33B374u); // DIAG-SIM1
+            if (s_simChainOrig) runtime.registerFunction(0x33B374u, &simChainHook); // DIAG-SIM1
+            float m[4][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}, {0, 0, 0, 1}}; // DIAG-SIM1
+            const int t0 = simMatBad(m); // DIAG-SIM1
+            const uint32_t nanBits = 0x7FC00000u; // DIAG-SIM1
+            std::memcpy(&m[1][2], &nanBits, 4); // DIAG-SIM1
+            const int t1 = simMatBad(m); // DIAG-SIM1
+            m[1][2] = 0.0f; // DIAG-SIM1
+            m[0][0] = 100.0f; // DIAG-SIM1
+            const int t2 = simMatBad(m); // DIAG-SIM1
+            ps2xSafeLog("[sim] install pose=%d spring=%d chain=%d selftest=%s\n", s_simPoseOrig ? 1 : 0, // DIAG-SIM1
+                        s_simSpringOrig ? 1 : 0, s_simChainOrig ? 1 : 0, (t0 == 0 && t1 == 1 && t2 == 2) ? "ok" : "FAIL"); // DIAG-SIM1
+        } // DIAG-SIM1
+    } // DIAG-SIM1
     if (!ps2xFreeCamEnabled())
         return;
     s_rayOrig = runtime.lookupFunction(0x31D33Cu); // FEAT-KBM5o

@@ -8144,6 +8144,17 @@ extern "C" float ps2x_vu0_rsqrt(float fs, float ft) // PROBE-AN1 wrapper
     if (g_an1) [[unlikely]] ps2xAn1Q(2, fs, ft, q);
     return q;
 }
+static bool ps2xVu0Exp255(float f) // FIX-VUQ1
+{ // FIX-VUQ1
+    uint32_t b; // FIX-VUQ1
+    std::memcpy(&b, &f, sizeof(b)); // FIX-VUQ1
+    return (b & 0x7F800000u) == 0x7F800000u; // FIX-VUQ1
+} // FIX-VUQ1
+static bool ps2xVu0QWide() // FIX-VUQ1
+{ // FIX-VUQ1
+    static const bool s_on = []() { const char *e = std::getenv("PS2X_VU0_QWIDE"); return !(e && e[0] == '0'); }(); // FIX-VUQ1
+    return s_on; // FIX-VUQ1
+} // FIX-VUQ1
 static float ps2xVu0DivImpl(float fs, float ft)
 {
     if (!ps2xVu0HwQ())
@@ -8151,6 +8162,14 @@ static float ps2xVu0DivImpl(float fs, float ft)
     uint32_t sb, tb;
     std::memcpy(&sb, &fs, sizeof(sb));
     std::memcpy(&tb, &ft, sizeof(tb));
+    // FIX-VUQ1: must stay before the zero test: under /fp:fast a NaN pattern compares equal to 0.0f.
+    if (ps2xVu0QWide() && (ps2xVu0Exp255(fs) || ps2xVu0Exp255(ft))) // FIX-VUQ1
+    { // FIX-VUQ1
+        const double d = ps2_to_double(ft); // FIX-VUQ1
+        if (d == 0.0) // FIX-VUQ1
+            return ps2xVu0Max(sb ^ tb); // FIX-VUQ1
+        return ps2_from_double(ps2_to_double(fs) / d); // FIX-VUQ1
+    } // FIX-VUQ1
     if (ft == 0.0f)
         return ps2xVu0Max(sb ^ tb);
     const float q = fs / ft;
@@ -8160,6 +8179,8 @@ static float ps2xVu0SqrtImpl(float ft)
 {
     if (!ps2xVu0HwQ())
         return std::sqrt(std::max(0.0f, ft));
+    if (ps2xVu0QWide() && ps2xVu0Exp255(ft)) // FIX-VUQ1
+        return ps2_from_double(std::sqrt(std::fabs(ps2_to_double(ft)))); // FIX-VUQ1
     return std::sqrt(std::fabs(ft));
 }
 static float ps2xVu0RsqrtImpl(float fs, float ft)
@@ -8169,6 +8190,14 @@ static float ps2xVu0RsqrtImpl(float fs, float ft)
     uint32_t sb, tb;
     std::memcpy(&sb, &fs, sizeof(sb));
     std::memcpy(&tb, &ft, sizeof(tb));
+    // FIX-VUQ1: must stay before the zero test: under /fp:fast a NaN pattern compares equal to 0.0f.
+    if (ps2xVu0QWide() && (ps2xVu0Exp255(fs) || ps2xVu0Exp255(ft))) // FIX-VUQ1
+    { // FIX-VUQ1
+        const double d = ps2_to_double(ft); // FIX-VUQ1
+        if (d == 0.0) // FIX-VUQ1
+            return ps2xVu0Max(sb ^ tb); // FIX-VUQ1
+        return ps2_from_double(ps2_to_double(fs) / std::sqrt(std::fabs(d))); // FIX-VUQ1
+    } // FIX-VUQ1
     if (ft == 0.0f)
         return ps2xVu0Max(sb ^ tb);
     const float q = fs / std::sqrt(std::fabs(ft));
