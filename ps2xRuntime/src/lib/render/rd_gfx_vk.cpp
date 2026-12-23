@@ -3048,6 +3048,124 @@ static std::atomic<int> s_probeDrawLimit{0}; // PROBE-T63
 static std::atomic<bool> s_probeDumpReq{false}; // PROBE-T63
 static std::atomic<uint32_t> s_probeLast3dCount{0}; // PROBE-T63
 
+// DIAG-PSUN1 begin: 3x3 grid of 4x4 pixel blocks copied from a sampled texture, read back after the slot fence
+constexpr uint32_t kPsunSlots = 4u;                        // DIAG-PSUN1: upper bound on frames in flight
+constexpr uint32_t kPsunPerSlot = 8u;                      // DIAG-PSUN1
+constexpr VkDeviceSize kPsunBlockBytes = 4u * 4u * 4u;     // DIAG-PSUN1
+constexpr VkDeviceSize kPsunProbeBytes = 9u * kPsunBlockBytes; // DIAG-PSUN1
+struct PsunSlot // DIAG-PSUN1
+{
+    BufferCopy buf;
+    uint32_t count = 0;
+    uint64_t frame[kPsunPerSlot]{};
+    uint32_t kind[kPsunPerSlot]{};
+};
+struct PsunResult // DIAG-PSUN1
+{
+    uint64_t frame = 0;
+    uint32_t kind = 0;
+    uint8_t rgba[36]{};
+};
+static PsunSlot s_psunSlots[kPsunSlots];                   // DIAG-PSUN1
+static PsunResult s_psunResults[kPsunSlots * kPsunPerSlot]; // DIAG-PSUN1
+static uint32_t s_psunResultCount = 0u;                    // DIAG-PSUN1
+
+void psunCollect(uint32_t frameIdx) // DIAG-PSUN1: call only after this slot's fence has completed
+{
+    if (frameIdx >= kPsunSlots)
+        return;
+    PsunSlot &slot = s_psunSlots[frameIdx];
+    for (uint32_t i = 0; i < slot.count && s_psunResultCount < kPsunSlots * kPsunPerSlot; ++i)
+    {
+        PsunResult &r = s_psunResults[s_psunResultCount++];
+        r.frame = slot.frame[i];
+        r.kind = slot.kind[i];
+        const uint8_t *src = static_cast<const uint8_t *>(slot.buf.mapped) + i * kPsunProbeBytes;
+        for (uint32_t b = 0; b < 9u; ++b)
+        {
+            uint32_t sum[4] = {0u, 0u, 0u, 0u};
+            for (uint32_t px = 0; px < 16u; ++px)
+                for (uint32_t c = 0; c < 4u; ++c)
+                    sum[c] += src[b * kPsunBlockBytes + px * 4u + c];
+            for (uint32_t c = 0; c < 4u; ++c)
+                r.rgba[b * 4u + c] = static_cast<uint8_t>(sum[c] / 16u);
+        }
+    }
+    slot.count = 0u;
+}
+
+bool psunPop(uint64_t *frame, uint32_t *kind, uint8_t *rgba36) // DIAG-PSUN1
+{
+    if (s_psunResultCount == 0u)
+        return false;
+    const PsunResult &r = s_psunResults[--s_psunResultCount];
+    *frame = r.frame;
+    *kind = r.kind;
+    std::memcpy(rgba36, r.rgba, 36);
+    return true;
+}
+
+void psunProbeTex(uint32_t texId, uint32_t kind, uint64_t frame) // DIAG-PSUN1
+{
+    if (!s_vk.initialized || !s_vk.frameActive || s_vk.cmd == VK_NULL_HANDLE || texId == 0u || s_vk.curFrame >= kPsunSlots)
+        return;
+    PsunSlot &slot = s_psunSlots[s_vk.curFrame];
+    if (slot.count >= kPsunPerSlot)
+        return;
+    const GpuTexture *tex = s_vk.textures.find(texId);
+    if (!tex || tex->width < 8 || tex->height < 8)
+        return;
+    if (slot.buf.mapped == nullptr &&
+        (!createHostBuffer(kPsunProbeBytes * kPsunPerSlot, VK_BUFFER_USAGE_TRANSFER_DST_BIT, slot.buf) || slot.buf.mapped == nullptr))
+        return;
+
+    if (s_vk.inRenderPass)
+    {
+        vkCmdEndRendering(s_vk.cmd);
+        s_vk.inRenderPass = false;
+        invalidateCommandBufferState();
+    }
+
+    imageBarrier(s_vk.cmd, tex->image, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                 VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+                 VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
+                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+
+    VkBufferImageCopy regions[9]{};
+    for (uint32_t b = 0; b < 9u; ++b)
+    {
+        const int cx = static_cast<int>(tex->width * (1u + 2u * (b % 3u)) / 6);
+        const int cy = static_cast<int>(tex->height * (1u + 2u * (b / 3u)) / 6);
+        regions[b].bufferOffset = slot.count * kPsunProbeBytes + b * kPsunBlockBytes;
+        regions[b].imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        regions[b].imageOffset = {std::max(0, std::min(cx - 2, tex->width - 4)), std::max(0, std::min(cy - 2, tex->height - 4)), 0};
+        regions[b].imageExtent = {4u, 4u, 1u};
+    }
+    vkCmdCopyImageToBuffer(s_vk.cmd, tex->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, slot.buf.buffer, 9u, regions);
+
+    imageBarrier(s_vk.cmd, tex->image, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                 VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
+                 VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+                 VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+
+    VkMemoryBarrier2 hostBarrier{};
+    hostBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+    hostBarrier.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+    hostBarrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    hostBarrier.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+    hostBarrier.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+    VkDependencyInfo dep{};
+    dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+    dep.memoryBarrierCount = 1;
+    dep.pMemoryBarriers = &hostBarrier;
+    vkCmdPipelineBarrier2(s_vk.cmd, &dep);
+
+    slot.frame[slot.count] = frame;
+    slot.kind[slot.count] = kind;
+    ++slot.count;
+}
+// DIAG-PSUN1 end
+
 void beginFrame()
 {
     if (!s_vk.initialized)
@@ -3076,6 +3194,7 @@ void beginFrame()
 
     enhanceVerifyCollect(frameIdx); // PROBE-ENH1: this slot's fence has completed
     perfHudBeginFrame(frameIdx, cmd); // FEAT-PERFHUD
+    psunCollect(frameIdx); // DIAG-PSUN1: this slot's fence has completed (no-op unless probes were recorded)
 
     s_vk.cmd = cmd;
     s_vk.swapImage = swapImg;
@@ -5848,6 +5967,17 @@ void ps2xRdSunApplyAlpha() // FIX-SUN1
 {
     if (rdgfx_vk::active())
         rdgfx_vk::sunApplyAlpha(false);
+}
+
+void ps2xRdProbeTexSamples(uint32_t texId, uint32_t kind, uint64_t frame) // DIAG-PSUN1
+{
+    if (rdgfx_vk::active())
+        rdgfx_vk::psunProbeTex(texId, kind, frame);
+}
+
+bool ps2xRdProbeTexPop(uint64_t *frame, uint32_t *kind, uint8_t *rgba36) // DIAG-PSUN1
+{
+    return rdgfx_vk::psunPop(frame, kind, rgba36);
 }
 
 void ps2xRdSunApplyAlphaForce() // PROBE-SUN

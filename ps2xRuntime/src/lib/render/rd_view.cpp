@@ -72,6 +72,8 @@ bool drawCsBlur(const RdEnhanceFrame &frame); // FEAT-T222
 void ps2xEnhanceApply(const RdEnhanceFrame &frame) { (void)frame; }
 bool ps2xEnhanceFgImages(RdEnhanceFgImages &out) { out = RdEnhanceFgImages{}; return false; } // FEAT-FSR1
 bool ps2xRdSunLastDir(float outDir[3], float outCam[3]) { (void)outDir; (void)outCam; return false; } // FEAT-LIGHT1
+void ps2xRdProbeTexSamples(uint32_t, uint32_t, uint64_t) {} // DIAG-PSUN1
+bool ps2xRdProbeTexPop(uint64_t *, uint32_t *, uint8_t *) { return false; } // DIAG-PSUN1
 namespace rdgfx // FIX-T191
 {
 static inline bool drawHybridDof(const float *, const float *, const uint8_t *, uint32_t,
@@ -3588,8 +3590,194 @@ void ps2xRdOrderToggle() // FIX-T88
     ps2xSafeLog("[rdorder] %s\n", next ? "on" : "off");
 }
 
+// DIAG-PSUN1 begin: pause-background diagnostic (PS2X_PAUSE_DIAG=1)
+namespace // DIAG-PSUN1
+{
+bool rdPsunOn() // DIAG-PSUN1
+{
+    static const bool s_on = []() {
+        const char *e = std::getenv("PS2X_PAUSE_DIAG");
+        const bool on = e && e[0] == '1';
+        if (on)
+            ps2xSafeLog("[psun] on\n");
+        return on;
+    }();
+    return s_on;
+}
+struct PsunRec // DIAG-PSUN1
+{
+    uint64_t frame = 0;
+    size_t n2dBatches = 0;
+    uint32_t d3dEnd = 0;
+    bool hasTint = false, hasBlur = false, pause = false, sunStep2 = false, sunApplied = false;
+    int calls = 0;
+    int tagOk = -1; // -1 not called from the tag site, 0 copy failed, 1 ok
+    long long tagI2d = -1;
+    uint32_t tagD3d = 0;
+    int endOk = -1;
+    uint32_t endD3d = 0;
+    bool filled = false;
+    int wantW = 0, wantH = 0, sceneW = 0, sceneH = 0, vx = 0, vy = 0, vw = 0, vh = 0;
+    int nTargets = 0;       // DIAG-PSUN1
+    uint16_t targets[32]{}; // DIAG-PSUN1
+    int tintSrc = 0; // 0 tint not drawn through the fb-texture path, 1 scene copy, 2 s_prevTexId fallback
+    unsigned int tintTex = 0, sceneTex = 0, prevTex = 0;
+    bool has1 = false, has2 = false;
+    uint8_t k1[36]{}, k2[36]{};
+};
+constexpr int kPsunRing = 40, kPsunPause = 10, kPsunDelay = 6, kPsunMaxEntries = 20;
+struct PsunState // DIAG-PSUN1
+{
+    PsunRec ring[kPsunRing];
+    PsunRec snap[kPsunRing];
+    PsunRec pauseRecs[kPsunPause];
+    int ringCount = 0, ringHead = 0, snapCount = 0, pauseCount = 0, pausePrinted = 0, entries = 0, pauseFrames = 0;
+    bool active = false, snapPrinted = false, endPending = false, prevPause = false;
+    uint64_t frameCounter = 0, entryFrame = 0;
+    bool prevTint = false;              // DIAG-PSUN1
+    int tintPhases = 0, tintFrames = 0; // DIAG-PSUN1
+    std::chrono::steady_clock::time_point lastK2{};
+};
+PsunState g_psun; // DIAG-PSUN1
+
+void rdPsunSamples(char *buf, size_t cap, bool has, const uint8_t *s) // DIAG-PSUN1
+{
+    if (!has)
+    {
+        std::snprintf(buf, cap, "none");
+        return;
+    }
+    int lum[9];
+    int alpha = 0;
+    for (int i = 0; i < 9; ++i)
+    {
+        const uint8_t *p = s + i * 4;
+        lum[i] = (p[0] * 299 + p[1] * 587 + p[2] * 114) / 1000;
+        alpha += p[3];
+    }
+    std::snprintf(buf, cap, "%d,%d,%d,%d,%d,%d,%d,%d,%d a=%d",
+                  lum[0], lum[1], lum[2], lum[3], lum[4], lum[5], lum[6], lum[7], lum[8], alpha / 9);
+}
+
+void rdPsunPrintRec(const PsunRec &r, int pauseIdx) // DIAG-PSUN1: pauseIdx < 0 = ring line (kind 1), else pause line (kind 2)
+{
+    char s[96];
+    rdPsunSamples(s, sizeof(s), pauseIdx < 0 ? r.has1 : r.has2, pauseIdx < 0 ? r.k1 : r.k2);
+    char tg[32 * 4 + 2] = "-"; // hex list of copyTargets (fbp <= 0x1FF)
+    for (int i = 0, off = 0; i < r.nTargets && off < static_cast<int>(sizeof(tg)) - 1; ++i)
+        off += std::snprintf(tg + off, sizeof(tg) - static_cast<size_t>(off), i ? ",%x" : "%x", static_cast<unsigned int>(r.targets[i]));
+    ps2xSafeLog("[psun] %s%d f=%llu n2d=%zu d3d=%u tint=%d blur=%d pause=%d sun=%d/%d take=%d tag=%d(i2d=%lld d3d=%u) end=%d(d3d=%u) "
+                "targets=%s filled=%d want=%dx%d scene=%dx%d vp=%d,%d,%dx%d tintsrc=%d tintTex=%u sceneTex=%u prevTex=%u %s=%s\n",
+                pauseIdx < 0 ? "r" : "p", pauseIdx < 0 ? 0 : pauseIdx,
+                static_cast<unsigned long long>(r.frame), r.n2dBatches, r.d3dEnd, r.hasTint ? 1 : 0, r.hasBlur ? 1 : 0, r.pause ? 1 : 0,
+                r.sunStep2 ? 1 : 0, r.sunApplied ? 1 : 0, r.calls, r.tagOk, r.tagI2d, r.tagD3d, r.endOk, r.endD3d,
+                tg, r.filled ? 1 : 0, r.wantW, r.wantH, r.sceneW, r.sceneH, r.vx, r.vy, r.vw, r.vh,
+                r.tintSrc, r.tintTex, r.sceneTex, r.prevTex, pauseIdx < 0 ? "k1" : "k2", s);
+}
+
+void rdPsunFlush(uint64_t now, bool force) // DIAG-PSUN1
+{
+    PsunState &p = g_psun;
+    if (!p.active)
+        return;
+    if (!p.snapPrinted && (force || now >= p.entryFrame + kPsunDelay))
+    {
+        ps2xSafeLog("[psun] pause entry %d at f=%llu, %d frames follow\n", p.entries,
+                    static_cast<unsigned long long>(p.entryFrame), p.snapCount);
+        for (int i = 0; i < p.snapCount; ++i)
+            rdPsunPrintRec(p.snap[i], -1);
+        p.snapPrinted = true;
+    }
+    if (!p.snapPrinted)
+        return;
+    while (p.pausePrinted < p.pauseCount && (force || now >= p.pauseRecs[p.pausePrinted].frame + kPsunDelay))
+    {
+        rdPsunPrintRec(p.pauseRecs[p.pausePrinted], p.pausePrinted);
+        ++p.pausePrinted;
+    }
+    if (p.endPending && p.pausePrinted == p.pauseCount)
+    {
+        ps2xSafeLog("[psun] end\n");
+        p.active = false;
+        p.endPending = false;
+    }
+}
+
+void rdPsunApplySample(PsunRec &r, uint64_t frame, uint32_t kind, const uint8_t *rgba) // DIAG-PSUN1
+{
+    if (r.frame != frame)
+        return;
+    if (kind == 1u)
+    {
+        std::memcpy(r.k1, rgba, 36);
+        r.has1 = true;
+    }
+    else
+    {
+        std::memcpy(r.k2, rgba, 36);
+        r.has2 = true;
+    }
+}
+} // namespace // DIAG-PSUN1
+
+extern void ps2xRdProbeTexSamples(uint32_t texId, uint32_t kind, uint64_t frame); // DIAG-PSUN1
+extern bool ps2xRdProbeTexPop(uint64_t *frame, uint32_t *kind, uint8_t *rgba36); // DIAG-PSUN1
+
+static void rdPsunEndFrame(const PsunRec &rec) // DIAG-PSUN1
+{
+    PsunState &p = g_psun;
+    uint64_t sFrame = 0;
+    uint32_t sKind = 0;
+    uint8_t sRgba[36];
+    while (ps2xRdProbeTexPop(&sFrame, &sKind, sRgba))
+    {
+        for (int i = 0; i < kPsunRing; ++i)
+        {
+            rdPsunApplySample(p.ring[i], sFrame, sKind, sRgba);
+            rdPsunApplySample(p.snap[i], sFrame, sKind, sRgba);
+        }
+        for (int i = 0; i < kPsunPause; ++i)
+            rdPsunApplySample(p.pauseRecs[i], sFrame, sKind, sRgba);
+    }
+
+    p.ring[p.ringHead] = rec;
+    p.ringHead = (p.ringHead + 1) % kPsunRing;
+    if (p.ringCount < kPsunRing)
+        ++p.ringCount;
+
+    if (rec.pause && !p.prevPause)
+    {
+        if (p.active)
+            rdPsunFlush(rec.frame, true); // quick re-entry: print what is pending first
+        if (p.entries < kPsunMaxEntries)
+        {
+            ++p.entries;
+            p.snapCount = p.ringCount;
+            for (int i = 0; i < p.snapCount; ++i) // oldest first
+                p.snap[i] = p.ring[(p.ringHead + kPsunRing - p.snapCount + i) % kPsunRing];
+            p.entryFrame = rec.frame;
+            p.pauseCount = 0;
+            p.pausePrinted = 0;
+            p.snapPrinted = false;
+            p.endPending = false;
+            p.active = true;
+        }
+    }
+    if (p.active && rec.pause && !p.endPending && p.pauseCount < kPsunPause)
+        p.pauseRecs[p.pauseCount++] = rec;
+    if (p.active && !rec.pause && p.prevPause)
+        p.endPending = true;
+    p.prevPause = rec.pause;
+    rdPsunFlush(rec.frame, false);
+}
+// DIAG-PSUN1 end
+
 bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
 {
+    const bool psunOn = rdPsunOn(); // DIAG-PSUN1
+    PsunRec psunRec; // DIAG-PSUN1
+    if (psunOn) // DIAG-PSUN1
+        psunRec.frame = ++g_psun.frameCounter;
     bool texTicked = false; // FIX-MEM1
     struct RdTexTickGuard // FIX-MEM1
     { // FIX-MEM1
@@ -5545,9 +5733,14 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
     static const bool pauseBgOn = []() { const char *e = std::getenv("PS2X_PAUSE_BG"); return !e || !*e || e[0] != '0'; }(); // FIX-PA5
     bool pauseFrame = false; // FIX-PA5
     bool sceneSnapped = false; // FIX-PA5
+    bool psunDumpB = false;         // DIAG-PSUN1
+    uint32_t psunDumpLines = 0u;    // DIAG-PSUN1
     auto takeScene = [&]() { // FIX-PA5
         const int wantW = vw; // FIX-PA5
         const int wantH = static_cast<int>((static_cast<int64_t>(vh) * 512 + 224) / 448); // FIX-PA5
+        ++psunRec.calls; // DIAG-PSUN1
+        psunRec.wantW = wantW; psunRec.wantH = wantH; // DIAG-PSUN1
+        bool psunCopied = false; // DIAG-PSUN1
         rdgfx::BackbufferCopyState copyState{}; // FIX-PA5
         rdgfx::beginBackbufferCopy(copyState); // FIX-PA5
         const bool willResize = (s_sceneTexId == 0u || s_sceneW != wantW || s_sceneH != wantH); // FIX-PA5
@@ -5564,12 +5757,16 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                 g_rdc.invalidateTex(s_sceneTexId); // FIX-PA5
             s_sceneFilled = true; // FIX-PA5
             sceneSnapped = true; // FIX-PA5
+            psunCopied = true; // DIAG-PSUN1
         } // FIX-PA5
         else if (willResize && s_sceneTexId != 0u) // FIX-PA5
         { // FIX-PA5
             g_rdc.invalidateTex(s_sceneTexId); // FIX-PA5
         } // FIX-PA5
         rdgfx::endBackbufferCopy(copyState); // FIX-PA5
+        if (psunOn && psunCopied && g_psun.entries < kPsunMaxEntries) // DIAG-PSUN1
+            ps2xRdProbeTexSamples(s_sceneTexId, 1u, psunRec.frame);
+        return psunCopied; // DIAG-PSUN1
     }; // FIX-PA5
     uint64_t ztested2dThisFrame = 0; // FEAT-RD11
     uint64_t zclears2dThisFrame = 0; // FEAT-RD20
@@ -5994,6 +6191,33 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
         }
         auto log2dReason = [&](size_t idx, const Rd2DBatch &b, const char *fate) // PROBE-RD62 // PROBE-RD62B
         {
+            if (psunDumpB && psunDumpLines < 80u && ((b.prim >> 48) & 0xFFull) == 0ull) // DIAG-PSUN1
+            {
+                ++psunDumpLines;
+                float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
+                const size_t e2 = std::min<size_t>(static_cast<size_t>(b.first) + b.count, g_rdGpu.local2dScratch.size());
+                for (size_t k = b.first; k < e2; ++k)
+                {
+                    const float *pp = g_rdGpu.local2dScratch[k].pos;
+                    x0 = std::min(x0, pp[0]); x1 = std::max(x1, pp[0]);
+                    y0 = std::min(y0, pp[1]); y1 = std::max(y1, pp[1]);
+                }
+                if (x1 < x0 || y1 < y0)
+                    x0 = y0 = x1 = y1 = 0.0f;
+                unsigned int c0 = 0u, c1 = 0u, c2 = 0u, c3 = 0u;
+                if (b.first < g_rdGpu.local2dScratch.size())
+                {
+                    const RdVert &v = g_rdGpu.local2dScratch[b.first];
+                    c0 = v.rgba[0]; c1 = v.rgba[1]; c2 = v.rgba[2]; c3 = v.rgba[3];
+                }
+                ps2xSafeLog("[psun] b f=%llu i=%zu tme=%d abe=%d bbox=%.0f,%.0f-%.0f,%.0f frame=%llx tex0=%llx alpha=%llx test=%llx rgba=%u,%u,%u,%u n=%u after=%u 3d=%x..%x fate=%s\n",
+                            static_cast<unsigned long long>(psunRec.frame), idx,
+                            static_cast<int>((b.prim >> 4) & 1ull), static_cast<int>((b.prim >> 6) & 1ull), x0, y0, x1, y1,
+                            static_cast<unsigned long long>(b.frame), static_cast<unsigned long long>(b.tex0),
+                            static_cast<unsigned long long>(b.alpha), static_cast<unsigned long long>(b.test),
+                            c0, c1, c2, c3, static_cast<unsigned int>(b.count), static_cast<unsigned int>(b.afterSerial),
+                            drawn3dThisFrame ? min3dSerial : 0u, drawn3dThisFrame ? max3dSerial : 0u, fate);
+            }
             if (s_fadeLog && isFadeCandidate(b)) // PROBE-E5a
             {
                 if (std::strncmp(fate, "drawn", 5) != 0 && s_fadeLinesSec < 120u)
@@ -6438,12 +6662,17 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                 ++s_dofPerfRuns;
             }
         };
+        static const bool s_pauseSunFix = []() { const char *e = std::getenv("PS2X_PAUSE_SUN"); return !(e && e[0] == '0'); }(); // FIX-PSUN3
+        // FIX-PSUN3: ABE with (Cs - Cd) * 0 + Cd leaves colour unchanged (the sun's alpha writeback), so it is neither a copy nor a blur
+        auto isAlphaOnlyWriteback = [&](const Rd2DBatch &b) -> bool { // FIX-PSUN3
+            return s_pauseSunFix && ((b.prim >> 6) & 1ull) != 0ull && (b.alpha & 0x000000FF000000FFull) == 0x64ull;
+        };
         uint32_t copyTargets[32]; // FIX-PA5
         size_t copyTargetCount = 0; // FIX-PA5
         for (const auto &b : g_rdGpu.local2dBatches) // FIX-PA5
         { // FIX-PA5
             const bool tme = ((b.prim >> 4) & 1ull) != 0ull; // FIX-PA5
-            if (tme && ps2xRdIsFbFeedback(b.texSerial) && !isRdFbTexDisplayBatch(b)) // FIX-PA5
+            if (tme && ps2xRdIsFbFeedback(b.texSerial) && !isRdFbTexDisplayBatch(b) && !isAlphaOnlyWriteback(b)) // FIX-PA5 // FIX-PSUN3
             { // FIX-PA5
                 const uint32_t targetFbp = static_cast<uint32_t>(b.frame & 0x1FFull); // FIX-PA5
                 bool found = false; // FIX-PA5
@@ -6472,7 +6701,7 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
             const uint32_t tbp0 = static_cast<uint32_t>(b.tex0 & 0x3FFFull); // FIX-PA5
             const uint32_t psm = static_cast<uint32_t>((b.tex0 >> 20) & 0x3Full); // FIX-PA5
             const bool fromTarget = (tbp0 & 31u) == 0u && inCopyTargets(tbp0 >> 5); // FIX-PA5
-            return tme && psm == 0u && fromTarget && !inCopyTargets(static_cast<uint32_t>(b.frame & 0x1FFull)); // FIX-PA5
+            return tme && psm == 0u && fromTarget && !inCopyTargets(static_cast<uint32_t>(b.frame & 0x1FFull)) && !isAlphaOnlyWriteback(b); // FIX-PA5 // FIX-PSUN3
         }; // FIX-PA5
         bool hasPauseTint = false, hasPauseBlur = false; // FIX-PA5
         for (const auto &b : g_rdGpu.local2dBatches) // FIX-PA5
@@ -6481,6 +6710,42 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
             if (isPauseBlur(b)) hasPauseBlur = true; // FIX-PA5
         } // FIX-PA5
         pauseFrame = pauseBgOn && hasPauseTint && hasPauseBlur; // FIX-PA5
+        if (psunOn) // DIAG-PSUN1
+        {
+            psunRec.nTargets = static_cast<int>(copyTargetCount);
+            for (size_t ci = 0; ci < copyTargetCount; ++ci)
+                psunRec.targets[ci] = static_cast<uint16_t>(copyTargets[ci]);
+            if (hasPauseTint)
+            {
+                if (!g_psun.prevTint)
+                {
+                    ++g_psun.tintPhases;
+                    g_psun.tintFrames = 0;
+                }
+                ++g_psun.tintFrames;
+                psunDumpB = g_psun.tintPhases <= 6 && g_psun.tintFrames <= 2;
+            }
+            g_psun.prevTint = hasPauseTint;
+        }
+        if (psunOn) // DIAG-PSUN1
+        {
+            psunRec.hasTint = hasPauseTint;
+            psunRec.hasBlur = hasPauseBlur;
+            if (pauseFrame)
+            {
+                // kind 2: the copy the tint is about to use (neither texture is rewritten by this pause frame before the tint draw)
+                const auto psunNow = std::chrono::steady_clock::now();
+                if (!g_psun.prevPause)
+                    g_psun.pauseFrames = 0;
+                ++g_psun.pauseFrames;
+                if (g_psun.entries < kPsunMaxEntries &&
+                    (g_psun.pauseFrames <= 5 || psunNow - g_psun.lastK2 >= std::chrono::seconds(1)))
+                {
+                    g_psun.lastK2 = psunNow;
+                    ps2xRdProbeTexSamples((s_sceneFilled && s_sceneTexId != 0u) ? s_sceneTexId : s_prevTexId, 2u, psunRec.frame);
+                }
+            }
+        }
         static unsigned int s_rdBars2dVao = 0u; // FIX-T199d // FIX-T200d
         static unsigned int s_rdBars2dVbo = 0u; // FIX-T199d // FIX-T200d
         auto drawLetterboxRects = [&](float y0, float y1, float fbW, float fbH) { // FIX-T199d // FIX-T200d
@@ -6709,6 +6974,11 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                         pauseSceneSub = true; // FIX-PA5
                         palDrawnThisFrame = true; // FIX-PA5
                     } // FIX-PA5
+                    if (psunOn && pauseFrame && isPauseTint(b0)) // DIAG-PSUN1
+                    {
+                        psunRec.tintSrc = pauseSceneSub ? 1 : 2;
+                        psunRec.tintTex = texId;
+                    }
                     ++s_fbTexUsed;
                     palMode = 2; // FIX-RD82J
                     ++s_fbTexAlphaFix; // FIX-RD82J
@@ -6891,7 +7161,7 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                 ++s_abeDrawn2dSec;
             if (s_texFilter.active) // PROBE-E3d
                 ++s_texDrawn2dSec;
-            if (logReason && (rd2dReasonDump || s_fadeLog || s_fbLog)) // PROBE-RD62 // PROBE-E5a // PROBE-E5b
+            if (logReason && (rd2dReasonDump || s_fadeLog || s_fbLog || psunDumpB)) // PROBE-RD62 // PROBE-E5a // PROBE-E5b // DIAG-PSUN1
             {
                 const bool texUnres = (((b0.prim >> 4) & 1ull) != 0ull) && (texId == 0u);
                 log2dReason(idx, b0, texUnres ? "drawn-texUnresolved" : "drawn");
@@ -6937,6 +7207,8 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                 drawLetterboxBarsIfCopy(b0); // FIX-T199e
                 if (((b0.prim >> 57) & 1ull) != 0ull) // FIX-T199e: kept only for bar detection; skip drawing copy
                 {
+                    if (psunDumpB) // DIAG-PSUN1
+                        log2dReason(i2d, b0, "skip-barCopy");
                     ++i2d;
                     continue;
                 }
@@ -7023,6 +7295,7 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                         else
                             ps2xRdSunApplyAlpha();
                         sunApplied = true;
+                        psunRec.sunApplied = true; // DIAG-PSUN1
                         static uint32_t s_sunSeen = 0u, s_sunApplied = 0u;
                         static auto s_sunLast = std::chrono::steady_clock::now();
                         static bool s_sunHasLog = false;
@@ -7072,6 +7345,8 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                 {
                     if (dofKind0 == kDofComposite)
                         runHybridDofIfFirst();
+                    if (psunDumpB) // DIAG-PSUN1
+                        log2dReason(i2d, b0, "dof-native");
                     ++i2d;
                     continue;
                 }
@@ -7089,7 +7364,11 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                     continue; // FIX-PA5
                 } // FIX-PA5
                 if (pauseBgOn && !pauseFrame && !sceneSnapped && drawn3dThisFrame > 0u && ((b0.prim >> 48) & 0xFFull) != 0ull) // FIX-PA5
-                    takeScene(); // FIX-PA5
+                { // DIAG-PSUN1
+                    psunRec.tagI2d = static_cast<long long>(i2d);
+                    psunRec.tagD3d = drawn3dThisFrame;
+                    psunRec.tagOk = takeScene() ? 1 : 0; // FIX-PA5
+                }
                 const uint32_t ate = static_cast<uint32_t>(b0.test & 1ull);
                 const uint32_t atst = ate ? static_cast<uint32_t>((b0.test >> 1) & 7ull) : 1u;
                 const int afail = (ate && atst != 1u) ? static_cast<int>((b0.test >> 12) & 3ull) : 0; // FEAT-RD30
@@ -7184,6 +7463,7 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                              g_rdGpu.local2dScratch[b0.first].rgba[3] >= 128u)
                     {
                         sunStep2Valid = true;
+                        psunRec.sunStep2 = true; // DIAG-PSUN1
                         sunStep2Rect[0] = bx0; sunStep2Rect[1] = by0; sunStep2Rect[2] = bx1; sunStep2Rect[3] = by1;
                         ps2xRdSunSampleRect(bx0, by0, bx1, by1, sunFbW, sunFbH); // FIX-SUN2
                     }
@@ -9799,7 +10079,10 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                 rdgfx::endBackbufferCopy(copyState); // RDG1
             };
             if (pauseBgOn && !pauseFrame && !sceneSnapped && drawn3dThisFrame > 0u) // FIX-PA5
-                takeScene(); // FIX-PA5
+            { // DIAG-PSUN1
+                psunRec.endD3d = drawn3dThisFrame;
+                psunRec.endOk = takeScene() ? 1 : 0; // FIX-PA5
+            }
             if (!palDrawnThisFrame) // FIX-RD86
             {
                 copyToFbTarget(s_prevTexId, s_prevFbo, s_prevW, s_prevH, s_prevFilled, s_fbTexCopies); // FIX-RD85B
@@ -9813,6 +10096,19 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
         }
         if (drawProfOn) // PROBE-FG5
             g_fg5Prof.submitTicks += (fg5QpcNow() - fg5SubT0);
+    }
+
+    if (psunOn) // DIAG-PSUN1
+    {
+        psunRec.n2dBatches = g_rdGpu.local2dBatches.size();
+        psunRec.d3dEnd = drawn3dThisFrame;
+        psunRec.pause = pauseFrame;
+        psunRec.filled = s_sceneFilled;
+        psunRec.sceneW = s_sceneW; psunRec.sceneH = s_sceneH;
+        psunRec.vx = vx; psunRec.vy = vy; psunRec.vw = vw; psunRec.vh = vh;
+        psunRec.sceneTex = s_sceneTexId;
+        psunRec.prevTex = s_prevTexId;
+        rdPsunEndFrame(psunRec);
     }
 
     { // FIX-T201c // FIX-T201d: draw letterbox bars once per frame as the very last draw into the presented backbuffer
