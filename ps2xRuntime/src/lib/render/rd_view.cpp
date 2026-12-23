@@ -5100,6 +5100,25 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                             }
                         }
                     }
+                    static const bool s_ui16Slide = []{ const char *e = std::getenv("PS2X_UI_SLIDEOUT"); return !(e && e[0] == '0'); }(); // FIX-UI16
+                    if (s_ui16Slide && s_ui12Hook && uiTag == 17u && !ui8Lsel && !isSunItem && anchor == 0 && scaleToShader < 0.999f && bw > 1.0f) // FIX-UI16
+                    { // FIX-UI16: words parked just off the game picture would show in the wider window; push them
+                      // FIX-UI16: out further, continuously while they cross the old edge, so fully out stays fully out.
+                        const float outR = maxX - fbW; // FIX-UI16
+                        const float outL = -minX; // FIX-UI16
+                        const float push = 0.5f * fbW / scaleToShader - 0.5f * fbW + 2.0f; // FIX-UI16: game pixels, old edge to window edge
+                        if (outR > 0.0f && outL <= 0.0f) lselOffset = push * std::min(1.0f, outR / bw); // FIX-UI16
+                        else if (outL > 0.0f && outR <= 0.0f) lselOffset = -push * std::min(1.0f, outL / bw); // FIX-UI16
+                        if (lselOffset != 0.0f) // FIX-UI16
+                        {
+                            static int s_ui16Cnt = 0; // FIX-UI16
+                            if (s_ui16Cnt < 40) // FIX-UI16
+                            {
+                                ++s_ui16Cnt; // FIX-UI16
+                                ps2xSafeLog("[ui16] bb=%.0f,%.0f-%.0f,%.0f off=%.1f\n", minX, minY, maxX, maxY, lselOffset); // FIX-UI16
+                            } // FIX-UI16
+                        } // FIX-UI16
+                    } // FIX-UI16
                     const auto mapX = [&](float v) -> float {
                         if (anchor == 1) return m + v * scaleToShader;
                         if (anchor == 2) return fbW - m - (fbW - v) * scaleToShader;
@@ -5179,18 +5198,6 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                         const float n1 = std::max(n0, std::min(2047.0f, std::ceil(fbW - m) - 1.0f));
                         b.scissor = (b.scissor & ~(0x7FFull | (0x7FFull << 16))) |
                                     static_cast<uint64_t>(n0) | (static_cast<uint64_t>(n1) << 16);
-                    }
-                    static const bool s_ui10Clip43 = []{ const char *e = std::getenv("PS2X_UI_CLIP43"); return (e && e[0] == '1'); }(); // FIX-UI10 // FIX-UI11 default off
-                    if (s_ui10Clip43 && uiTag == 17u && !ui8Lsel && anchor == 0 && b.scissor != 0ull) // FIX-UI10: clamp to the 4:3 picture
-                    {
-                        const float c43 = 0.5f * fbW; // FIX-UI10
-                        const float q0 = std::max(0.0f, std::min(2047.0f, std::floor(c43 - c43 * scaleToShader))); // FIX-UI10
-                        const float q1 = std::max(0.0f, std::min(2047.0f, std::ceil(c43 + c43 * scaleToShader) - 1.0f)); // FIX-UI10
-                        const float e0 = static_cast<float>(b.scissor & 0x7FFull); // FIX-UI10
-                        const float e1 = static_cast<float>((b.scissor >> 16) & 0x7FFull); // FIX-UI10
-                        const float r0 = std::max(e0, q0), r1 = std::min(e1, q1); // FIX-UI10
-                        b.scissor = (b.scissor & ~(0x7FFull | (0x7FFull << 16))) |
-                                    static_cast<uint64_t>(r0) | (static_cast<uint64_t>(r1) << 16); // FIX-UI10
                     }
                     continue;
                 }
