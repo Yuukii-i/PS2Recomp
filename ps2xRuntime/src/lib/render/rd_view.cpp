@@ -5044,9 +5044,11 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                     int anchor = 0; // 0 centre (menus, text, everything else), 1 left, 2 right
                     if (!isSunItem) // FIX-SUN4: world-positioned sun/flare/mask keep centre scaling, never edge-anchored
                     {
+                        static const bool s_ui15CoinRow = []{ const char *e = std::getenv("PS2X_UI_COINROW"); return !(e && e[0] == '0'); }(); // FIX-UI15: coin counter ones digit (num3, from 1000 coins) sits ~66 px from centre; keep the top row together
+                        const float ui15Win = (s_ui15CoinRow && maxY < 0.3f * fbH) ? 0.15f : 0.1f; // FIX-UI15
                         if (q == 11u) anchor = 1;                     // health cookies
                         else if (q == 10u) anchor = 2;                // gadget ring
-                        else if (q == 5u && !(bw >= 0.8f * fbW) && !(dc >= -0.1f * fbW && dc <= 0.1f * fbW))
+                        else if (q == 5u && !(bw >= 0.8f * fbW) && !(dc >= -ui15Win * fbW && dc <= ui15Win * fbW)) // FIX-UI15
                             anchor = (cx < c) ? 1 : 2;                // mixed HUD layer
                         static const bool s_ui8Morph = []{ const char *e = std::getenv("PS2X_UI_MORPHCENTER"); return !(e && e[0] == '0'); }(); // FIX-UI8
                         static const bool s_ui8CarHud = []{ const char *e = std::getenv("PS2X_UI_CARHUD"); return !(e && e[0] == '0'); }(); // FIX-UI8
