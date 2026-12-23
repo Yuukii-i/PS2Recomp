@@ -5025,6 +5025,30 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                 }
                 static const bool s_uiLayout = []{ const char *e = std::getenv("PS2X_UI_LAYOUT"); return !(e && e[0] == '0'); }(); // FIX-UI5
                 const uint32_t uiTag = static_cast<uint32_t>((b.prim >> 48) & 0xFFull);
+                static const bool s_ui19Inset = []{ const char *e = std::getenv("PS2X_UI_EDGEINSET"); return !(e && e[0] == '0'); }(); // FIX-UI19: half-texel UV inset on UI sprites
+                if (s_ui19Inset && uiTag >= 1u && uiTag <= 35u && ((b.prim >> 4) & 1ull) != 0ull && // FIX-UI19
+                    b.count >= 3u && b.count <= 6u && !isSunItem && !ps2xRdIsFbFeedback(b.texSerial)) // FIX-UI19
+                { // FIX-UI19
+                    for (uint32_t axis = 0u; axis < 2u; ++axis) // FIX-UI19
+                    { // FIX-UI19
+                        const uint32_t tl = static_cast<uint32_t>((b.tex0 >> (axis == 0u ? 26 : 30)) & 0xFull); // FIX-UI19
+                        const float size = static_cast<float>(1u << std::min<uint32_t>(tl, 10u)); // FIX-UI19: same cap as the uv normalisation
+                        float lo = g_rdGpu.local2dScratch[b.first].uv[axis], hi = lo; // FIX-UI19
+                        for (uint32_t k = 1u; k < b.count; ++k) // FIX-UI19
+                        { // FIX-UI19
+                            lo = std::min(lo, g_rdGpu.local2dScratch[b.first + k].uv[axis]); // FIX-UI19
+                            hi = std::max(hi, g_rdGpu.local2dScratch[b.first + k].uv[axis]); // FIX-UI19
+                        } // FIX-UI19
+                        if ((hi - lo) * size <= 2.0f) // FIX-UI19: 2 texels or less, leave the axis alone
+                            continue; // FIX-UI19
+                        const float cLo = lo + 0.5f / size, cHi = hi - 0.5f / size; // FIX-UI19
+                        for (uint32_t k = 0u; k < b.count; ++k) // FIX-UI19
+                        { // FIX-UI19
+                            float &t = g_rdGpu.local2dScratch[b.first + k].uv[axis]; // FIX-UI19
+                            t = std::max(cLo, std::min(t, cHi)); // FIX-UI19
+                        } // FIX-UI19
+                    } // FIX-UI19
+                } // FIX-UI19
                 if (snowFrame && b.count % 6u == 0u && isFlakeBatch(b)) // FIX-SNOW1: any uiTag; before the full-screen test and the anchoring below
                 {
                     bool allFlakes = true;
@@ -5173,14 +5197,36 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                             t217R = maxX >= fbW - 1.5f && minX < fbW; // FIX-T217b
                         }
                     }
+                    static const bool s_ui18Live = []{ const char *e = std::getenv("PS2X_UI_LIVELINE"); return !(e && e[0] == '0'); }(); // FIX-UI18: results screen line under LIVE spans the window
+                    bool live18L = false, live18R = false, live18Glint = false; // FIX-UI18
+                    if (s_ui18Live && uiTag == 19u && anchor == 0 && !isSunItem && scaleToShader < 0.999f && b.count > 0u && // FIX-UI18
+                        std::fabs(bh - 40.0f) <= 2.0f && (std::fabs(minY - 24.0f) <= 2.0f || std::fabs(minY - 28.0f) <= 2.0f)) // FIX-UI18
+                    { // FIX-UI18
+                        const bool live18Add = (b.alpha & 0xFFull) == 0x58ull; // FIX-UI18
+                        live18L = !live18Add && minX <= 1.5f && std::fabs(maxX - 312.0f) <= 4.0f; // FIX-UI18
+                        live18R = !live18Add && maxX >= fbW - 2.5f && std::fabs(minX - 376.0f) <= 4.0f; // FIX-UI18
+                        live18Glint = live18Add && std::fabs(minY - 24.0f) <= 2.0f; // FIX-UI18
+                        if (live18L || live18R || live18Glint) // FIX-UI18
+                        { // FIX-UI18
+                            static int s_ui18Cnt = 0; // FIX-UI18
+                            if (s_ui18Cnt < 20) // FIX-UI18
+                            { // FIX-UI18
+                                ++s_ui18Cnt; // FIX-UI18
+                                ps2xSafeLog("[ui18] %s x=%.0f..%.0f y=%.0f..%.0f\n", live18L ? "L" : (live18R ? "R" : "glint"), minX, maxX, minY, maxY); // FIX-UI18
+                            } // FIX-UI18
+                        } // FIX-UI18
+                    } // FIX-UI18
                     for (uint32_t k = 0u; k < b.count; ++k)
                     {
                         float &vx2 = g_rdGpu.local2dScratch[b.first + k].pos[0];
+                        if (live18Glint) continue; // FIX-UI18: identity, the original width covers the whole window
                         if (t217L && std::fabs(vx2 - minX) < 0.01f) vx2 = 0.0f; // FIX-T217
                         else if (t217R && std::fabs(vx2 - maxX) < 0.01f) vx2 = fbW; // FIX-T217
+                        else if (live18L && std::fabs(vx2 - minX) < 0.01f) vx2 = 0.0f; // FIX-UI18
+                        else if (live18R && std::fabs(vx2 - maxX) < 0.01f) vx2 = fbW; // FIX-UI18
                         else vx2 = mapX(vx2 + lselOffset); // FIX-LSEL3
                     }
-                    if (t217L || t217R) // FIX-T217
+                    if (t217L || t217R || live18L || live18R || live18Glint) // FIX-T217 // FIX-UI18
                     {
                         if (b.scissor != 0ull) // FIX-T217: scissor spans whole frame so the stretched edge is not clipped
                         {
@@ -5996,7 +6042,14 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
             const unsigned int zte = static_cast<unsigned int>((b.test >> 16) & 1ull); // PROBE-RD62B
             const unsigned int ztst = static_cast<unsigned int>((b.test >> 17) & 3ull);
             const unsigned int zmsk = static_cast<unsigned int>((b.zbuf >> 32) & 1ull);
-            ps2xSafeLog("[rd2dr] i=%zu fbp=%x count=%u tex=%d abe=%d afterSerial=%u bbox=%d,%d-%d,%d tex0=%llx alpha=%llx frame=%llx test=%llx zbuf=%llx prim=%llx zte=%u ztst=%u zmsk=%u 3d=%x..%x fate=%s\n",
+            float u0 = 0.0f, v0 = 0.0f, u1 = 0.0f, v1 = 0.0f; // FIX-UI19
+            for (size_t k = b.first; k < e2; ++k) // FIX-UI19
+            { // FIX-UI19
+                const float *tp = g_rdGpu.local2dScratch[k].uv; // FIX-UI19
+                u0 = (k == b.first) ? tp[0] : std::min(u0, tp[0]); u1 = (k == b.first) ? tp[0] : std::max(u1, tp[0]); // FIX-UI19
+                v0 = (k == b.first) ? tp[1] : std::min(v0, tp[1]); v1 = (k == b.first) ? tp[1] : std::max(v1, tp[1]); // FIX-UI19
+            } // FIX-UI19
+            ps2xSafeLog("[rd2dr] i=%zu fbp=%x count=%u tex=%d abe=%d afterSerial=%u bbox=%d,%d-%d,%d tex0=%llx alpha=%llx frame=%llx test=%llx zbuf=%llx prim=%llx zte=%u ztst=%u zmsk=%u 3d=%x..%x uv=%.4f,%.4f-%.4f,%.4f clamp=%llx tex1=%llx fate=%s\n", // FIX-UI19
                         idx, static_cast<unsigned int>(b.frame & 0x1FFull), static_cast<unsigned int>(b.count),
                         static_cast<int>((b.prim >> 4) & 1ull), static_cast<int>((b.prim >> 6) & 1ull),
                         static_cast<unsigned int>(b.afterSerial), bx0, by0, bx1, by1,
@@ -6004,7 +6057,8 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                         static_cast<unsigned long long>(b.frame), static_cast<unsigned long long>(b.test),
                         static_cast<unsigned long long>(b.zbuf), static_cast<unsigned long long>(b.prim),
                         zte, ztst, zmsk,
-                        drawn3dThisFrame ? min3dSerial : 0u, drawn3dThisFrame ? max3dSerial : 0u, fate);
+                        drawn3dThisFrame ? min3dSerial : 0u, drawn3dThisFrame ? max3dSerial : 0u, // FIX-UI19
+                        u0, v0, u1, v1, static_cast<unsigned long long>(b.clamp), static_cast<unsigned long long>(b.tex1), fate); // FIX-UI19
         };
         bool barsHaveBand = false; // FIX-T199b
         float barsY0 = 0.0f, barsY1 = 0.0f;
