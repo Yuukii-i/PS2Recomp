@@ -4888,14 +4888,30 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
             bool ui9Any17 = false; // FIX-UI9
             static const bool s_ui9Latch = []{ const char *e = std::getenv("PS2X_UI_LSELLATCH"); return !(e && e[0] == '0'); }(); // FIX-UI9
             static const bool s_ui12Hook = []{ const char *e = std::getenv("PS2X_UI_LSELHOOK"); return !(e && e[0] == '0'); }(); // FIX-UI12
+            static const bool s_ui17Name = []{ const char *e = std::getenv("PS2X_UI_NAMELEFT"); return !(e && e[0] == '0'); }(); // FIX-UI17
+            bool ui17On = false; // FIX-UI17
+            float ui17X0 = 0.0f, ui17Y0 = 0.0f, ui17Y1 = 0.0f; // FIX-UI17
             for (const Rd2DBatch &pb : g_rdGpu.local2dBatches) // FIX-UI8 pre-pass on original positions
             {
                 const uint32_t pt = static_cast<uint32_t>((pb.prim >> 48) & 0xFFull); // FIX-UI8
-                if (pt != 17u && pt != 7u && pt != 12u) continue; // FIX-UI8
+                if (pt != 17u && pt != 7u && pt != 12u && !(s_ui17Name && pt == 9u)) continue; // FIX-UI8 // FIX-UI17
                 if (ps2xRdHasDisplayFbp() && !ps2xRdIsDisplayFbp(static_cast<uint32_t>(pb.frame & 0x1FFull))) continue; // FIX-UI8
                 if (pt == 17u) ui9Any17 = true; // FIX-UI9
                 float pnx, pxx, pny, pxy; // FIX-UI8
                 if (!batchBounds(pb, pnx, pxx, pny, pxy)) continue; // FIX-UI8
+                if (pt == 9u) // FIX-UI17: caught-monkey face icon (left side, middle height); tag 9 also draws the top counter
+                { // FIX-UI17
+                    const float iw = pxx - pnx, ih = pxy - pny, cyc = 0.5f * (pny + pxy); // FIX-UI17
+                    if (iw >= 24.0f && iw <= 80.0f && ih >= 24.0f && ih <= 80.0f && 0.5f * (pnx + pxx) < 0.2f * fbW && // FIX-UI17
+                        cyc > 0.35f * fbH && cyc < 0.75f * fbH) // FIX-UI17
+                    { // FIX-UI17
+                        ui17X0 = ui17On ? std::min(ui17X0, pnx) : pnx; // FIX-UI17
+                        ui17Y0 = ui17On ? std::min(ui17Y0, pny) : pny; // FIX-UI17
+                        ui17Y1 = ui17On ? std::max(ui17Y1, pxy) : pxy; // FIX-UI17
+                        ui17On = true; // FIX-UI17
+                    } // FIX-UI17
+                    continue; // FIX-UI17
+                } // FIX-UI17
                 if (pt == 17u && s_ui9Latch && (pb.prim & 0x10ull)) // FIX-UI9
                 {
                     const uint32_t ptbp = static_cast<uint32_t>(pb.tex0 & 0x3FFFull); // FIX-UI9
@@ -4907,6 +4923,19 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                 else if (pt == 7u) ui8Morph = true; // FIX-UI8
                 else if (pt == 12u) ui8Hud = true; // FIX-UI8
             }
+            { // FIX-UI17
+                static bool s_ui17Prev = false; // FIX-UI17
+                static int s_ui17Cnt = 0; // FIX-UI17
+                if (ui17On != s_ui17Prev) // FIX-UI17
+                { // FIX-UI17
+                    s_ui17Prev = ui17On; // FIX-UI17
+                    if (s_ui17Cnt < 40) // FIX-UI17
+                    { // FIX-UI17
+                        ++s_ui17Cnt; // FIX-UI17
+                        ps2xSafeLog("[ui17] name=%d icon=%.0f y=%.0f-%.0f\n", ui17On ? 1 : 0, ui17X0, ui17Y0, ui17Y1); // FIX-UI17
+                    } // FIX-UI17
+                } // FIX-UI17
+            } // FIX-UI17
             if (s_ui9Latch) // FIX-UI9 latch: on by raw detection, off after 30 frames without any tag-17 batch
             {
                 static bool s_ui9Lsel = false; // FIX-UI9
@@ -5055,6 +5084,12 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                         if (s_ui8Morph && ui8Morph && uiTag == 6u) anchor = 0; // FIX-UI8
                         if (s_ui8CarHud && ui8Hud && uiTag == 26u && !(bw >= 0.8f * fbW) && !(dc >= -0.1f * fbW && dc <= 0.1f * fbW)) // FIX-UI8
                             anchor = (cx < c) ? 1 : 2; // FIX-UI8
+                        if (s_ui17Name && ui17On && (uiTag == 9u || uiTag == 255u)) // FIX-UI17: caught-monkey name row stays with its icon on the left edge
+                        { // FIX-UI17
+                            const float cyc = 0.5f * (minY + maxY); // FIX-UI17
+                            if (cyc >= ui17Y0 - 4.0f && cyc <= ui17Y1 + 4.0f && minX >= ui17X0 - 4.0f && cx < 0.7f * fbW) // FIX-UI17
+                                anchor = 1; // FIX-UI17
+                        } // FIX-UI17
                     }
                     static const bool s_lselWide = []{ const char *e = std::getenv("PS2X_LSEL_WIDE"); return !(e && e[0] == '0'); }(); // FIX-LSEL1
                     float lselOffset = 0.0f; // FIX-LSEL3
