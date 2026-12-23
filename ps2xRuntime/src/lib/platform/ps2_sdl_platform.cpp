@@ -101,7 +101,8 @@ extern bool g_an1;           // PROBE-AN1b
 extern void ps2xAn1Poll(bool f9, bool f10); // PROBE-AN1b
 extern void ps2xAn1DumpAll();               // PROBE-AN1b
 extern bool ps2xCadenceActive();            // PROBE-T85
-extern void ps2xCadenceMark();              // PROBE-T85
+extern std::atomic<bool> g_rd2dDumpReq; // PROBE-UI7
+extern void ps2xCadenceMark();            // PROBE-T85
 extern double ps2xGetPacerHz();             // PROBE-T85
 extern void ps2xRdOrderToggle();            // FIX-T88
 
@@ -2044,6 +2045,7 @@ namespace // FIX-RDG4Q
                 if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat && ev.key.scancode == SDL_SCANCODE_F12) // PROBE-T85 (F9 used by PROBE-AN1b/FEAT-PA1)
                 {
                     ps2xCadenceMark();
+                    g_rd2dDumpReq.store(true); // PROBE-UI7
                 }
                 break;
             case SDL_EVENT_MOUSE_BUTTON_DOWN: // FEAT-FREECAM

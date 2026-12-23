@@ -3010,6 +3010,8 @@ static inline void rdDrawElems(uint32_t first, uint32_t count) // FIX-RD90
 }
 static const float g_rdZBias = []{ const char *e = std::getenv("PS2X_RD_ZBIAS"); return (e && *e) ? static_cast<float>(std::atof(e)) : 0.0f; }(); // PROBE-RD59
 
+std::atomic<bool> g_rd2dDumpReq{false}; // PROBE-UI7
+extern std::atomic<uint32_t> g_ps2xLselTick; // FIX-UI12
 static const bool g_rd2dReasonOn = []{ const char *e = std::getenv("PS2X_RD_2DREASON"); return e && e[0] == '1'; }(); // PROBE-RD62
 static const bool g_rd2dReasonBig = []{ const char *e = std::getenv("PS2X_RD_2DREASON_BIG"); return e && e[0] == '1'; }(); // PROBE-RD62B
 static const int g_rd2dMax = []{ const char *e = std::getenv("PS2X_RD_2DMAX"); return (e && *e) ? std::atoi(e) : 0; }(); // PROBE-RD83
@@ -4882,6 +4884,59 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                 s_snowLogged = true;
                 ps2xSafeLog("[snow] tag=%u quads=%u\n", flakeTag, flakeCount);
             }
+            bool ui8Lsel = false, ui8Morph = false, ui8Hud = false; // FIX-UI8
+            bool ui9Any17 = false; // FIX-UI9
+            static const bool s_ui9Latch = []{ const char *e = std::getenv("PS2X_UI_LSELLATCH"); return !(e && e[0] == '0'); }(); // FIX-UI9
+            static const bool s_ui12Hook = []{ const char *e = std::getenv("PS2X_UI_LSELHOOK"); return !(e && e[0] == '0'); }(); // FIX-UI12
+            for (const Rd2DBatch &pb : g_rdGpu.local2dBatches) // FIX-UI8 pre-pass on original positions
+            {
+                const uint32_t pt = static_cast<uint32_t>((pb.prim >> 48) & 0xFFull); // FIX-UI8
+                if (pt != 17u && pt != 7u && pt != 12u) continue; // FIX-UI8
+                if (ps2xRdHasDisplayFbp() && !ps2xRdIsDisplayFbp(static_cast<uint32_t>(pb.frame & 0x1FFull))) continue; // FIX-UI8
+                if (pt == 17u) ui9Any17 = true; // FIX-UI9
+                float pnx, pxx, pny, pxy; // FIX-UI8
+                if (!batchBounds(pb, pnx, pxx, pny, pxy)) continue; // FIX-UI8
+                if (pt == 17u && s_ui9Latch && (pb.prim & 0x10ull)) // FIX-UI9
+                {
+                    const uint32_t ptbp = static_cast<uint32_t>(pb.tex0 & 0x3FFFull); // FIX-UI9
+                    if (ptbp == 0x2e00u || ptbp == 0x2d20u || ptbp == 0x2d60u || ptbp == 0x2dc0u) ui8Lsel = true; // FIX-UI9
+                    static const bool s_ui10Tbp = []{ const char *e = std::getenv("PS2X_UI_LSELTBP"); return !(e && e[0] == '0'); }(); // FIX-UI10
+                    if (s_ui10Tbp && ptbp >= 0x2a00u && ptbp <= 0x2e7fu) ui8Lsel = true; // FIX-UI10
+                }
+                if (pt == 17u && pny >= 370.0f && (pnx <= 10.0f || pxx >= 500.0f)) ui8Lsel = true; // FIX-UI8
+                else if (pt == 7u) ui8Morph = true; // FIX-UI8
+                else if (pt == 12u) ui8Hud = true; // FIX-UI8
+            }
+            if (s_ui9Latch) // FIX-UI9 latch: on by raw detection, off after 30 frames without any tag-17 batch
+            {
+                static bool s_ui9Lsel = false; // FIX-UI9
+                static int s_ui9Idle = 0; // FIX-UI9
+                static const bool s_ui10Dump = []{ const char *e = std::getenv("PS2X_UI_AUTODUMP"); return !(e && e[0] == '0'); }(); // FIX-UI10
+                static int s_ui10Cnt = 0; // FIX-UI10
+                if (s_ui10Dump && ui9Any17 && s_ui9Idle >= 30) { s_ui10Cnt = 3; ps2xSafeLog("[ui10] autodump tag17 start\n"); } // FIX-UI10
+                if (s_ui10Dump && s_ui10Cnt > 0) { g_rd2dDumpReq.store(true); --s_ui10Cnt; } // FIX-UI10
+                if (ui9Any17) s_ui9Idle = 0; else if (s_ui9Idle < 1000000) ++s_ui9Idle; // FIX-UI9
+                if (ui8Lsel) s_ui9Lsel = true; // FIX-UI9
+                else if (s_ui9Idle >= 30) s_ui9Lsel = false; // FIX-UI9
+                ui8Lsel = s_ui9Lsel; // FIX-UI9
+            }
+            if (s_ui12Hook) // FIX-UI12
+            { // FIX-UI12
+                static uint32_t s_ui12Last = 0; // FIX-UI12
+                static int s_ui12Hold = 0; // FIX-UI12
+                const uint32_t t12 = g_ps2xLselTick.load(std::memory_order_relaxed); // FIX-UI12
+                if (t12 != s_ui12Last) { s_ui12Last = t12; s_ui12Hold = 6; } // FIX-UI12
+                else if (s_ui12Hold > 0) --s_ui12Hold; // FIX-UI12
+                ui8Lsel = (s_ui12Hold > 0); // FIX-UI12
+            } // FIX-UI12
+            {
+                static bool s_p8L = false, s_p8M = false, s_p8H = false; // FIX-UI8
+                if (ui8Lsel != s_p8L || ui8Morph != s_p8M || ui8Hud != s_p8H) // FIX-UI8
+                {
+                    s_p8L = ui8Lsel; s_p8M = ui8Morph; s_p8H = ui8Hud; // FIX-UI8
+                    ps2xSafeLog("[ui8] lsel=%d morph=%d hud=%d\n", ui8Lsel ? 1 : 0, ui8Morph ? 1 : 0, ui8Hud ? 1 : 0); // FIX-UI8
+                }
+            }
             bool layoutSunStep1 = false, layoutSunStep2 = false; // FIX-SUN4
             float layoutSunRect[4]{}; // FIX-SUN4
             for (Rd2DBatch &b : g_rdGpu.local2dBatches)
@@ -4993,11 +5048,21 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                         else if (q == 10u) anchor = 2;                // gadget ring
                         else if (q == 5u && !(bw >= 0.8f * fbW) && !(dc >= -0.1f * fbW && dc <= 0.1f * fbW))
                             anchor = (cx < c) ? 1 : 2;                // mixed HUD layer
+                        static const bool s_ui8Morph = []{ const char *e = std::getenv("PS2X_UI_MORPHCENTER"); return !(e && e[0] == '0'); }(); // FIX-UI8
+                        static const bool s_ui8CarHud = []{ const char *e = std::getenv("PS2X_UI_CARHUD"); return !(e && e[0] == '0'); }(); // FIX-UI8
+                        if (s_ui8Morph && ui8Morph && uiTag == 6u) anchor = 0; // FIX-UI8
+                        if (s_ui8CarHud && ui8Hud && uiTag == 26u && !(bw >= 0.8f * fbW) && !(dc >= -0.1f * fbW && dc <= 0.1f * fbW)) // FIX-UI8
+                            anchor = (cx < c) ? 1 : 2; // FIX-UI8
                     }
                     static const bool s_lselWide = []{ const char *e = std::getenv("PS2X_LSEL_WIDE"); return !(e && e[0] == '0'); }(); // FIX-LSEL1
                     float lselOffset = 0.0f; // FIX-LSEL3
                     bool isLselBand = false; // FIX-LSEL3
-                    if (s_lselWide && uiTag == 17u && !isSunItem) // FIX-LSEL3 // FIX-SUN4
+                    static const bool s_ui14Sun = []{ const char *e = std::getenv("PS2X_UI_LSELSUN"); return !(e && e[0] == '0'); }(); // FIX-UI14
+                    static const bool s_ui13Size = []{ const char *e = std::getenv("PS2X_UI_LSELSIZE"); return !(e && e[0] == '0'); }(); // FIX-UI13
+                    static const bool s_ui9BarTbp = []{ const char *e = std::getenv("PS2X_UI_BARTBP"); return !(e && e[0] == '0'); }(); // FIX-UI9
+                    static const bool s_ui8LselScope = []{ const char *e = std::getenv("PS2X_UI_LSELSCOPE"); return (e && e[0] == '1'); }(); // FIX-UI8 // FIX-UI11 default off
+                    static const bool s_ui8ArrowY = []{ const char *e = std::getenv("PS2X_UI_ARROWY"); return !(e && e[0] == '0'); }(); // FIX-UI8
+                    if (s_lselWide && uiTag == 17u && !isSunItem && (s_ui12Hook ? ui8Lsel : (!s_ui8LselScope || ui8Lsel))) // FIX-LSEL3 // FIX-SUN4 // FIX-UI8 // FIX-UI12
                     {
                         const float areaPx = std::min(w, h * 16.0f / 9.0f);
                         const float halfFb = 0.5f * fbW * areaPx / w;
@@ -5005,12 +5070,13 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                         const float dS = std::max(0.0f, 0.5f * fbW / scaleToShader - 0.5f * fbW);
                         const bool textured = ((b.prim >> 4) & 1) != 0; // FIX-LSEL4
                         const uint32_t tbp = static_cast<uint32_t>(b.tex0 & 0x3FFFull); // FIX-LSEL4
-                        if ((textured && tbp == 0x3ec0u && minY < 200.0f) || (cx > 330.0f && minY < 150.0f && maxY < 210.0f)) // a) "Level Complete" band // FIX-LSEL4
+                        const bool ui13 = s_ui12Hook && s_ui13Size; // FIX-UI13
+                        if ((ui13 && s_ui14Sun) ? (cx > 330.0f && minY < 150.0f) : ((textured && tbp == 0x3ec0u && minY < 200.0f) || (cx > 330.0f && minY < 150.0f && maxY < 210.0f))) // a) "Level Complete" band // FIX-LSEL4 // FIX-UI14
                         {
                             lselOffset = dS;
                             isLselBand = true;
                         }
-                        else if (minY >= 372.0f) // b) bottom bars
+                        else if (minY >= 372.0f && (ui13 || !s_ui9BarTbp || (textured && (tbp == 0x2d20u || tbp == 0x2d60u || tbp == 0x2dc0u)))) // b) bottom bars // FIX-UI9
                         {
                             lselOffset = (cx < 200.0f) ? -d : d;
                         }
@@ -5018,9 +5084,18 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                         {
                             lselOffset = (cx < 256.0f) ? -d : d;
                         }
-                        else if (textured && tbp == 0x2e00u && minY >= 255.0f && minY <= 300.0f) // d) arrows // FIX-LSEL4
+                        else if (textured && (ui13 ? (bw >= 17.0f && bw <= 27.0f && bh >= 29.0f && bh <= 40.0f) : (tbp == 0x2e00u)) && minY >= (s_ui8ArrowY ? 230.0f : 255.0f) && minY <= (s_ui8ArrowY ? 340.0f : 300.0f)) // d) arrows // FIX-LSEL4 // FIX-UI8
                         {
                             lselOffset = (cx < 256.0f) ? -d : d;
+                        }
+                        if (ui13 && !isLselBand && cx > 280.0f && minY < 160.0f) // PROBE-UI14 // FIX-UI14
+                        {
+                            static int s_ui14Cnt = 0; // PROBE-UI14 // FIX-UI14
+                            if (s_ui14Cnt < 60) // PROBE-UI14 // FIX-UI14
+                            {
+                                ++s_ui14Cnt; // PROBE-UI14 // FIX-UI14
+                                ps2xSafeLog("[ui14] miss tbp=%x bb=%.0f,%.0f-%.0f,%.0f tex=%d off=%.1f\n", tbp, minX, minY, maxX, maxY, textured ? 1 : 0, lselOffset); // PROBE-UI14 // FIX-UI14
+                            }
                         }
                     }
                     const auto mapX = [&](float v) -> float {
@@ -5102,6 +5177,18 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                         const float n1 = std::max(n0, std::min(2047.0f, std::ceil(fbW - m) - 1.0f));
                         b.scissor = (b.scissor & ~(0x7FFull | (0x7FFull << 16))) |
                                     static_cast<uint64_t>(n0) | (static_cast<uint64_t>(n1) << 16);
+                    }
+                    static const bool s_ui10Clip43 = []{ const char *e = std::getenv("PS2X_UI_CLIP43"); return (e && e[0] == '1'); }(); // FIX-UI10 // FIX-UI11 default off
+                    if (s_ui10Clip43 && uiTag == 17u && !ui8Lsel && anchor == 0 && b.scissor != 0ull) // FIX-UI10: clamp to the 4:3 picture
+                    {
+                        const float c43 = 0.5f * fbW; // FIX-UI10
+                        const float q0 = std::max(0.0f, std::min(2047.0f, std::floor(c43 - c43 * scaleToShader))); // FIX-UI10
+                        const float q1 = std::max(0.0f, std::min(2047.0f, std::ceil(c43 + c43 * scaleToShader) - 1.0f)); // FIX-UI10
+                        const float e0 = static_cast<float>(b.scissor & 0x7FFull); // FIX-UI10
+                        const float e1 = static_cast<float>((b.scissor >> 16) & 0x7FFull); // FIX-UI10
+                        const float r0 = std::max(e0, q0), r1 = std::min(e1, q1); // FIX-UI10
+                        b.scissor = (b.scissor & ~(0x7FFull | (0x7FFull << 16))) |
+                                    static_cast<uint64_t>(r0) | (static_cast<uint64_t>(r1) << 16); // FIX-UI10
                     }
                     continue;
                 }
@@ -5749,6 +5836,7 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
         }
         size_t i2d = startIdx; // FEAT-RD8 // FIX-RD88B
         bool rd2dReasonDump = false; // PROBE-RD62
+        bool rd2dHotkey = false; // PROBE-UI7
         int rd2dReasonPrinted = 0;
         uint32_t min3dSerial = 0xFFFFFFFFu, max3dSerial = 0u;
         std::vector<size_t> deferred2d; // FIX-RD63
@@ -5806,6 +5894,13 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                     rd2dReasonDump = true;
                 }
             }
+            if (g_rd2dDumpReq.exchange(false)) // PROBE-UI7
+            {
+                static int s_hotkeyN = 0; // PROBE-UI7
+                rd2dReasonDump = true; // PROBE-UI7
+                rd2dHotkey = true; // PROBE-UI7
+                ps2xSafeLog("[rd2dr] hotkey dump n=%d fb=%.0fx%.0f\n", ++s_hotkeyN, fbSize[0], fbSize[1]); // PROBE-UI7
+            }
         }
         auto log2dReason = [&](size_t idx, const Rd2DBatch &b, const char *fate) // PROBE-RD62 // PROBE-RD62B
         {
@@ -5825,7 +5920,7 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                     ps2xSafeLog("[fbq-fate] i=%zu fate=%s\n", idx, fate);
                 }
             }
-            const int cap = g_rd2dReasonBig ? 400 : 60; // PROBE-RD62B
+            const int cap = rd2dHotkey ? 600 : (g_rd2dReasonBig ? 400 : 60); // PROBE-RD62B // PROBE-UI7
             if (!rd2dReasonDump || rd2dReasonPrinted >= cap)
                 return;
             float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
@@ -5846,7 +5941,7 @@ bool ps2xRdDraw(float x, float y, float w, float h) // FEAT-RD1
                 const float bboxArea = (x1 >= x0 && y1 >= y0) ? (cx1 - cx0) * (cy1 - cy0) : 0.0f;
                 const bool bigBox = (screenArea > 0.0f) && (bboxArea >= 0.15f * screenArea);
                 const bool boringFate = (std::strcmp(fate, "deferred-late") == 0 || std::strcmp(fate, "merged") == 0);
-                if (!bigBox && boringFate)
+                if (!bigBox && boringFate && !rd2dHotkey) // PROBE-UI7
                     return;
             }
             ++rd2dReasonPrinted;
