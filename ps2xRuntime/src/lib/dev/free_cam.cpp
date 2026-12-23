@@ -221,6 +221,13 @@ extern KbmRayReq g_kbmRayReq; // FEAT-KBM5m
 extern KbmRayRes g_kbmRayRes; // FEAT-KBM5m
 static PS2Runtime::RecompiledFunction s_rayOrig = nullptr; // FEAT-KBM5m
 static PS2Runtime::RecompiledFunction s_camUpdOrig = nullptr; // FEAT-KBM5o
+std::atomic<uint32_t> g_ps2xLselTick{0}; // FIX-UI12
+static PS2Runtime::RecompiledFunction s_lselOrig = nullptr; // FIX-UI12
+static void lselHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime) // FIX-UI12
+{ // FIX-UI12
+    g_ps2xLselTick.fetch_add(1, std::memory_order_relaxed); // FIX-UI12
+    if (s_lselOrig) s_lselOrig(rdram, ctx, runtime); // FIX-UI12
+} // FIX-UI12
 
 static uint32_t s_kbmLastSteps = 0; // FEAT-KBM5r
 static bool kbmRunGuestToReturn(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t target, uint32_t fallthrough) // FEAT-KBM5r
@@ -307,6 +314,14 @@ static void camUpdHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime) /
 
 void ps2xFreeCamInstall(PS2Runtime &runtime)
 {
+    { // FIX-UI12
+        const char *e12 = std::getenv("PS2X_UI_LSELHOOK"); // FIX-UI12
+        if (!(e12 && e12[0] == '0')) // FIX-UI12
+        { // FIX-UI12
+            s_lselOrig = runtime.lookupFunction(0x2B8D34u); // FIX-UI12
+            if (s_lselOrig) runtime.registerFunction(0x2B8D34u, &lselHook); // FIX-UI12
+        } // FIX-UI12
+    } // FIX-UI12
     if (!ps2xFreeCamEnabled())
         return;
     s_rayOrig = runtime.lookupFunction(0x31D33Cu); // FEAT-KBM5o
