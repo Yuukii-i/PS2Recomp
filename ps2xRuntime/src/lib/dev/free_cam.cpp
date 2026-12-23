@@ -12,6 +12,16 @@
 #include <cstdio> // FEAT-KBM5m
 #include <cstring>
 #include <mutex>
+#include <thread> // DIAG-OCC1
+#ifdef _WIN32 // DIAG-OCC1
+#ifndef NOMINMAX // DIAG-OCC1
+#define NOMINMAX // DIAG-OCC1
+#endif // DIAG-OCC1
+#ifndef WIN32_LEAN_AND_MEAN // DIAG-OCC1
+#define WIN32_LEAN_AND_MEAN // DIAG-OCC1
+#endif // DIAG-OCC1
+#include <windows.h> // DIAG-OCC1
+#endif // DIAG-OCC1
 
 extern void ps2xSafeLog(const char *fmt, ...);
 extern bool ps2xKbmViewOverride(uint8_t *, float *, float *); // FEAT-KBM3
@@ -199,6 +209,121 @@ void camHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     if (s_camOrig)
         s_camOrig(rdram, ctx, runtime);
 }
+
+// DIAG-OCC1: occluder / visibility diagnostic (PS2X_OCC_TEST, PS2X_OCC_LOG)
+PS2Runtime::RecompiledFunction s_occBuildOrig = nullptr; // DIAG-OCC1
+PS2Runtime::RecompiledFunction s_occClearFn = nullptr; // DIAG-OCC1
+PS2Runtime::RecompiledFunction s_occVisOrig = nullptr; // DIAG-OCC1
+bool s_occTest = false; // DIAG-OCC1
+std::atomic<uint32_t> s_occBuilt{0}, s_occTests{0}, s_occPass{0}; // DIAG-OCC1
+std::mutex s_occMutex; // DIAG-OCC1: guards the phase clock and the logged-mesh table
+
+void occBeep(int count) // DIAG-OCC1
+{ // DIAG-OCC1
+#ifdef _WIN32 // DIAG-OCC1
+    std::thread([count]() { // DIAG-OCC1
+        for (int i = 0; i < count; ++i) // DIAG-OCC1
+        { // DIAG-OCC1
+            ::Beep(1000, 90); // DIAG-OCC1
+            std::this_thread::sleep_for(std::chrono::milliseconds(90)); // DIAG-OCC1
+        } // DIAG-OCC1
+    }).detach(); // DIAG-OCC1
+#else // DIAG-OCC1
+    (void)count; // DIAG-OCC1
+#endif // DIAG-OCC1
+} // DIAG-OCC1
+
+int occTick() // DIAG-OCC1: ends an interval every 4 s and returns the current phase
+{ // DIAG-OCC1
+    std::lock_guard<std::mutex> lock(s_occMutex); // DIAG-OCC1
+    static int s_phase = 0; // DIAG-OCC1
+    static unsigned s_lines = 0; // DIAG-OCC1
+    static auto s_start = std::chrono::steady_clock::now(); // DIAG-OCC1
+    const auto now = std::chrono::steady_clock::now(); // DIAG-OCC1
+    if (now - s_start >= std::chrono::seconds(4)) // DIAG-OCC1
+    { // DIAG-OCC1
+        s_start = now; // DIAG-OCC1
+        const uint32_t built = s_occBuilt.exchange(0); // DIAG-OCC1
+        const uint32_t tests = s_occTests.exchange(0); // DIAG-OCC1
+        const uint32_t pass = s_occPass.exchange(0); // DIAG-OCC1
+        if (s_lines < 300) // DIAG-OCC1
+        { // DIAG-OCC1
+            ++s_lines; // DIAG-OCC1
+            ps2xSafeLog("[occ] phase=%d built=%u tests=%u pass=%u\n", s_phase, built, tests, pass); // DIAG-OCC1
+        } // DIAG-OCC1
+        if (s_occTest) // DIAG-OCC1
+        { // DIAG-OCC1
+            s_phase = (s_phase + 1) % 3; // DIAG-OCC1
+            occBeep(s_phase + 1); // DIAG-OCC1
+        } // DIAG-OCC1
+    } // DIAG-OCC1
+    return s_phase; // DIAG-OCC1
+} // DIAG-OCC1
+
+void occLogMesh(const uint8_t *rdram, uint32_t mesh, const float cam[3]) // DIAG-OCC1
+{ // DIAG-OCC1
+    const uint32_t m = mesh & 0x1FFFFFFu; // DIAG-OCC1
+    if (m + 0x70u > PS2_RAM_SIZE) return; // DIAG-OCC1
+    { // DIAG-OCC1
+        std::lock_guard<std::mutex> lock(s_occMutex); // DIAG-OCC1
+        static uint32_t s_seen[60]; // DIAG-OCC1
+        static unsigned s_count = 0; // DIAG-OCC1
+        for (unsigned i = 0; i < s_count; ++i) // DIAG-OCC1
+            if (s_seen[i] == mesh) return; // DIAG-OCC1
+        if (s_count >= 60) return; // DIAG-OCC1
+        s_seen[s_count++] = mesh; // DIAG-OCC1
+    } // DIAG-OCC1
+    char name[33] = {}; // DIAG-OCC1
+    std::memcpy(name, rdram + m, 32); // DIAG-OCC1
+    for (int i = 0; i < 32 && name[i] != '\0'; ++i) // DIAG-OCC1
+        if (name[i] < 0x20 || name[i] > 0x7E) name[i] = '.'; // DIAG-OCC1
+    auto rd32 = [rdram](uint32_t addr) -> uint32_t { // DIAG-OCC1
+        const uint32_t p = addr & 0x1FFFFFFu; // DIAG-OCC1
+        uint32_t v = 0; // DIAG-OCC1
+        if (p + 4u <= PS2_RAM_SIZE) std::memcpy(&v, rdram + p, 4); // DIAG-OCC1
+        return v; // DIAG-OCC1
+    }; // DIAG-OCC1
+    const int32_t faces = static_cast<int32_t>(rd32(m + 0x6Cu)); // DIAG-OCC1
+    const uint32_t list = rd32(m + 0x64u); // DIAG-OCC1
+    int edges = -1, planes = -1; // DIAG-OCC1
+    if (list != 0u) // DIAG-OCC1
+    { // DIAG-OCC1
+        planes = static_cast<int32_t>(rd32(list + 4u) - rd32(list)) / 16; // DIAG-OCC1
+        edges = static_cast<int32_t>(rd32(list + 0x10u) - rd32(list + 0xCu)) / 4; // DIAG-OCC1
+    } // DIAG-OCC1
+    ps2xSafeLog("[occ] mesh=%08x name=%.31s faces=%d edges=%d planes=%d cam=%.0f,%.0f,%.0f\n", // DIAG-OCC1
+                mesh, name, faces, edges, planes, cam[0], cam[1], cam[2]); // DIAG-OCC1
+} // DIAG-OCC1
+
+void occBuildHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime) // DIAG-OCC1: 0x26BF30
+{ // DIAG-OCC1
+    const int phase = occTick(); // DIAG-OCC1
+    s_occBuilt.fetch_add(1, std::memory_order_relaxed); // DIAG-OCC1
+    const uint32_t ra = GPR_U32(ctx, 31); // DIAG-OCC1
+    const uint32_t mesh = GPR_U32(ctx, 4); // DIAG-OCC1
+    float cam[4]; // DIAG-OCC1
+    _mm_storeu_ps(cam, _mm_castsi128_ps(ctx->r[5])); // DIAG-OCC1
+    if (phase == 1 && s_occClearFn) // DIAG-OCC1
+    { // DIAG-OCC1
+        ctx->pc = 0x26C180u; // DIAG-OCC1
+        s_occClearFn(rdram, ctx, runtime); // DIAG-OCC1
+        return; // DIAG-OCC1
+    } // DIAG-OCC1
+    s_occBuildOrig(rdram, ctx, runtime); // DIAG-OCC1
+    if (phase == 0 && static_cast<uint32_t>(ctx->pc) == ra) // DIAG-OCC1
+        occLogMesh(rdram, mesh, cam); // DIAG-OCC1
+} // DIAG-OCC1
+
+void occVisHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime) // DIAG-OCC1: 0x26C4B0
+{ // DIAG-OCC1
+    const int phase = occTick(); // DIAG-OCC1
+    const uint32_t ra = GPR_U32(ctx, 31); // DIAG-OCC1
+    s_occVisOrig(rdram, ctx, runtime); // DIAG-OCC1
+    if (static_cast<uint32_t>(ctx->pc) != ra) return; // DIAG-OCC1
+    s_occTests.fetch_add(1, std::memory_order_relaxed); // DIAG-OCC1
+    if (GPR_U32(ctx, 2) != 0u) s_occPass.fetch_add(1, std::memory_order_relaxed); // DIAG-OCC1
+    if (phase == 2) ctx->r[2] = _mm_set_epi64x(0, 1); // DIAG-OCC1
+} // DIAG-OCC1
 } // namespace
 
 bool ps2xFreeCamEnabled()
@@ -322,6 +447,21 @@ void ps2xFreeCamInstall(PS2Runtime &runtime)
             if (s_lselOrig) runtime.registerFunction(0x2B8D34u, &lselHook); // FIX-UI12
         } // FIX-UI12
     } // FIX-UI12
+    { // DIAG-OCC1
+        const char *eTest = std::getenv("PS2X_OCC_TEST"); // DIAG-OCC1
+        const char *eLog = std::getenv("PS2X_OCC_LOG"); // DIAG-OCC1
+        s_occTest = eTest && eTest[0] == '1'; // DIAG-OCC1
+        if (s_occTest || (eLog && eLog[0] == '1')) // DIAG-OCC1
+        { // DIAG-OCC1
+            s_occClearFn = runtime.lookupFunction(0x26C180u); // DIAG-OCC1
+            s_occBuildOrig = runtime.lookupFunction(0x26BF30u); // DIAG-OCC1
+            if (s_occBuildOrig) runtime.registerFunction(0x26BF30u, &occBuildHook); // DIAG-OCC1
+            s_occVisOrig = runtime.lookupFunction(0x26C4B0u); // DIAG-OCC1
+            if (s_occVisOrig) runtime.registerFunction(0x26C4B0u, &occVisHook); // DIAG-OCC1
+            ps2xSafeLog("[occ] install test=%d build=%d clear=%d vis=%d\n", s_occTest ? 1 : 0, // DIAG-OCC1
+                        s_occBuildOrig ? 1 : 0, s_occClearFn ? 1 : 0, s_occVisOrig ? 1 : 0); // DIAG-OCC1
+        } // DIAG-OCC1
+    } // DIAG-OCC1
     if (!ps2xFreeCamEnabled())
         return;
     s_rayOrig = runtime.lookupFunction(0x31D33Cu); // FEAT-KBM5o
