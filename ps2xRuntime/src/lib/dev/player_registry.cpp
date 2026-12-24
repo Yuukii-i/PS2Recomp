@@ -20,6 +20,7 @@
 
 extern void ps2xSafeLog(const char *fmt, ...);
 extern std::string ps2xGetVoiceSet(); // IsoDisc.cpp
+extern const char *ps2xCurrentWho(const uint8_t *rdram); // FEAT-ITM1: dev_console.cpp
 
 // Same type as in VfiArchive.h: {file name in the folder, contents}.
 using Ps2xPlayerFiles = std::vector<std::pair<std::string, std::shared_ptr<const std::vector<uint8_t>>>>;
@@ -32,6 +33,19 @@ constexpr uint32_t kBodyNameSetAddr = 0x00742240u;
 constexpr uint32_t kBodyMainCharAddr = 0x00649910u;
 constexpr size_t kBodyNameBytes = 32u;
 constexpr uint64_t kMaxBodyFileBytes = 16ull * 1024 * 1024;
+
+// FEAT-ITM1: the item maker, the life jacket's number and the model name the game looks up for it.
+constexpr uint32_t kItemMakeAddr = 0x004D3474u;
+constexpr uint32_t kItemLifeJacket = 9u;
+constexpr uint32_t kJacketNameAddr = 0x006DEA38u;
+constexpr char kJacketBoy[] = "itm_1up_boy";
+constexpr char kJacketSpike[] = "itm_1up_spk";
+constexpr char kJacketJimmy[] = "itm_1up_jim";
+constexpr uint32_t kHeapPtrAddr = 0x00744DB4u;
+constexpr uint32_t kHeapLow = 0x00100000u;
+constexpr uint32_t kHeapHigh = 0x01FFFFFFu;
+constexpr uint32_t kHeapMaxNodes = 20000u;
+constexpr uint64_t kHeapUnit = 128u;
 
 struct Body
 {
@@ -60,6 +74,12 @@ std::set<std::string> s_installed; // new names whose folder the archive really 
 
 PS2Runtime::RecompiledFunction s_origBodyName = nullptr;
 std::string s_lastAnswer = "b_nrm"; // guest thread only
+
+// FEAT-ITM1: guest thread only.
+PS2Runtime::RecompiledFunction s_origItemMake = nullptr;
+const char *s_lastJacket = nullptr;
+bool s_jacketOddLogged = false;
+uint64_t s_smallestLargestFree = UINT64_MAX;
 
 bool validName(const std::string &name)
 {
@@ -405,19 +425,120 @@ void bodyNameHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     SET_GPR_S32(ctx, 2, static_cast<int32_t>(kBodyNameAddr));
     ctx->pc = GPR_U32(ctx, 31);
 }
+
+// FEAT-ITM1: a word of the game's heap list; false when the pointer is outside it.
+bool readHeapWord(const uint8_t *rdram, uint32_t addr, uint32_t &out)
+{
+    if (addr < kHeapLow || addr > kHeapHigh - 3u)
+    {
+        return false;
+    }
+    std::memcpy(&out, rdram + addr, sizeof(out));
+    return true;
+}
+
+// FEAT-ITM1: read only. Logs when the largest free block reaches a new low by 64 KB or more.
+void logLargestFreeBlock(const uint8_t *rdram)
+{
+    uint32_t head = 0u, node = 0u;
+    std::memcpy(&head, rdram + kHeapPtrAddr, sizeof(head));
+    if (!readHeapWord(rdram, head, node))
+    {
+        return;
+    }
+    uint64_t largest = 0u;
+    for (uint32_t steps = 0u; node != head; ++steps)
+    {
+        uint32_t next = 0u, units = 0u;
+        // A walk that cannot be finished gives no figure.
+        if (steps >= kHeapMaxNodes || !readHeapWord(rdram, node, next) || !readHeapWord(rdram, node + 8u, units))
+        {
+            return;
+        }
+        largest = std::max(largest, static_cast<uint64_t>(units) * kHeapUnit);
+        node = next;
+    }
+    if (s_smallestLargestFree == UINT64_MAX || largest + 64u * 1024u <= s_smallestLargestFree)
+    {
+        s_smallestLargestFree = largest;
+        ps2xSafeLog("[item] memory: largest free block %llu KB\n", static_cast<unsigned long long>(largest / 1024u));
+    }
+}
+
+// FEAT-ITM1: puts the current character's jacket model name in place before the item maker looks it up.
+void setJacketName(uint8_t *rdram)
+{
+    uint8_t *at = rdram + kJacketNameAddr;
+    if (std::memcmp(at, kJacketBoy, sizeof(kJacketBoy)) != 0 &&
+        std::memcmp(at, kJacketSpike, sizeof(kJacketSpike)) != 0 &&
+        std::memcmp(at, kJacketJimmy, sizeof(kJacketJimmy)) != 0)
+    {
+        if (!s_jacketOddLogged)
+        {
+            s_jacketOddLogged = true;
+            ps2xSafeLog("[item] life jacket name is not as expected, left alone\n");
+        }
+        return;
+    }
+
+    const char *name = kJacketBoy;
+    const char *who = ps2xCurrentWho(rdram);
+    if (who && ps2xReplacementInstalled("static/character.pck.sz"))
+    {
+        if (std::strcmp(who, "spike") == 0 || std::strcmp(who, "spike_ae2") == 0)
+        {
+            name = kJacketSpike;
+        }
+        else if (std::strcmp(who, "jimmy") == 0)
+        {
+            name = kJacketJimmy;
+        }
+    }
+    std::memcpy(at, name, sizeof(kJacketBoy) - 1u);
+    if (name != s_lastJacket)
+    {
+        s_lastJacket = name;
+        ps2xSafeLog("[item] life jacket '%s'\n", name);
+    }
+}
+
+void itemMakeHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+{
+    if (ctx->pc == kItemMakeAddr && GPR_U32(ctx, 5) == kItemLifeJacket)
+    {
+        setJacketName(rdram);
+        logLargestFreeBlock(rdram);
+    }
+    s_origItemMake(rdram, ctx, runtime);
+}
 } // namespace
 
 void ps2xPlayerRegistryInstall(PS2Runtime &rt)
 {
-    if (registeredBodies().empty())
+    if (!registeredBodies().empty())
     {
+        s_origBodyName = rt.hasFunction(kBodyNameFnAddr) ? rt.lookupFunction(kBodyNameFnAddr) : nullptr;
+        if (!s_origBodyName || !rt.replaceFunction(kBodyNameFnAddr, &bodyNameHook))
+        {
+            ps2xSafeLog("[player] not installed: hook 0x%x failed\n", kBodyNameFnAddr);
+        }
+        else
+        {
+            ps2xSafeLog("[player] install ok\n");
+        }
+    }
+
+    const char *env = std::getenv("PS2X_LIFE_ITEM"); // FEAT-ITM1
+    if (env && std::strcmp(env, "0") == 0)
+    {
+        ps2xSafeLog("[item] off: PS2X_LIFE_ITEM=0\n");
         return;
     }
-    s_origBodyName = rt.hasFunction(kBodyNameFnAddr) ? rt.lookupFunction(kBodyNameFnAddr) : nullptr;
-    if (!s_origBodyName || !rt.replaceFunction(kBodyNameFnAddr, &bodyNameHook))
+    s_origItemMake = rt.hasFunction(kItemMakeAddr) ? rt.lookupFunction(kItemMakeAddr) : nullptr;
+    if (!s_origItemMake || !rt.replaceFunction(kItemMakeAddr, &itemMakeHook))
     {
-        ps2xSafeLog("[player] not installed: hook 0x%x failed\n", kBodyNameFnAddr);
+        ps2xSafeLog("[item] not installed: hook 0x%x failed\n", kItemMakeAddr);
         return;
     }
-    ps2xSafeLog("[player] install ok\n");
+    ps2xSafeLog("[item] install ok\n");
 }
