@@ -54,6 +54,8 @@ extern std::atomic<uint64_t> g_nativeDrawFallback;         // NATIVE-DRAW1
 extern std::atomic<uint64_t> g_nativeDrawFallbackReasons[5]; // NATIVE-DRAW1
 extern const char *const kNativeDrawFallbackNames[5];      // NATIVE-DRAW1
 std::atomic<uint32_t> g_devWarpSeq{0u};        // PROBE-RD78
+extern void ps2xCharSelectInstall(PS2Runtime &rt); // FEAT-CS1
+bool ps2xRequestWho(const char *name);             // FEAT-CS1
 
 namespace
 {
@@ -1087,32 +1089,9 @@ void executeCommandLine(PS2Runtime &rt, const std::string &rawLine) // FEAT-DF
     if (cmd == "who") // FEAT-WHO1
     {
         std::string arg;
-        int who = kWhoNone;
-        if (iss >> arg)
-        {
-            if (arg == "next")
-            {
-                who = kWhoNext;
-            }
-            for (int i = 0; i < kWhoCount; ++i)
-            {
-                if (arg == kWhoRoster[i].name)
-                {
-                    who = i;
-                }
-            }
-        }
-        if (who == kWhoNone)
+        if (!(iss >> arg) || !ps2xRequestWho(arg.c_str()))
         {
             ps2xSafeLog("[dev] unknown\n");
-            return;
-        }
-
-        {
-            std::lock_guard<std::mutex> lock(s_reloadMutex);
-            s_pendingReload = ReloadChoice::Keep;
-            s_pendingWho = who;
-            s_reloadPending.store(true, std::memory_order_release);
         }
         return;
     }
@@ -2290,7 +2269,8 @@ void devConsoleAreaUpdateWrapper(uint8_t *rdram, R5900Context *ctx, PS2Runtime *
     updateBenchOnGameFrame(rdram); // DEV-BENCH1
 
     if (s_reloadPending.load(std::memory_order_acquire) &&
-        !s_warpPending.load(std::memory_order_acquire)) // FEAT-RL1
+        !s_warpPending.load(std::memory_order_acquire) && // FEAT-RL1
+        READ32(0x006925C0u) == 0u) // FEAT-CS1: stay pending while the pause menu is active
     {
         devConsoleRunReload(rdram, ctx, runtime);
         return;
@@ -2569,6 +2549,56 @@ resume_after_spawn: // DEV-SPAWN1
 
 } // namespace
 
+bool ps2xRequestWho(const char *name) // FEAT-CS1: body of the `who` command
+{
+    int who = kWhoNone;
+    if (std::strcmp(name, "next") == 0)
+    {
+        who = kWhoNext;
+    }
+    for (int i = 0; i < kWhoCount; ++i)
+    {
+        if (std::strcmp(name, kWhoRoster[i].name) == 0)
+        {
+            who = i;
+        }
+    }
+    if (who == kWhoNone)
+    {
+        return false;
+    }
+
+    std::lock_guard<std::mutex> lock(s_reloadMutex);
+    s_pendingReload = ReloadChoice::Keep;
+    s_pendingWho = who;
+    s_reloadPending.store(true, std::memory_order_release);
+    return true;
+}
+
+const char *ps2xCurrentWho(const uint8_t *rdram) // FEAT-CS1
+{
+    uint32_t mc = 0u;
+    std::memcpy(&mc, rdram + kMainCharAddr, sizeof(mc));
+    if (mc == 1u)
+    {
+        return "yumi";
+    }
+    const std::string set = ps2xGetVoiceSet();
+    if (set == "spike_ps1")
+    {
+        return "spike";
+    }
+    if (set == "spike_ae2")
+    {
+        return "spike_ae2";
+    }
+    if (set == "jimmy")
+    {
+        return "jimmy";
+    }
+    return "kei";
+}
+
 void ps2xDevConsoleInstall(PS2Runtime &rt) // FEAT-DF
 {
     if (s_consoleInstalled.exchange(true))
@@ -2587,6 +2617,8 @@ void ps2xDevConsoleInstall(PS2Runtime &rt) // FEAT-DF
     {
         rt.replaceFunction(kSceneStartFn, &devConsoleSceneStartWrapper);
     }
+
+    ps2xCharSelectInstall(rt); // FEAT-CS1
 
     std::thread(commandThreadLoop, &rt).detach();
 }
