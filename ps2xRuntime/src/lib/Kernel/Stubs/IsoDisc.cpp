@@ -4,6 +4,8 @@
 #include <cctype>
 #include <cstring>
 #include <cstdlib>
+#include <fstream>
+#include <sstream>
 
 namespace
 {
@@ -80,6 +82,165 @@ namespace
             start = end + 1;
         }
         return tokens;
+    }
+
+    // Optional overlay (PS2X_VOICE) that replaces the bytes of some disc files as they are read.
+    struct VoiceEntry
+    {
+        uint64_t offset = 0;
+        std::vector<uint8_t> data;
+        std::string name;
+        bool logged = false;
+    };
+
+    // Both are only touched with IsoDisc's mutex held.
+    bool s_voiceLoaded = false;
+    std::vector<VoiceEntry> s_voiceEntries;
+
+    bool seekDisc(std::FILE *file, uint64_t offset)
+    {
+#if defined(_WIN32)
+        return _fseeki64(file, static_cast<int64_t>(offset), SEEK_SET) == 0;
+#else
+        return fseeko(file, static_cast<off_t>(offset), SEEK_SET) == 0;
+#endif
+    }
+
+    uint64_t fnv1a64(const std::vector<uint8_t> &bytes)
+    {
+        uint64_t h = 0xcbf29ce484222325ull;
+        for (const uint8_t b : bytes)
+        {
+            h = (h ^ b) * 0x100000001b3ull;
+        }
+        return h;
+    }
+
+    // Returns nullptr on success, otherwise why the entry was rejected.
+    const char *loadVoiceEntry(std::FILE *disc, const std::filesystem::path &dir, uint32_t lsn,
+                               uint64_t size, uint64_t fnv, const std::string &fileName, VoiceEntry &out)
+    {
+        if (fileName.find_first_of("/\\:") != std::string::npos || fileName.find("..") != std::string::npos)
+        {
+            return "unsafe file name";
+        }
+        if (size == 0 || size > 4ull * 1024 * 1024)
+        {
+            return "size out of range";
+        }
+
+        std::ifstream in(dir / fileName, std::ios::binary | std::ios::ate);
+        if (!in)
+        {
+            return "cannot open replacement file";
+        }
+        if (static_cast<std::streamoff>(in.tellg()) != static_cast<std::streamoff>(size))
+        {
+            return "replacement length differs from listed size";
+        }
+        out.data.resize(static_cast<size_t>(size));
+        in.seekg(0, std::ios::beg);
+        if (!in.read(reinterpret_cast<char *>(out.data.data()), static_cast<std::streamsize>(size)))
+        {
+            return "cannot read replacement file";
+        }
+
+        out.offset = static_cast<uint64_t>(lsn) * 2048;
+        std::vector<uint8_t> original(static_cast<size_t>(size));
+        if (!seekDisc(disc, out.offset) || std::fread(original.data(), 1, original.size(), disc) != original.size())
+        {
+            std::clearerr(disc);
+            return "cannot read original from disc";
+        }
+        // Guards against a different disc version.
+        if (fnv1a64(original) != fnv)
+        {
+            return "disc data hash mismatch";
+        }
+        out.name = fileName;
+        return nullptr;
+    }
+
+    // Moves the disc file position, so the caller must seek afterwards.
+    void loadVoiceSet(std::FILE *disc)
+    {
+        const char *env = std::getenv("PS2X_VOICE");
+        if (!env || env[0] == '\0' || std::strcmp(env, "kei") == 0)
+        {
+            return;
+        }
+
+        const std::string setName = env;
+        for (const char c : setName)
+        {
+            if (!std::isalnum(static_cast<unsigned char>(c)) && c != '_' && c != '-')
+            {
+                fprintf(stderr, "[voice] invalid PS2X_VOICE name, voice swap off\n");
+                return;
+            }
+        }
+
+        const std::filesystem::path dir = std::filesystem::path("mods/voices") / setName;
+        std::ifstream list(dir / "voices.txt");
+        if (!list)
+        {
+            fprintf(stderr, "[voice] set '%s': voices.txt not found, voice swap off\n", setName.c_str());
+            return;
+        }
+
+        size_t total = 0;
+        std::string line;
+        while (std::getline(list, line))
+        {
+            if (line.find_first_not_of(" \t\r") == std::string::npos)
+            {
+                continue;
+            }
+            ++total;
+
+            std::istringstream fields(line);
+            uint32_t lsn = 0;
+            uint64_t size = 0;
+            std::string hash, fileName, extra;
+            if (!(fields >> lsn >> size >> hash >> fileName) || (fields >> extra) || hash.size() != 16 ||
+                hash.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos)
+            {
+                fprintf(stderr, "[voice] skipped line '%s': malformed\n", line.c_str());
+                continue;
+            }
+
+            VoiceEntry entry;
+            if (const char *why = loadVoiceEntry(disc, dir, lsn, size, std::strtoull(hash.c_str(), nullptr, 16),
+                                                 fileName, entry))
+            {
+                fprintf(stderr, "[voice] skipped %s (lsn %u): %s\n", fileName.c_str(), lsn, why);
+                continue;
+            }
+            s_voiceEntries.push_back(std::move(entry));
+        }
+
+        fprintf(stderr, "[voice] set '%s': %zu of %zu files active\n", setName.c_str(), s_voiceEntries.size(), total);
+    }
+
+    void applyVoiceOverlay(uint64_t readStart, size_t readSize, uint8_t *dst)
+    {
+        const uint64_t readEnd = readStart + readSize;
+        for (VoiceEntry &entry : s_voiceEntries)
+        {
+            const uint64_t begin = std::max(readStart, entry.offset);
+            const uint64_t end = std::min<uint64_t>(readEnd, entry.offset + entry.data.size());
+            if (begin >= end)
+            {
+                continue;
+            }
+            std::memcpy(dst + (begin - readStart), entry.data.data() + (begin - entry.offset),
+                        static_cast<size_t>(end - begin));
+            if (!entry.logged)
+            {
+                entry.logged = true;
+                fprintf(stderr, "[voice] swapped %s\n", entry.name.c_str());
+            }
+        }
     }
 }
 
@@ -228,6 +389,11 @@ bool IsoDisc::readSectors(uint32_t lsn, uint32_t count, void *dst)
     }
 
     std::lock_guard<std::mutex> lock(m_mutex);
+    if (!s_voiceLoaded)
+    {
+        s_voiceLoaded = true;
+        loadVoiceSet(m_file);
+    }
     const int64_t offset = static_cast<int64_t>(lsn) * 2048;
 #if defined(_WIN32)
     if (_fseeki64(m_file, offset, SEEK_SET) != 0)
@@ -243,7 +409,15 @@ bool IsoDisc::readSectors(uint32_t lsn, uint32_t count, void *dst)
 
     const size_t bytesToRead = static_cast<size_t>(count) * 2048;
     const size_t bytesRead = std::fread(dst, 1, bytesToRead, m_file);
-    return bytesRead == bytesToRead;
+    if (bytesRead != bytesToRead)
+    {
+        return false;
+    }
+    if (!s_voiceEntries.empty())
+    {
+        applyVoiceOverlay(static_cast<uint64_t>(offset), bytesToRead, static_cast<uint8_t *>(dst));
+    }
+    return true;
 }
 
 void IsoDisc::dumpDirectory(uint32_t dirLsn, uint32_t dirSize, const std::string &indent)
