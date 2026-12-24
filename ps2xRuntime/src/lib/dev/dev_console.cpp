@@ -55,6 +55,7 @@ extern std::atomic<uint64_t> g_nativeDrawFallbackReasons[5]; // NATIVE-DRAW1
 extern const char *const kNativeDrawFallbackNames[5];      // NATIVE-DRAW1
 std::atomic<uint32_t> g_devWarpSeq{0u};        // PROBE-RD78
 extern void ps2xCharSelectInstall(PS2Runtime &rt); // FEAT-CS1
+extern void ps2xPlayerRegistryInstall(PS2Runtime &rt); // FEAT-PM2
 bool ps2xRequestWho(const char *name);             // FEAT-CS1
 
 namespace
@@ -2619,6 +2620,7 @@ void ps2xDevConsoleInstall(PS2Runtime &rt) // FEAT-DF
     }
 
     ps2xCharSelectInstall(rt); // FEAT-CS1
+    ps2xPlayerRegistryInstall(rt); // FEAT-PM2
 
     std::thread(commandThreadLoop, &rt).detach();
 }

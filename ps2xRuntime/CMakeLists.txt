@@ -430,6 +430,7 @@ add_library(ps2_runtime STATIC
     src/lib/dev/lean_ab.cpp # DEV-TP1
     src/lib/dev/free_cam.cpp # FEAT-FREECAM
     src/lib/dev/char_select.cpp # FEAT-CS1
+    src/lib/dev/player_registry.cpp # FEAT-PM2
     src/lib/render/rd_view.cpp # FEAT-RD1
     src/lib/render/rd_enhance_profile.cpp # FEAT-ENH3
     src/lib/render/rd_lamps.cpp # FEAT-LAMP
