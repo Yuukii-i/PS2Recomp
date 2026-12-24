@@ -153,6 +153,110 @@ const char *readBodyFile(const std::filesystem::path &file, uint64_t size,
     return nullptr;
 }
 
+// FEAT-UIS1: the chosen look of the user interface, empty for none (Ape Escape 3's own).
+std::string chosenLook()
+{
+    const char *env = std::getenv("PS2X_UI_SET");
+    const std::string look = env ? env : "";
+    return look == "ae3" ? std::string() : look;
+}
+
+// FEAT-UIS1: an active `set` line: the plain line after the look's name, and the whole text for the log.
+struct SetLine
+{
+    std::string inner, text;
+};
+
+// FEAT-UIS1: checks the active `set` lines like plain ones and lays them over what the plain lines gave.
+// A bad one is dropped on its own. Returns how many were used.
+size_t applySetLines(const std::filesystem::path &dir, const std::vector<SetLine> &lines, std::vector<Body> &bodies,
+                     std::vector<Replacement> &replacements, const std::set<std::string> &badFolders)
+{
+    std::set<std::pair<std::string, std::string>> usedFiles, usedReplacements;
+    size_t used = 0;
+    for (const SetLine &line : lines)
+    {
+        std::istringstream fields(line.inner);
+        std::string kind, owner, fileName, path, extra;
+        uint64_t size = 0;
+        std::shared_ptr<const std::vector<uint8_t>> data;
+        fields >> kind >> owner;
+        const bool whole = static_cast<bool>(fields >> fileName >> path >> size) && !(fields >> extra);
+        const std::pair<std::string, std::string> target(owner, fileName);
+        const char *why = nullptr;
+        if (kind == "file")
+        {
+            const auto body = std::find_if(bodies.begin(), bodies.end(),
+                                           [&](const Body &b) { return b.newName == owner; });
+            if (!whole)
+                why = "malformed file line";
+            else if (body == bodies.end())
+                why = "no such body";
+            else if (body->bad)
+                why = "its body is dropped";
+            else if (!validFileName(fileName))
+                why = "unsafe file name";
+            else if (!validPath(path))
+                why = "unsafe path";
+            else if (usedFiles.count(target) != 0)
+                why = "file listed twice";
+            else
+                why = readBodyFile(dir / path, size, data);
+
+            if (!why)
+            {
+                const auto old = std::find_if(body->files.begin(), body->files.end(),
+                                              [&](const auto &f) { return f.first == fileName; });
+                if (old != body->files.end())
+                    old->second = std::move(data);
+                else
+                    body->files.emplace_back(fileName, std::move(data));
+                usedFiles.insert(target);
+            }
+        }
+        else if (kind == "replace")
+        {
+            if (!whole)
+                why = "malformed replace line";
+            else if (!validPath(owner))
+                why = "unsafe folder";
+            else if (!validFileName(fileName))
+                why = "unsafe file name";
+            else if (!validPath(path))
+                why = "unsafe path";
+            else if (badFolders.count(owner) != 0)
+                why = "the folder's replacements are dropped";
+            else if (usedReplacements.count(target) != 0)
+                why = "file listed twice";
+            else
+                why = readBodyFile(dir / path, size, data);
+
+            if (!why)
+            {
+                const auto old = std::find_if(replacements.begin(), replacements.end(), [&](const Replacement &r)
+                                              { return r.folder == owner && r.file == fileName; });
+                if (old != replacements.end())
+                    old->data = std::move(data);
+                else
+                    replacements.push_back(Replacement{owner, fileName, std::move(data)});
+                usedReplacements.insert(target);
+            }
+        }
+        else
+        {
+            why = "unknown keyword";
+        }
+
+        if (why)
+        {
+            ps2xSafeLog("[player] dropped line '%s': %s\n", line.text.c_str(), why);
+            continue;
+        }
+        ++used;
+    }
+    return used;
+}
+
 void loadRegistry()
 {
     const char *env = std::getenv("PS2X_PLAYERMODEL");
@@ -163,9 +267,14 @@ void loadRegistry()
     }
 
     const std::filesystem::path dir = std::filesystem::path("mods") / "players";
+    const std::string look = chosenLook(); // FEAT-UIS1
     std::ifstream list(dir / "players.txt");
     if (!list)
     {
+        if (!look.empty())
+        {
+            ps2xSafeLog("[player] look '%s': 0 files\n", look.c_str());
+        }
         return;
     }
 
@@ -180,6 +289,7 @@ void loadRegistry()
     std::vector<FileLine> fileLines;
     std::vector<Replacement> replacements; // FEAT-SEL1
     std::set<std::string> badFolders;      // FEAT-SEL1
+    std::vector<SetLine> setLines;         // FEAT-UIS1: those of the chosen look
 
     std::string line;
     while (std::getline(list, line))
@@ -193,7 +303,17 @@ void loadRegistry()
         std::istringstream fields(line);
         std::string kind, extra;
         fields >> kind;
-        if (kind == "body")
+        if (kind == "set") // FEAT-UIS1: set <name> <file or replace line>
+        {
+            std::string name, inner;
+            fields >> name;
+            if (validName(look) && name == look)
+            {
+                std::getline(fields, inner);
+                setLines.push_back(SetLine{std::move(inner), line});
+            }
+        }
+        else if (kind == "body")
         {
             Body body;
             if (!(fields >> body.character >> body.base >> body.newName) || (fields >> extra) ||
@@ -318,6 +438,13 @@ void loadRegistry()
             continue;
         }
         body->files.emplace_back(file.fileName, std::move(data));
+    }
+
+    // FEAT-UIS1
+    const size_t lookFiles = applySetLines(dir, setLines, bodies, replacements, badFolders);
+    if (!look.empty())
+    {
+        ps2xSafeLog("[player] look '%s': %zu files\n", look.c_str(), lookFiles);
     }
 
     for (Body &body : bodies)
