@@ -21,6 +21,11 @@ extern void ps2xPlayerBodiesVisit(
     const std::function<void(const std::string &base, const std::string &newName,
                              const std::vector<std::pair<std::string, std::shared_ptr<const std::vector<uint8_t>>>> &files)> &visit);
 extern void ps2xPlayerBodyInstalled(const std::string &newName);
+// FEAT-SEL1: dev/player_registry.cpp
+extern void ps2xPlayerReplacementsVisit(
+    const std::function<void(const std::string &folder, const std::string &file,
+                             const std::shared_ptr<const std::vector<uint8_t>> &data)> &visit);
+extern void ps2xReplacementApplied(const std::string &folder);
 
 namespace ps2x::vfi
 {
@@ -549,6 +554,7 @@ namespace ps2x::vfi
             m_loadSuccess = true;
 
             addPlayerBodies(); // FEAT-PM2
+            addReplacements(); // FEAT-SEL1
 
             // Self-test if requested by PS2X_VFI_SELFTEST=1
             runSelfTest();
@@ -891,6 +897,34 @@ namespace ps2x::vfi
                 ps2xPlayerBodyInstalled(newName);
                 ps2xSafeLog("[player] folder '%s' added (%zu files, %zu replaced)\n",
                             dirPath.c_str(), copies.size(), files.size());
+            });
+        }
+
+        // FEAT-SEL1: existing files take the package's contents and size.
+        void addReplacements()
+        {
+            ps2xPlayerReplacementsVisit([&](const std::string &folder, const std::string &file, const auto &data)
+            {
+                const std::string path = normalizeGamePath(("debug/us/" + folder + "/" + file).c_str());
+                const auto it = m_filesByPath.find(path);
+                if (it == m_filesByPath.end())
+                {
+                    ps2xSafeLog("[player] skipped replacement '%s': no such file\n", path.c_str());
+                    return;
+                }
+                it->second.hostData = data;
+                it->second.fileSize = data->size();
+                for (auto &f : m_files) // the name search and the listings read this copy
+                {
+                    if (normalizeGamePath(f.fullPath.c_str()) == path)
+                    {
+                        f.hostData = data;
+                        f.fileSize = data->size();
+                    }
+                }
+                ps2xReplacementApplied(folder);
+                ps2xReplacementApplied(folder + "/" + file); // FEAT-SEL2: the single file answers too
+                ps2xSafeLog("[player] replaced '%s' (%zu bytes)\n", path.c_str(), data->size());
             });
         }
 

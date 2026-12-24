@@ -42,7 +42,17 @@ struct Body
     bool bad = false;
 };
 
+// FEAT-SEL1: single files of existing folders, swapped for a file of the package.
+struct Replacement
+{
+    std::string folder;
+    std::string file;
+    std::shared_ptr<const std::vector<uint8_t>> data;
+};
+
 std::once_flag s_loadOnce;
+std::vector<Replacement> s_replacements; // FEAT-SEL1: read only after s_loadOnce
+std::set<std::string> s_replaced;        // FEAT-SEL1: folders with a replaced file, under s_installedMutex
 std::vector<Body> s_bodies; // read only after s_loadOnce
 
 std::mutex s_installedMutex;
@@ -121,6 +131,8 @@ void loadRegistry()
     };
     std::vector<Body> bodies;
     std::vector<FileLine> fileLines;
+    std::vector<Replacement> replacements; // FEAT-SEL1
+    std::set<std::string> badFolders;      // FEAT-SEL1
 
     std::string line;
     while (std::getline(list, line))
@@ -164,6 +176,48 @@ void loadRegistry()
             fields >> file.newName;
             file.malformed = !(fields >> file.fileName >> file.path >> file.size) || (fields >> extra);
             fileLines.push_back(std::move(file));
+        }
+        else if (kind == "replace") // FEAT-SEL1: replace <folder> <file> <path> <size>
+        {
+            Replacement rep;
+            std::string path;
+            uint64_t size = 0;
+            const char *why = nullptr;
+            fields >> rep.folder;
+            if (!(fields >> rep.file >> path >> size) || (fields >> extra))
+            {
+                why = "malformed replace line";
+            }
+            else if (!validPath(rep.folder))
+            {
+                why = "unsafe folder";
+            }
+            else if (!validFileName(rep.file))
+            {
+                why = "unsafe file name";
+            }
+            else if (!validPath(path))
+            {
+                why = "unsafe path";
+            }
+            else if (std::any_of(replacements.begin(), replacements.end(), [&](const Replacement &r)
+                                 { return r.folder == rep.folder && r.file == rep.file; }))
+            {
+                why = "file listed twice";
+            }
+            else
+            {
+                why = readBodyFile(dir / path, size, rep.data);
+            }
+
+            if (why)
+            {
+                badFolders.insert(rep.folder);
+                ps2xSafeLog("[player] dropped replacements of '%s': %s (line '%s')\n",
+                            rep.folder.c_str(), why, line.c_str());
+                continue;
+            }
+            replacements.push_back(std::move(rep));
         }
         else
         {
@@ -234,6 +288,14 @@ void loadRegistry()
                     body.newName.c_str(), body.character.c_str(), body.base.c_str(), body.files.size());
         s_bodies.push_back(std::move(body));
     }
+
+    for (Replacement &rep : replacements) // FEAT-SEL1
+    {
+        if (badFolders.count(rep.folder) == 0)
+        {
+            s_replacements.push_back(std::move(rep));
+        }
+    }
 }
 
 const std::vector<Body> &registeredBodies()
@@ -256,6 +318,36 @@ void ps2xPlayerBodyInstalled(const std::string &newName)
 {
     std::lock_guard<std::mutex> lock(s_installedMutex);
     s_installed.insert(newName);
+}
+
+// FEAT-SEL1
+void ps2xPlayerReplacementsVisit(const std::function<void(const std::string &folder, const std::string &file,
+                                                          const std::shared_ptr<const std::vector<uint8_t>> &data)> &visit)
+{
+    registeredBodies(); // reads players.txt once
+    const char *env = std::getenv("PS2X_SELECTROOM");
+    const bool roomOff = env && std::strcmp(env, "0") == 0;
+    for (const Replacement &rep : s_replacements)
+    {
+        // With the room off its menu files stay the disc's.
+        if (roomOff && rep.folder == "etc/charselect")
+        {
+            continue;
+        }
+        visit(rep.folder, rep.file, rep.data);
+    }
+}
+
+void ps2xReplacementApplied(const std::string &folder) // FEAT-SEL1
+{
+    std::lock_guard<std::mutex> lock(s_installedMutex);
+    s_replaced.insert(folder);
+}
+
+bool ps2xReplacementInstalled(const std::string &folder) // FEAT-SEL1
+{
+    std::lock_guard<std::mutex> lock(s_installedMutex);
+    return s_replaced.count(folder) != 0;
 }
 
 std::string ps2xPlayerBody(const std::string &base)
