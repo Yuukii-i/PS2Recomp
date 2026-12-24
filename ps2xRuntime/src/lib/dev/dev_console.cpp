@@ -57,6 +57,11 @@ std::atomic<uint32_t> g_devWarpSeq{0u};        // PROBE-RD78
 extern void ps2xCharSelectInstall(PS2Runtime &rt); // FEAT-CS1
 extern void ps2xPlayerRegistryInstall(PS2Runtime &rt); // FEAT-PM2
 bool ps2xRequestWho(const char *name);             // FEAT-CS1
+const char *ps2xCurrentWho(const uint8_t *rdram);  // FEAT-LS2
+extern void ps2xLoadScreenBegin(const char *hero, bool light = false); // FEAT-LS2 (dev/loading_screen.cpp)
+extern void ps2xLoadScreenSceneStarted(); // FEAT-LS2
+extern void ps2xLoadScreenAreaRunning();  // FEAT-LS2
+extern void ps2xLoadScreenCancel();       // FEAT-LS2
 
 namespace
 {
@@ -2018,6 +2023,7 @@ void devConsoleRunReload(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         char prefix[128]{};
         std::snprintf(prefix, sizeof(prefix), "[reload] start area='%s' mc=%u want=%u", areaName, mc, want);
         logReloadStatus(prefix, rdram, ctx, runtime);
+        ps2xLoadScreenBegin(who != kWhoNone ? kWhoRoster[who].name : ps2xCurrentWho(rdram), false); // FEAT-LS2
 
         saveGuestRegs(s_savedReloadRegs, ctx);
         s_reloadAreaObj = area;
@@ -2101,6 +2107,7 @@ void devConsoleRunReload(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     if (obj == 0u || queued != 0u)
     {
         ps2xSafeLog("[reload] error: not queued, obj=0x%08x area+0x68=0x%08x\n", obj, queued);
+        ps2xLoadScreenCancel(); // FEAT-LS2
     }
     else
     {
@@ -2218,6 +2225,7 @@ void devConsoleSceneStartWrapper(uint8_t *rdram, R5900Context *ctx, PS2Runtime *
 
         s_reloadQueuedObj = 0u;
         s_reloadArmedMc = -1;
+        ps2xLoadScreenSceneStarted(); // FEAT-LS2
 
         if (!s_reloadArmedSet.empty() && s_whoState == WhoVoiceState::Idle) // FEAT-WHO1
         {
@@ -2257,6 +2265,8 @@ void devConsoleAreaUpdateWrapper(uint8_t *rdram, R5900Context *ctx, PS2Runtime *
         s_origAreaUpdate(rdram, ctx, runtime);
         return;
     }
+
+    ps2xLoadScreenAreaRunning(); // FEAT-LS2: fresh call, the area is running (ignored unless a new scene started)
 
     // DEV-SPAWN1: while a spawn or warp is in progress, do not start another spawn or warp.
     if (s_warpState != WarpState::Idle || s_spawnState != SpawnState::Idle ||

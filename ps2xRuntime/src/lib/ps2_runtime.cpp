@@ -43,6 +43,9 @@ extern std::atomic<int> g_mcPendingChoice; // FEAT-DE
 void ps2xDevToggleMcChoice(); // FIX-DK
 extern void ps2xMcInit(); // FEAT-DE
 extern float ps2xLevelHoldOverlayAlpha(); // FEAT-T108
+extern bool ps2xLoadScreenActive();     // FEAT-LS2 (dev/loading_screen.cpp)
+extern int ps2xLoadScreenPresentKind(); // FEAT-LS2: 0 none, 1 cover alone, 2 redraw the game picture
+extern void ps2xLoadScreenNoteFrame();  // FEAT-LS2
 extern "C" bool ps2_gt_enabled(); // PROBE-GT
 extern "C" void ps2_gt_count(int what, uint64_t n); // PROBE-GT
 extern "C" void ps2_gt_take_counts(uint64_t *out); // PROBE-GT
@@ -10097,12 +10100,32 @@ void PS2Runtime::run()
         extern void ps2xLevelHoldTick(bool hasNewGuestFrame, bool enhanceOn); // FEAT-T104
         const bool levelHoldNow = ps2xLevelHoldActive(); // FEAT-T104
         const float holdAlphaNow = ps2xLevelHoldOverlayAlpha(); // FEAT-T108
-        const bool shouldPresent = pauseToggled || hasNewFrame || levelHoldNow || (holdAlphaNow > 0.001f && holdAlphaNow < 0.999f) || (timeSinceLastPresent >= kIdleRepresentMs); // FEAT-PA1 // FIX-PACE1 // FEAT-T104 // FEAT-T108
+        // FEAT-LS2: keep the window moving under the loading screen while the game gives no new frame.
+        const bool loadOn = ps2xLoadScreenActive(); // one atomic read when there is no loading screen
+        int loadPresent = 0;
+        if (loadOn && !hasNewFrame && !pauseToggled && ps2xSdlActive() && m_debugUiInitialized && m_debugUiDrawCallback)
+            loadPresent = ps2xLoadScreenPresentKind();
+        bool loadCoverOnly = false; // present the cover alone, without the game drawing branches
+#if defined(PS2X_HAS_SDL3)
+        loadCoverOnly = loadPresent == 1 && rdgfx_vk::active();
+#endif
+        const bool shouldPresent = pauseToggled || hasNewFrame || levelHoldNow || (holdAlphaNow > 0.001f && holdAlphaNow < 0.999f) || (timeSinceLastPresent >= kIdleRepresentMs) || (loadPresent == 2 && timeSinceLastPresent >= 15); // FEAT-PA1 // FIX-PACE1 // FEAT-T104 // FEAT-T108 // FEAT-LS2
         static int64_t s_lateIdleTicks = 0; // PROBE-T91
         static int64_t s_lateLatchTicks = 0; // PROBE-T91
         static int64_t s_lateUiTicks = 0; // PROBE-T91
 
-        if (shouldPresent)
+        if (loadCoverOnly && timeSinceLastPresent >= 15) // FEAT-LS2: no pacing or frame-generation state is touched
+        {
+#if defined(PS2X_HAS_SDL3)
+            rdgfx_vk::beginFrame();
+            rdgfx::clearScreenBuffers(0.0f, 0.0f, 0.0f, 1.0f);
+            m_debugUiDrawCallback(*this, m_debugUiUserData);
+            rdgfx_vk::endFrame();
+            ps2xSdlForcePoll();
+#endif
+            s_lastPresentTime = now;
+        }
+        else if (shouldPresent && !loadCoverOnly) // FEAT-LS2
         {
             if (ps2xEnhanceOn() || ps2xFramegenWanted()) // FEAT-ENH3 FEAT-FSR2
             {
@@ -10150,6 +10173,8 @@ void PS2Runtime::run()
             s_lastPresentedSeq = currentPresentSeq;
             s_lastPresentTime = now;
             s_fpsCounter++;
+            if (loadOn && hasNewFrame)
+                ps2xLoadScreenNoteFrame(); // FEAT-LS2
             if (g_trackedCurVtable.load(std::memory_order_relaxed) == 0x006adfa8u)
             {
                 g_movieSceneFrames.fetch_add(1, std::memory_order_relaxed);

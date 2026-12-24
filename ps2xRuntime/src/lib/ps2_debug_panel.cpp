@@ -31,6 +31,8 @@ extern void ps2xSdlImGuiEndFrame();
 extern void ps2xSdlImGuiShutdown();
 extern bool ps2xSdlKeyPressedEdge(int sdlScancode);
 extern std::atomic<bool> g_ps2xF1Pressed; // FIX-WS3
+extern bool ps2xLoadScreenActive(); // FEAT-LS2
+extern void ps2xLoadScreenDraw();   // FEAT-LS2
 // FIX-P3
 extern int ps2xGfxGetAspectMode();
 extern void ps2xGfxSetAspectMode(int);
@@ -3261,7 +3263,8 @@ void PS2DebugPanel::draw(PS2Runtime &runtime)
     const bool showOurSunHint = ps2xSdlActive() && ps2xFreeCamActive() && ps2xShowOurSun(); // FEAT-OURSUN
     const bool brushHintOn = (ps2xSdlActive() && ps2xFreeCamActive() &&
                              (hudBrushSnap.brush.active || hudBrushSnap.grassBrush.active)) || showOurSunHint; // FEAT-GRASS3 FEAT-OURSUN
-    if (!m_visible && !perfOn && !brushHintOn)
+    const bool loadOn = ps2xSdlActive() && ps2xLoadScreenActive(); // FEAT-LS2
+    if (!m_visible && !perfOn && !brushHintOn && !loadOn)
     {
         return;
     }
@@ -3435,6 +3438,10 @@ void PS2DebugPanel::draw(PS2Runtime &runtime)
 
     if (ps2xSdlActive()) // DBG1
     {
+        if (loadOn)
+        {
+            ps2xLoadScreenDraw(); // FEAT-LS2
+        }
         ps2xSdlImGuiEndFrame();
     }
     else
