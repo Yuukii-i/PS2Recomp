@@ -2,6 +2,7 @@
 // The files are read once from disk; VfiArchive adds the folders, the hook below hands out their names.
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
+#include "ps2_dcall.h" // FEAT-SAV1: g_currentExecutingFunction
 
 #include <algorithm>
 #include <cstdint>
@@ -21,6 +22,7 @@
 extern void ps2xSafeLog(const char *fmt, ...);
 extern std::string ps2xGetVoiceSet(); // IsoDisc.cpp
 extern const char *ps2xCurrentWho(const uint8_t *rdram); // FEAT-ITM1: dev_console.cpp
+extern bool ps2xApplyWhoNow(uint8_t *rdram, const char *name); // FEAT-SAV1: dev_console.cpp
 
 // Same type as in VfiArchive.h: {file name in the folder, contents}.
 using Ps2xPlayerFiles = std::vector<std::pair<std::string, std::shared_ptr<const std::vector<uint8_t>>>>;
@@ -46,6 +48,24 @@ constexpr uint32_t kHeapLow = 0x00100000u;
 constexpr uint32_t kHeapHigh = 0x01FFFFFFu;
 constexpr uint32_t kHeapMaxNodes = 20000u;
 constexpr uint64_t kHeapUnit = 128u;
+
+// FEAT-SAV1: save slot buffers, the save screen's row and close functions, and the picture step call.
+constexpr uint32_t kSavePackAddr = 0x005319A8u;
+constexpr uint32_t kSaveRowAddr = 0x00530544u;
+constexpr uint32_t kSaveFrameAddr = 0x002B4904u;
+constexpr uint32_t kSaveFinishAddr = 0x0052F9DCu;
+constexpr uint32_t kSaveFaceName = 0x006F1DB0u;
+constexpr uint32_t kSaveJacketName = 0x006F2170u;
+constexpr uint32_t kSaveBytes = 0x2800u;
+constexpr uint32_t kSaveMagic = 0x00334753u;
+constexpr uint32_t kSaveMaxPacked = 0x27E0u;
+constexpr uint32_t kSaveTagOffset = 0x27F0u;
+constexpr uint32_t kSaveTagMagic = 0x57334541u; // "AE3W"
+constexpr uint32_t kSaveTagVersion = 1u;
+constexpr uint32_t kSaveSlots = 6u;
+// Ids are stored in saves: id = index + 1, never renumber.
+constexpr const char *kSaveWho[] = {"kei", "yumi", "spike", "spike_ae2", "jimmy"};
+constexpr uint32_t kSaveWhoCount = static_cast<uint32_t>(sizeof(kSaveWho) / sizeof(kSaveWho[0]));
 
 struct Body
 {
@@ -80,6 +100,13 @@ PS2Runtime::RecompiledFunction s_origItemMake = nullptr;
 const char *s_lastJacket = nullptr;
 bool s_jacketOddLogged = false;
 uint64_t s_smallestLargestFree = UINT64_MAX;
+
+// FEAT-SAV1: guest thread only.
+PS2Runtime::RecompiledFunction s_origSavePack = nullptr;
+PS2Runtime::RecompiledFunction s_origSaveRow = nullptr;
+PS2Runtime::RecompiledFunction s_origSaveFinish = nullptr;
+int s_rowSlot = -1;     // slot under the cursor, -1 when empty or unknown
+std::string s_rowWho;   // that slot's tag, empty when it has none
 
 bool validName(const std::string &name)
 {
@@ -511,6 +538,261 @@ void itemMakeHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     }
     s_origItemMake(rdram, ctx, runtime);
 }
+
+// FEAT-SAV1: rdram offset of a guest block, or false when it does not lie in main memory.
+bool saveRange(uint32_t addr, uint32_t size, uint32_t &out)
+{
+    out = addr & 0x1FFFFFFFu;
+    return out >= kHeapLow && out <= kHeapHigh && size <= kHeapHigh + 1u - out;
+}
+
+bool saveWord(const uint8_t *rdram, uint32_t addr, uint32_t &out)
+{
+    uint32_t at = 0u;
+    if (!saveRange(addr, 4u, at))
+    {
+        return false;
+    }
+    std::memcpy(&out, rdram + at, sizeof(out));
+    return true;
+}
+
+// Reflected CRC-32 without the final inversion, as the game stores it.
+uint32_t saveChecksum(const uint8_t *data, size_t size)
+{
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0; i < size; ++i)
+    {
+        crc ^= data[i];
+        for (int bit = 0; bit < 8; ++bit)
+        {
+            crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
+        }
+    }
+    return crc;
+}
+
+// Runs a hooked original until it is back at its caller (same loop as char_select.cpp).
+bool runOriginal(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, PS2Runtime::RecompiledFunction first,
+                 uint32_t entry)
+{
+    const uint32_t ra = GPR_U32(ctx, 31);
+    const uint32_t savedExecFn = g_currentExecutingFunction;
+    ctx->pc = entry;
+    g_currentExecutingFunction = entry;
+    first(rdram, ctx, runtime);
+    if (ctx->pc == entry)
+    {
+        ctx->pc = ra;
+    }
+    uint32_t steps = 0;
+    while (ctx->pc != ra && ctx->pc != 0u && !runtime->isStopRequested() && steps < 200000u)
+    {
+        const uint32_t pc = ctx->pc;
+        if (!runtime->hasFunction(pc))
+        {
+            break;
+        }
+        auto fn = runtime->lookupFunction(pc);
+        if (!fn)
+        {
+            break;
+        }
+        ++steps;
+        g_currentExecutingFunction = pc;
+        fn(rdram, ctx, runtime);
+    }
+    g_currentExecutingFunction = savedExecFn;
+    return ctx->pc == ra;
+}
+
+// Picture step of a named part of a layout; scratch stack below sp, the context is restored afterwards.
+void setPictureStep(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t layout, uint32_t name,
+                    float step)
+{
+    if (!runtime->hasFunction(kSaveFrameAddr))
+    {
+        return;
+    }
+    auto fn = runtime->lookupFunction(kSaveFrameAddr);
+    if (!fn)
+    {
+        return;
+    }
+    const R5900Context saved = *ctx;
+    const uint32_t sp = (GPR_U32(ctx, 29) - 0x200u) & ~0xFu;
+    SET_GPR_S32(ctx, 29, static_cast<int32_t>(sp));
+    SET_GPR_S32(ctx, 4, static_cast<int32_t>(layout));
+    SET_GPR_S32(ctx, 5, static_cast<int32_t>(name));
+    ctx->f[12] = step;
+    runOriginal(rdram, ctx, runtime, fn, kSaveFrameAddr);
+    *ctx = saved;
+}
+
+void savePackHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+{
+    if (ctx->pc != kSavePackAddr)
+    {
+        s_origSavePack(rdram, ctx, runtime);
+        return;
+    }
+    const uint32_t buffer = GPR_U32(ctx, 4);
+    const uint32_t data = GPR_U32(ctx, 5);
+    if (!runOriginal(rdram, ctx, runtime, s_origSavePack, kSavePackAddr))
+    {
+        ps2xSafeLog("[save] not tagged: pack did not return\n");
+        return;
+    }
+    uint32_t at = 0u, used = 0u, packed = 0u;
+    if (data == 0u || !saveRange(buffer, kSaveBytes, at))
+    {
+        return;
+    }
+    std::memcpy(&used, rdram + at + 8u, sizeof(used));
+    std::memcpy(&packed, rdram + at + 0xCu, sizeof(packed));
+    const char *who = ps2xCurrentWho(rdram);
+    if (used == 0u || packed > kSaveMaxPacked || !who)
+    {
+        return;
+    }
+    for (uint32_t i = 0; i < kSaveWhoCount; ++i)
+    {
+        if (std::strcmp(who, kSaveWho[i]) != 0)
+        {
+            continue;
+        }
+        const uint32_t tag[4] = {kSaveTagMagic, kSaveTagVersion, i + 1u, 0u};
+        std::memcpy(rdram + at + kSaveTagOffset, tag, sizeof(tag));
+        const uint32_t crc = saveChecksum(rdram + at + 4u, kSaveBytes - 4u);
+        std::memcpy(rdram + at, &crc, sizeof(crc));
+        ps2xSafeLog("[save] tagged '%s'\n", who);
+        return;
+    }
+}
+
+// Remembers the slot under the cursor and shows the face and jacket of its tag.
+void showRowCharacter(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t obj)
+{
+    s_rowSlot = -1;
+    s_rowWho.clear();
+
+    uint32_t slot = 0u, list = 0u, buffer = 0u, at = 0u;
+    if (!saveWord(rdram, obj + 0x70u, slot) || slot >= kSaveSlots || !saveWord(rdram, obj + 4u, list) ||
+        list == 0u || !saveWord(rdram, list + slot * 0x10u + 0x48u, buffer) || !saveRange(buffer, kSaveBytes, at))
+    {
+        return;
+    }
+    uint32_t magic = 0u, used = 0u, tag[3]{};
+    std::memcpy(&magic, rdram + at + 4u, sizeof(magic));
+    std::memcpy(&used, rdram + at + 8u, sizeof(used));
+    if (magic != kSaveMagic || used == 0u)
+    {
+        return;
+    }
+    s_rowSlot = static_cast<int>(slot);
+    std::memcpy(tag, rdram + at + kSaveTagOffset, sizeof(tag));
+    const uint32_t id = tag[2];
+    if (tag[0] != kSaveTagMagic || tag[1] != kSaveTagVersion || id == 0u || id > kSaveWhoCount)
+    {
+        return;
+    }
+    s_rowWho = kSaveWho[id - 1u];
+
+    // Steps: 2 = Spike, 3 = Jimmy. The others keep what the game set.
+    if (id < 3u || !ps2xReplacementInstalled("etc/memorycard/ui.pck.sz"))
+    {
+        return;
+    }
+    const float step = id == 5u ? 3.0f : 2.0f;
+    uint32_t face = 0u, jacket = 0u;
+    if (saveWord(rdram, obj + 0xCu, face) && face != 0u)
+    {
+        setPictureStep(rdram, ctx, runtime, face, kSaveFaceName, step);
+    }
+    if (saveWord(rdram, obj + 0x10u, jacket) && jacket != 0u)
+    {
+        setPictureStep(rdram, ctx, runtime, jacket, kSaveJacketName, step);
+    }
+}
+
+void saveRowHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+{
+    if (ctx->pc != kSaveRowAddr)
+    {
+        s_origSaveRow(rdram, ctx, runtime);
+        return;
+    }
+    const uint32_t obj = GPR_U32(ctx, 4);
+    if (runOriginal(rdram, ctx, runtime, s_origSaveRow, kSaveRowAddr))
+    {
+        showRowCharacter(rdram, ctx, runtime, obj);
+    }
+}
+
+void saveFinishHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+{
+    if (ctx->pc != kSaveFinishAddr)
+    {
+        s_origSaveFinish(rdram, ctx, runtime);
+        return;
+    }
+    // Read before the original closes the screen.
+    const uint32_t card = GPR_U32(ctx, 4);
+    uint32_t open = 0u, flagAddr = 0u, flagAt = 0u;
+    const bool loaded = card != 0u && saveWord(rdram, card + 0x10u, open) && open != 0u &&
+                        saveWord(rdram, card + 0x34u, flagAddr) && flagAddr != 0u &&
+                        saveRange(flagAddr, 1u, flagAt) && rdram[flagAt] != 0u;
+
+    const bool returned = runOriginal(rdram, ctx, runtime, s_origSaveFinish, kSaveFinishAddr);
+    if (returned && loaded)
+    {
+        uint32_t mc = 0u;
+        std::memcpy(&mc, rdram + kBodyMainCharAddr, sizeof(mc));
+        std::string who = s_rowWho;
+        if (who.empty() || (who == "yumi") != (mc == 1u))
+        {
+            who = mc == 1u ? "yumi" : "kei";
+        }
+        const bool applied = ps2xApplyWhoNow(rdram, who.c_str());
+        ps2xSafeLog("[save] loaded slot %d tag '%s' -> '%s'%s\n", s_rowSlot,
+                    s_rowWho.empty() ? "none" : s_rowWho.c_str(), who.c_str(), applied ? "" : " (not applied)");
+    }
+    else if (!returned)
+    {
+        ps2xSafeLog("[save] close did not return, character left as is\n");
+    }
+    s_rowSlot = -1;
+    s_rowWho.clear();
+}
+
+bool installSaveHook(PS2Runtime &rt, uint32_t addr, PS2Runtime::RecompiledFunction &orig,
+                     PS2Runtime::RecompiledFunction hook)
+{
+    orig = rt.hasFunction(addr) ? rt.lookupFunction(addr) : nullptr;
+    if (!orig || !rt.replaceFunction(addr, hook))
+    {
+        ps2xSafeLog("[save] not installed: hook 0x%x failed\n", addr);
+        return false;
+    }
+    return true;
+}
+
+void installSaveHooks(PS2Runtime &rt)
+{
+    const char *env = std::getenv("PS2X_SAVE_WHO");
+    if (env && std::strcmp(env, "0") == 0)
+    {
+        ps2xSafeLog("[save] off: PS2X_SAVE_WHO=0\n");
+        return;
+    }
+    const bool pack = installSaveHook(rt, kSavePackAddr, s_origSavePack, &savePackHook);
+    const bool row = installSaveHook(rt, kSaveRowAddr, s_origSaveRow, &saveRowHook);
+    const bool finish = installSaveHook(rt, kSaveFinishAddr, s_origSaveFinish, &saveFinishHook);
+    if (pack && row && finish)
+    {
+        ps2xSafeLog("[save] install ok\n");
+    }
+}
 } // namespace
 
 void ps2xPlayerRegistryInstall(PS2Runtime &rt)
@@ -527,6 +809,8 @@ void ps2xPlayerRegistryInstall(PS2Runtime &rt)
             ps2xSafeLog("[player] install ok\n");
         }
     }
+
+    installSaveHooks(rt); // FEAT-SAV1
 
     const char *env = std::getenv("PS2X_LIFE_ITEM"); // FEAT-ITM1
     if (env && std::strcmp(env, "0") == 0)
