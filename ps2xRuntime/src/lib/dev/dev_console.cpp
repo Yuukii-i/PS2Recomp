@@ -167,6 +167,17 @@ PendingWarp s_pendingWarp;                    // FEAT-DF
 std::atomic<bool> s_warpPending{false};       // FEAT-DF
 std::atomic<bool> s_consoleInstalled{false};  // FEAT-DF
 
+enum class ReloadChoice : int // FEAT-RL1
+{
+    Keep = 0,
+    Boy = 1,
+    Girl = 2,
+    Swap = 3
+};
+std::mutex s_reloadMutex;                            // FEAT-RL1
+ReloadChoice s_pendingReload = ReloadChoice::Keep;   // FEAT-RL1
+std::atomic<bool> s_reloadPending{false};            // FEAT-RL1
+
 std::atomic<bool> s_wherePending{false};      // DEV-TP1
 std::mutex s_tpMutex;                         // DEV-TP1
 PendingTp s_pendingTp;                        // DEV-TP1
@@ -250,6 +261,36 @@ uint32_t s_savedEntryRa = 0;             // FEAT-DF
 uint32_t s_savedSp = 0;                  // FEAT-DF
 char s_activeStage[32]{};                // FEAT-DF
 char s_activeSpawn[32]{};                // FEAT-DF
+
+constexpr uint32_t kSceneStartFn = 0x004DDFA4u;      // FEAT-RL1
+constexpr uint32_t kFlagTableFn = 0x00271764u;       // FEAT-RL1
+constexpr uint32_t kFlagReadFn = 0x003714A0u;        // FEAT-RL1
+constexpr uint32_t kContinueSceneFn = 0x0020C3F8u;   // FEAT-RL1
+constexpr uint32_t kVoiceBoyFn = 0x00363A68u;        // FEAT-RL1
+constexpr uint32_t kVoiceGirlFn = 0x00363AA0u;       // FEAT-RL1
+constexpr uint32_t kSpawnTagKeyAddr = 0x006DF270u;   // FEAT-RL1: "player_spawn_tag"
+constexpr uint32_t kAreaNameAddr = 0x006478F0u;      // FEAT-RL1
+constexpr uint32_t kMinigameFlagAddr = 0x00647910u;  // FEAT-RL1
+constexpr uint32_t kMainCharAddr = 0x00649910u;      // FEAT-RL1
+
+enum class ReloadState : uint8_t // FEAT-RL1: one value per guest call
+{
+    Idle = 0,
+    CallingVoice = 1,
+    CallingFlagTable = 2,
+    CallingTagRead = 3,
+    CallingContinue = 4
+};
+
+PS2Runtime::RecompiledFunction s_origSceneStart = nullptr; // FEAT-RL1
+ReloadState s_reloadState = ReloadState::Idle;             // FEAT-RL1
+SavedGuestRegs s_savedReloadRegs{};                        // FEAT-RL1
+uint32_t s_reloadAreaObj = 0u;                             // FEAT-RL1
+uint32_t s_reloadSp = 0u;                                  // FEAT-RL1
+uint32_t s_reloadWantMc = 0u;                              // FEAT-RL1
+bool s_reloadChangeMc = false;                             // FEAT-RL1
+uint32_t s_reloadQueuedObj = 0u;                           // FEAT-RL1
+int s_reloadArmedMc = -1;                                  // FEAT-RL1
 
 void copyZeroPadded32(char (&dst)[32], const std::string &src) // FEAT-DF
 {
@@ -998,6 +1039,39 @@ void executeCommandLine(PS2Runtime &rt, const std::string &rawLine) // FEAT-DF
             copyZeroPadded32(s_pendingWarp.spawn, spawn);
             s_pendingWarp.active = true;
             s_warpPending.store(true, std::memory_order_release);
+        }
+        return;
+    }
+
+    if (cmd == "reload") // FEAT-RL1
+    {
+        ReloadChoice choice = ReloadChoice::Keep;
+        std::string arg;
+        if (iss >> arg)
+        {
+            if (arg == "boy")
+            {
+                choice = ReloadChoice::Boy;
+            }
+            else if (arg == "girl")
+            {
+                choice = ReloadChoice::Girl;
+            }
+            else if (arg == "swap")
+            {
+                choice = ReloadChoice::Swap;
+            }
+            else
+            {
+                ps2xSafeLog("[dev] unknown\n");
+                return;
+            }
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(s_reloadMutex);
+            s_pendingReload = choice;
+            s_reloadPending.store(true, std::memory_order_release);
         }
         return;
     }
@@ -1766,8 +1840,230 @@ void processPerFrameDevCommands(uint8_t *rdram, PS2Runtime *runtime) // DEV-TP1
     }
 }
 
+void logReloadStatus(const char *prefix, uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime) // FEAT-RL1
+{
+    const uint32_t w4 = READ32(kMainCharAddr + 0x04u);
+    const uint32_t w8 = READ32(kMainCharAddr + 0x08u);
+    const uint32_t wC = READ32(kMainCharAddr + 0x0Cu);
+    const uint32_t w10 = READ32(kMainCharAddr + 0x10u);
+    const uint32_t w14 = READ32(kMainCharAddr + 0x14u);
+    float f10 = 0.0f;
+    float f14 = 0.0f;
+    std::memcpy(&f10, &w10, sizeof(f10));
+    std::memcpy(&f14, &w14, sizeof(f14));
+    ps2xSafeLog("%s status=%08x %08x %08x %08x %08x f10=%.3f f14=%.3f\n",
+                prefix, w4, w8, wC, w10, w14, f10, f14);
+}
+
+void readGuestName32(char (&dst)[32], uint32_t addr, uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime) // FEAT-RL1
+{
+    std::memset(dst, 0, sizeof(dst));
+    for (uint32_t i = 0u; i < 31u; ++i)
+    {
+        dst[i] = static_cast<char>(READ8(addr + i));
+        if (dst[i] == '\0')
+        {
+            break;
+        }
+    }
+}
+
+// FEAT-RL1: start (state Idle) or resume (any other state) of the reload call chain.
+void devConsoleRunReload(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+{
+    if (s_reloadState == ReloadState::Idle)
+    {
+        ReloadChoice choice = ReloadChoice::Keep;
+        {
+            std::lock_guard<std::mutex> lock(s_reloadMutex);
+            choice = s_pendingReload;
+            s_reloadPending.store(false, std::memory_order_release);
+        }
+
+        const uint32_t area = GPR_U32(ctx, 4);
+        char areaName[32]{};
+        readGuestName32(areaName, kAreaNameAddr, rdram, ctx, runtime);
+        const uint32_t mc = READ32(kMainCharAddr);
+
+        const char *reason = nullptr;
+        if (READ32(area) != kAreaVtable)
+        {
+            reason = "not an area object";
+        }
+        else if (READ32(area + 0x68u) != 0u)
+        {
+            reason = "scene change already queued";
+        }
+        else if (READ8(area + 0x70u) != 0u)
+        {
+            reason = "area restart in progress";
+        }
+        else if (READ8(kMinigameFlagAddr) != 0u)
+        {
+            reason = "in minigame";
+        }
+        else if (areaName[0] == '\0')
+        {
+            reason = "empty area name";
+        }
+        else if (mc > 1u)
+        {
+            reason = "bad character word";
+        }
+
+        if (reason)
+        {
+            ps2xSafeLog("[reload] rejected: %s\n", reason);
+            s_origAreaUpdate(rdram, ctx, runtime);
+            return;
+        }
+
+        uint32_t want = mc;
+        if (choice == ReloadChoice::Boy)
+        {
+            want = 0u;
+        }
+        else if (choice == ReloadChoice::Girl)
+        {
+            want = 1u;
+        }
+        else if (choice == ReloadChoice::Swap)
+        {
+            want = mc ^ 1u;
+        }
+
+        char prefix[128]{};
+        std::snprintf(prefix, sizeof(prefix), "[reload] start area='%s' mc=%u want=%u", areaName, mc, want);
+        logReloadStatus(prefix, rdram, ctx, runtime);
+
+        saveGuestRegs(s_savedReloadRegs, ctx);
+        s_reloadAreaObj = area;
+        s_reloadWantMc = want;
+        s_reloadChangeMc = (want != mc);
+        s_reloadQueuedObj = 0u;
+        s_reloadArmedMc = -1;
+        s_reloadSp = (GPR_U32(ctx, 29) - 0x180u) & ~0xFu;
+        SET_GPR_S32(ctx, 29, static_cast<int32_t>(s_reloadSp));
+        for (uint32_t i = 0u; i < 32u; ++i)
+        {
+            WRITE8(s_reloadSp + 0x40u + i, 0u);
+        }
+
+        s_reloadState = ReloadState::CallingVoice;
+        if (s_reloadChangeMc)
+        {
+            const uint32_t target = (want == 0u) ? kVoiceBoyFn : kVoiceGirlFn;
+            SET_GPR_U32(ctx, 31, kAreaUpdateAddr);
+            ctx->pc = target;
+            if (!PS2_DCALL(target, kAreaUpdateAddr))
+            {
+                return;
+            }
+        }
+    }
+
+    if (s_reloadState == ReloadState::CallingVoice)
+    {
+        SET_GPR_U32(ctx, 31, kAreaUpdateAddr);
+        ctx->pc = kFlagTableFn;
+        s_reloadState = ReloadState::CallingFlagTable;
+        if (!PS2_DCALL(kFlagTableFn, kAreaUpdateAddr))
+        {
+            return;
+        }
+    }
+
+    if (s_reloadState == ReloadState::CallingFlagTable)
+    {
+        const uint32_t table = GPR_U32(ctx, 2);
+        SET_GPR_S32(ctx, 4, static_cast<int32_t>(s_reloadSp + 0x40u));
+        SET_GPR_S32(ctx, 5, static_cast<int32_t>(table));
+        SET_GPR_S32(ctx, 6, static_cast<int32_t>(kSpawnTagKeyAddr));
+        SET_GPR_U32(ctx, 31, kAreaUpdateAddr);
+        ctx->pc = kFlagReadFn;
+        s_reloadState = ReloadState::CallingTagRead;
+        if (!PS2_DCALL(kFlagReadFn, kAreaUpdateAddr))
+        {
+            return;
+        }
+    }
+
+    if (s_reloadState == ReloadState::CallingTagRead)
+    {
+        SET_GPR_S32(ctx, 4, static_cast<int32_t>(kAreaNameAddr));
+        SET_GPR_S32(ctx, 5, static_cast<int32_t>(s_reloadSp + 0x40u));
+        SET_GPR_U32(ctx, 31, kAreaUpdateAddr);
+        ctx->pc = kContinueSceneFn;
+        s_reloadState = ReloadState::CallingContinue;
+        if (!PS2_DCALL(kContinueSceneFn, kAreaUpdateAddr))
+        {
+            return;
+        }
+    }
+
+    // CallingContinue has returned.
+    s_reloadState = ReloadState::Idle;
+    const uint32_t obj = GPR_U32(ctx, 2);
+    char spawnName[32]{};
+    readGuestName32(spawnName, s_reloadSp + 0x40u, rdram, ctx, runtime);
+    restoreGuestRegs(ctx, s_savedReloadRegs);
+
+    if (spawnName[0] == '\0')
+    {
+        ps2xSafeLog("[reload] warning: empty spawn name\n");
+    }
+
+    const uint32_t queued = READ32(s_reloadAreaObj + 0x68u);
+    if (obj == 0u || queued != 0u)
+    {
+        ps2xSafeLog("[reload] error: not queued, obj=0x%08x area+0x68=0x%08x\n", obj, queued);
+    }
+    else
+    {
+        WRITE32(s_reloadAreaObj + 0x68u, obj);
+        s_reloadQueuedObj = obj;
+        s_reloadArmedMc = s_reloadChangeMc ? static_cast<int>(s_reloadWantMc) : -1;
+        ps2xSafeLog("[reload] queued spawn='%s' obj=0x%08x\n", spawnName, obj);
+    }
+
+    ctx->pc = kAreaUpdateAddr;
+    s_origAreaUpdate(rdram, ctx, runtime);
+}
+
+// FEAT-RL1: the character word changes only when the queued scene starts (old area is gone).
+void devConsoleSceneStartWrapper(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+{
+    const bool insideBody = ctx->pc > kSceneStartFn && ctx->pc < kAreaUpdateAddr;
+    if (!insideBody && s_reloadQueuedObj != 0u && GPR_U32(ctx, 4) == s_reloadQueuedObj)
+    {
+        if (s_reloadArmedMc >= 0)
+        {
+            WRITE32(kMainCharAddr, static_cast<uint32_t>(s_reloadArmedMc));
+            const int pending = g_mcPendingChoice.load(std::memory_order_relaxed);
+            if (pending == 0 || pending == 1)
+            {
+                g_mcPendingChoice.store(s_reloadArmedMc, std::memory_order_relaxed);
+            }
+        }
+
+        char prefix[64]{};
+        std::snprintf(prefix, sizeof(prefix), "[reload] scene start mc=%u",
+                      static_cast<unsigned>(READ32(kMainCharAddr)));
+        logReloadStatus(prefix, rdram, ctx, runtime);
+
+        s_reloadQueuedObj = 0u;
+        s_reloadArmedMc = -1;
+    }
+    s_origSceneStart(rdram, ctx, runtime);
+}
+
 void devConsoleAreaUpdateWrapper(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime) // FEAT-DF
 {
+    if (s_reloadState != ReloadState::Idle && ctx->pc == kAreaUpdateAddr) // FEAT-RL1
+    {
+        devConsoleRunReload(rdram, ctx, runtime);
+        return;
+    }
     if (s_warpState == WarpState::CallingC378 && ctx->pc == kAreaUpdateAddr)
     {
         goto resume_after_c378;
@@ -1790,7 +2086,8 @@ void devConsoleAreaUpdateWrapper(uint8_t *rdram, R5900Context *ctx, PS2Runtime *
     }
 
     // DEV-SPAWN1: while a spawn or warp is in progress, do not start another spawn or warp.
-    if (s_warpState != WarpState::Idle || s_spawnState != SpawnState::Idle)
+    if (s_warpState != WarpState::Idle || s_spawnState != SpawnState::Idle ||
+        s_reloadState != ReloadState::Idle) // FEAT-RL1
     {
         s_origAreaUpdate(rdram, ctx, runtime);
         return;
@@ -1798,6 +2095,13 @@ void devConsoleAreaUpdateWrapper(uint8_t *rdram, R5900Context *ctx, PS2Runtime *
 
     processPerFrameDevCommands(rdram, runtime); // DEV-TP1
     updateBenchOnGameFrame(rdram); // DEV-BENCH1
+
+    if (s_reloadPending.load(std::memory_order_acquire) &&
+        !s_warpPending.load(std::memory_order_acquire)) // FEAT-RL1
+    {
+        devConsoleRunReload(rdram, ctx, runtime);
+        return;
+    }
 
     {
         static std::atomic<uint32_t> s_updPendLogs{0}; // FEAT-DF3
@@ -2083,6 +2387,12 @@ void ps2xDevConsoleInstall(PS2Runtime &rt) // FEAT-DF
     if (s_origAreaUpdate)
     {
         rt.replaceFunction(kAreaUpdateAddr, &devConsoleAreaUpdateWrapper);
+    }
+
+    s_origSceneStart = rt.lookupFunction(kSceneStartFn); // FEAT-RL1
+    if (s_origSceneStart)
+    {
+        rt.replaceFunction(kSceneStartFn, &devConsoleSceneStartWrapper);
     }
 
     std::thread(commandThreadLoop, &rt).detach();
