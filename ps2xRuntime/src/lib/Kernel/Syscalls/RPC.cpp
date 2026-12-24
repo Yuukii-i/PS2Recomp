@@ -999,10 +999,35 @@ static void checkRpcBlockTimeouts(EeScheduler *sched, uint64_t eeCycle) // FIX-T
                         {
                             if (uint8_t *dst = getMemPtr(call.rdram, call.recvBuf))
                             {
+                                // FIX-PADSTATE: libpad2's scePad2GetState sends this call when the pad buffer
+                                // has no new sequence number. It needs 1 (stable, as dbcWritePacket puts at
+                                // dst[0x00]); 7 makes a held button look released, then newly pressed again.
+                                // Request is read first: send and receive buffer are the same memory.
+                                uint32_t port = 0;
+                                uint32_t cmd = 0;
+                                if (call.sendBuf && call.sendSize >= 8)
+                                {
+                                    if (const uint8_t *src = getMemPtr(call.rdram, call.sendBuf))
+                                    {
+                                        std::memcpy(&port, src, 4);
+                                        std::memcpy(&cmd, src + 4, 4);
+                                    }
+                                }
+                                const bool isStateQuery = (cmd == 0x0101800Cu);
+                                if (!isStateQuery)
+                                {
+                                    static int s_logged131a = 0;
+                                    if (s_logged131a < 8)
+                                    {
+                                        ++s_logged131a;
+                                        ps2xSafeLog("[dbc] 131a cmd=0x%08x port=%u -> 7\n", cmd, port);
+                                        fflush(stderr);
+                                    }
+                                }
                                 uint32_t retLen = 1;
                                 uint32_t retCode = 0;
                                 std::memcpy(dst + 8, &retLen, 4);
-                                dst[0xC] = 0x07; // DualShock 2 analog controller mode
+                                dst[0xC] = isStateQuery ? 0x01 : 0x07; // else: DualShock 2 analog controller mode
                                 std::memcpy(dst + 0x8C, &retCode, 4);
                             }
                         }
