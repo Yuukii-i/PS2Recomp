@@ -10,7 +10,22 @@
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
+#include <functional> // FEAT-PM2
+#include <memory>     // FEAT-PM2
+#include <utility>    // FEAT-PM2
 #include "IsoDisc.h"
+
+// FEAT-PM2: dev/player_registry.cpp
+extern void ps2xSafeLog(const char *fmt, ...);
+extern void ps2xPlayerBodiesVisit(
+    const std::function<void(const std::string &base, const std::string &newName,
+                             const std::vector<std::pair<std::string, std::shared_ptr<const std::vector<uint8_t>>>> &files)> &visit);
+extern void ps2xPlayerBodyInstalled(const std::string &newName);
+// FEAT-SEL1: dev/player_registry.cpp
+extern void ps2xPlayerReplacementsVisit(
+    const std::function<void(const std::string &folder, const std::string &file,
+                             const std::shared_ptr<const std::vector<uint8_t>> &data)> &visit);
+extern void ps2xReplacementApplied(const std::string &folder);
 
 namespace ps2x::vfi
 {
@@ -386,6 +401,7 @@ namespace ps2x::vfi
         bool isDecompressedSz = false;
         uint64_t rawFileSize = 0;
         uint16_t dirRelOff = 0;
+        std::shared_ptr<const std::vector<uint8_t>> hostData; // FEAT-PM2: contents from a host file, not the disc
     };
 
     struct VfiDirRecord
@@ -537,6 +553,9 @@ namespace ps2x::vfi
 
             m_loadSuccess = true;
 
+            addPlayerBodies(); // FEAT-PM2
+            addReplacements(); // FEAT-SEL1
+
             // Self-test if requested by PS2X_VFI_SELFTEST=1
             runSelfTest();
 
@@ -590,6 +609,13 @@ namespace ps2x::vfi
                     children.push_back({f.name, false, f.startSector, f.fileSize});
                 }
             }
+            for (const auto &f : m_hostFiles) // FEAT-PM2
+            {
+                if (f.dirRelOff == dir->relOff)
+                {
+                    children.push_back({f.name, false, f.startSector, f.fileSize});
+                }
+            }
             return children;
         }
 
@@ -624,7 +650,12 @@ namespace ps2x::vfi
 
                     // Read 4-byte uncompressed size header from start sector of itSz
                     std::vector<uint8_t> secBuf(2048);
-                    if (!IsoDisc::instance().readSectors(itSz->second.isoLsn, 1, secBuf.data()))
+                    const auto &szHost = itSz->second.hostData; // FEAT-PM2
+                    if (szHost && szHost->size() >= 4)
+                    {
+                        std::memcpy(secBuf.data(), szHost->data(), 4);
+                    }
+                    else if (szHost || !IsoDisc::instance().readSectors(itSz->second.isoLsn, 1, secBuf.data()))
                     {
                         std::fprintf(stderr, "[VFI] ERROR: Failed to read sector for .sz header of <%s>\n", szPath.c_str());
                         std::fflush(stderr);
@@ -701,7 +732,15 @@ namespace ps2x::vfi
                     uint64_t compSize = entry.rawFileSize;
                     uint32_t totalSec = static_cast<uint32_t>((compSize + 2047ull) / 2048ull);
                     std::vector<uint8_t> compBuf(static_cast<size_t>(totalSec) * 2048u);
-                    if (!IsoDisc::instance().readSectors(entry.isoLsn, totalSec, compBuf.data()))
+                    if (entry.hostData) // FEAT-PM2
+                    {
+                        if (compSize < 4 || compSize != entry.hostData->size())
+                        {
+                            return false;
+                        }
+                        std::memcpy(compBuf.data(), entry.hostData->data(), entry.hostData->size());
+                    }
+                    else if (!IsoDisc::instance().readSectors(entry.isoLsn, totalSec, compBuf.data()))
                     {
                         std::fprintf(stderr, "[VFI] ERROR: Failed to read %u compressed sectors for <%s>\n",
                                      totalSec, entry.fullPath.c_str());
@@ -710,6 +749,11 @@ namespace ps2x::vfi
                     }
 
                     uint32_t expectedUncomp = *reinterpret_cast<const uint32_t *>(compBuf.data());
+                    if (entry.hostData && expectedUncomp > 64u * 1024u * 1024u) // FEAT-PM2: bad host file
+                    {
+                        std::fprintf(stderr, "[VFI] ERROR: Bad size header in host file <%s>\n", entry.fullPath.c_str());
+                        return false;
+                    }
                     std::vector<uint8_t> uncompBuf(expectedUncomp);
                     unsigned long destLen = expectedUncomp;
                     unsigned long srcLen = static_cast<unsigned long>(compSize - 4);
@@ -736,6 +780,16 @@ namespace ps2x::vfi
                     clampedSize = (offset < it->second.size()) ? (it->second.size() - offset) : 0ull;
                 }
                 std::memcpy(dst, it->second.data() + offset, static_cast<size_t>(clampedSize));
+                return true;
+            }
+
+            if (entry.hostData) // FEAT-PM2
+            {
+                if (offset + clampedSize > entry.hostData->size())
+                {
+                    clampedSize = (offset < entry.hostData->size()) ? (entry.hostData->size() - offset) : 0ull;
+                }
+                std::memcpy(dst, entry.hostData->data() + offset, static_cast<size_t>(clampedSize));
                 return true;
             }
 
@@ -782,6 +836,96 @@ namespace ps2x::vfi
                 res += parts[i];
             }
             return res;
+        }
+
+        // FEAT-PM2: one extra folder per registered body, a copy of the base folder with some files replaced.
+        // The folder is reachable by path only; it is not added to m_dirs, so listing "player" does not show it.
+        void addPlayerBodies()
+        {
+            uint16_t nextRelOff = 0xFFFF;
+            ps2xPlayerBodiesVisit([&](const std::string &base, const std::string &newName, const auto &files)
+            {
+                const std::string root = "debug/us/player/";
+                const auto baseIt = m_dirsByPath.find(root + base);
+                if (baseIt == m_dirsByPath.end())
+                {
+                    ps2xSafeLog("[player] skipped body '%s': no base folder '%s'\n", newName.c_str(), base.c_str());
+                    return;
+                }
+                if (m_dirsByPath.count(root + newName) != 0)
+                {
+                    ps2xSafeLog("[player] skipped body '%s': folder already exists\n", newName.c_str());
+                    return;
+                }
+                const VfiDirEntry baseDir = baseIt->second;
+
+                std::vector<VfiEntry> copies;
+                for (const auto &f : m_files)
+                {
+                    if (f.dirRelOff == baseDir.relOff) copies.push_back(f);
+                }
+                for (const auto &[fileName, data] : files)
+                {
+                    const std::string wanted = normalizeGamePath(fileName.c_str());
+                    auto it = std::find_if(copies.begin(), copies.end(), [&](const VfiEntry &e)
+                                           { return normalizeGamePath(e.name.c_str()) == wanted; });
+                    if (it == copies.end())
+                    {
+                        ps2xSafeLog("[player] skipped body '%s': '%s' is not in folder '%s'\n",
+                                    newName.c_str(), fileName.c_str(), base.c_str());
+                        return;
+                    }
+                    it->hostData = data;
+                    it->fileSize = data->size();
+                }
+
+                while (m_dirs.count(nextRelOff) != 0) --nextRelOff;
+                const uint16_t relOff = nextRelOff--;
+                const size_t slash = baseDir.fullPath.rfind('/');
+                const std::string dirPath =
+                    (slash == std::string::npos ? std::string() : baseDir.fullPath.substr(0, slash + 1)) + newName;
+                m_dirsByPath[root + newName] = VfiDirEntry{dirPath, newName, relOff};
+
+                for (VfiEntry &e : copies)
+                {
+                    e.fullPath = dirPath + "/" + e.name;
+                    e.crc16 = computeCrc16(e.fullPath.c_str());
+                    e.dirRelOff = relOff;
+                    m_filesByPath[normalizeGamePath(e.fullPath.c_str())] = e;
+                    m_hostFiles.push_back(e);
+                }
+                ps2xPlayerBodyInstalled(newName);
+                ps2xSafeLog("[player] folder '%s' added (%zu files, %zu replaced)\n",
+                            dirPath.c_str(), copies.size(), files.size());
+            });
+        }
+
+        // FEAT-SEL1: existing files take the package's contents and size.
+        void addReplacements()
+        {
+            ps2xPlayerReplacementsVisit([&](const std::string &folder, const std::string &file, const auto &data)
+            {
+                const std::string path = normalizeGamePath(("debug/us/" + folder + "/" + file).c_str());
+                const auto it = m_filesByPath.find(path);
+                if (it == m_filesByPath.end())
+                {
+                    ps2xSafeLog("[player] skipped replacement '%s': no such file\n", path.c_str());
+                    return;
+                }
+                it->second.hostData = data;
+                it->second.fileSize = data->size();
+                for (auto &f : m_files) // the name search and the listings read this copy
+                {
+                    if (normalizeGamePath(f.fullPath.c_str()) == path)
+                    {
+                        f.hostData = data;
+                        f.fileSize = data->size();
+                    }
+                }
+                ps2xReplacementApplied(folder);
+                ps2xReplacementApplied(folder + "/" + file); // FEAT-SEL2: the single file answers too
+                ps2xSafeLog("[player] replaced '%s' (%zu bytes)\n", path.c_str(), data->size());
+            });
         }
 
         void runSelfTest()
@@ -851,6 +995,7 @@ namespace ps2x::vfi
         std::unordered_map<uint16_t, VfiDirRecord> m_dirs;
         std::unordered_map<std::string, VfiDirEntry> m_dirsByPath;
         std::vector<VfiEntry> m_files;
+        std::vector<VfiEntry> m_hostFiles; // FEAT-PM2: kept apart from the disc's files
         std::unordered_map<std::string, VfiEntry> m_filesByPath;
         std::mutex m_decompressMutex;
         std::unordered_map<std::string, std::vector<uint8_t>> m_decompressedCache;

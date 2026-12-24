@@ -1,0 +1,828 @@
+// FEAT-PM2: new characters with their own body folder (mods/players/players.txt).
+// The files are read once from disk; VfiArchive adds the folders, the hook below hands out their names.
+#include "ps2_runtime.h"
+#include "ps2_runtime_macros.h"
+#include "ps2_dcall.h" // FEAT-SAV1: g_currentExecutingFunction
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <set>
+#include <sstream>
+#include <string>
+#include <utility>
+#include <vector>
+
+extern void ps2xSafeLog(const char *fmt, ...);
+extern std::string ps2xGetVoiceSet(); // IsoDisc.cpp
+extern const char *ps2xCurrentWho(const uint8_t *rdram); // FEAT-ITM1: dev_console.cpp
+extern bool ps2xApplyWhoNow(uint8_t *rdram, const char *name); // FEAT-SAV1: dev_console.cpp
+
+// Same type as in VfiArchive.h: {file name in the folder, contents}.
+using Ps2xPlayerFiles = std::vector<std::pair<std::string, std::shared_ptr<const std::vector<uint8_t>>>>;
+
+namespace
+{
+constexpr uint32_t kBodyNameFnAddr = 0x0034A7FCu;
+constexpr uint32_t kBodyNameAddr = 0x00742250u;
+constexpr uint32_t kBodyNameSetAddr = 0x00742240u;
+constexpr uint32_t kBodyMainCharAddr = 0x00649910u;
+constexpr size_t kBodyNameBytes = 32u;
+constexpr uint64_t kMaxBodyFileBytes = 16ull * 1024 * 1024;
+
+// FEAT-ITM1: the item maker, the life jacket's number and the model name the game looks up for it.
+constexpr uint32_t kItemMakeAddr = 0x004D3474u;
+constexpr uint32_t kItemLifeJacket = 9u;
+constexpr uint32_t kJacketNameAddr = 0x006DEA38u;
+constexpr char kJacketBoy[] = "itm_1up_boy";
+constexpr char kJacketSpike[] = "itm_1up_spk";
+constexpr char kJacketJimmy[] = "itm_1up_jim";
+constexpr uint32_t kHeapPtrAddr = 0x00744DB4u;
+constexpr uint32_t kHeapLow = 0x00100000u;
+constexpr uint32_t kHeapHigh = 0x01FFFFFFu;
+constexpr uint32_t kHeapMaxNodes = 20000u;
+constexpr uint64_t kHeapUnit = 128u;
+
+// FEAT-SAV1: save slot buffers, the save screen's row and close functions, and the picture step call.
+constexpr uint32_t kSavePackAddr = 0x005319A8u;
+constexpr uint32_t kSaveRowAddr = 0x00530544u;
+constexpr uint32_t kSaveFrameAddr = 0x002B4904u;
+constexpr uint32_t kSaveFinishAddr = 0x0052F9DCu;
+constexpr uint32_t kSaveFaceName = 0x006F1DB0u;
+constexpr uint32_t kSaveJacketName = 0x006F2170u;
+constexpr uint32_t kSaveBytes = 0x2800u;
+constexpr uint32_t kSaveMagic = 0x00334753u;
+constexpr uint32_t kSaveMaxPacked = 0x27E0u;
+constexpr uint32_t kSaveTagOffset = 0x27F0u;
+constexpr uint32_t kSaveTagMagic = 0x57334541u; // "AE3W"
+constexpr uint32_t kSaveTagVersion = 1u;
+constexpr uint32_t kSaveSlots = 6u;
+// Ids are stored in saves: id = index + 1, never renumber.
+constexpr const char *kSaveWho[] = {"kei", "yumi", "spike", "spike_ae2", "jimmy"};
+constexpr uint32_t kSaveWhoCount = static_cast<uint32_t>(sizeof(kSaveWho) / sizeof(kSaveWho[0]));
+
+struct Body
+{
+    std::string character;
+    std::string base;
+    std::string newName;
+    Ps2xPlayerFiles files;
+    bool bad = false;
+};
+
+// FEAT-SEL1: single files of existing folders, swapped for a file of the package.
+struct Replacement
+{
+    std::string folder;
+    std::string file;
+    std::shared_ptr<const std::vector<uint8_t>> data;
+};
+
+std::once_flag s_loadOnce;
+std::vector<Replacement> s_replacements; // FEAT-SEL1: read only after s_loadOnce
+std::set<std::string> s_replaced;        // FEAT-SEL1: folders with a replaced file, under s_installedMutex
+std::vector<Body> s_bodies; // read only after s_loadOnce
+
+std::mutex s_installedMutex;
+std::set<std::string> s_installed; // new names whose folder the archive really has
+
+PS2Runtime::RecompiledFunction s_origBodyName = nullptr;
+std::string s_lastAnswer = "b_nrm"; // guest thread only
+
+// FEAT-ITM1: guest thread only.
+PS2Runtime::RecompiledFunction s_origItemMake = nullptr;
+const char *s_lastJacket = nullptr;
+bool s_jacketOddLogged = false;
+uint64_t s_smallestLargestFree = UINT64_MAX;
+
+// FEAT-SAV1: guest thread only.
+PS2Runtime::RecompiledFunction s_origSavePack = nullptr;
+PS2Runtime::RecompiledFunction s_origSaveRow = nullptr;
+PS2Runtime::RecompiledFunction s_origSaveFinish = nullptr;
+int s_rowSlot = -1;     // slot under the cursor, -1 when empty or unknown
+std::string s_rowWho;   // that slot's tag, empty when it has none
+
+bool validName(const std::string &name)
+{
+    return !name.empty() && name.size() < kBodyNameBytes &&
+           name.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_") == std::string::npos;
+}
+
+bool validFileName(const std::string &name)
+{
+    return !name.empty() && name != "." && name.find("..") == std::string::npos &&
+           name.find_first_of("/\\:") == std::string::npos;
+}
+
+bool validPath(const std::string &path)
+{
+    return !path.empty() && path.front() != '/' && path.find("..") == std::string::npos &&
+           path.find_first_of("\\:") == std::string::npos;
+}
+
+// Returns nullptr on success, otherwise why the file is refused.
+const char *readBodyFile(const std::filesystem::path &file, uint64_t size,
+                         std::shared_ptr<const std::vector<uint8_t>> &out)
+{
+    if (size == 0 || size > kMaxBodyFileBytes)
+    {
+        return "size out of range";
+    }
+    std::ifstream in(file, std::ios::binary | std::ios::ate);
+    if (!in)
+    {
+        return "cannot open the file";
+    }
+    if (static_cast<std::streamoff>(in.tellg()) != static_cast<std::streamoff>(size))
+    {
+        return "file length differs from listed size";
+    }
+    auto data = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(size));
+    in.seekg(0, std::ios::beg);
+    if (!in.read(reinterpret_cast<char *>(data->data()), static_cast<std::streamsize>(size)))
+    {
+        return "cannot read the file";
+    }
+    out = std::move(data);
+    return nullptr;
+}
+
+void loadRegistry()
+{
+    const char *env = std::getenv("PS2X_PLAYERMODEL");
+    if (env && std::strcmp(env, "0") == 0)
+    {
+        ps2xSafeLog("[player] off: PS2X_PLAYERMODEL=0\n");
+        return;
+    }
+
+    const std::filesystem::path dir = std::filesystem::path("mods") / "players";
+    std::ifstream list(dir / "players.txt");
+    if (!list)
+    {
+        return;
+    }
+
+    struct FileLine
+    {
+        std::string newName, fileName, path;
+        uint64_t size = 0;
+        bool malformed = false;
+        std::string text;
+    };
+    std::vector<Body> bodies;
+    std::vector<FileLine> fileLines;
+    std::vector<Replacement> replacements; // FEAT-SEL1
+    std::set<std::string> badFolders;      // FEAT-SEL1
+
+    std::string line;
+    while (std::getline(list, line))
+    {
+        const size_t start = line.find_first_not_of(" \t\r");
+        if (start == std::string::npos || line[start] == '#')
+        {
+            continue;
+        }
+
+        std::istringstream fields(line);
+        std::string kind, extra;
+        fields >> kind;
+        if (kind == "body")
+        {
+            Body body;
+            if (!(fields >> body.character >> body.base >> body.newName) || (fields >> extra) ||
+                !validName(body.character) || !validName(body.base) || !validName(body.newName))
+            {
+                ps2xSafeLog("[player] dropped line '%s': malformed body line\n", line.c_str());
+                continue;
+            }
+            if (body.newName == body.base)
+            {
+                ps2xSafeLog("[player] dropped body '%s': same name as the base\n", body.newName.c_str());
+                continue;
+            }
+            const bool duplicate = std::any_of(bodies.begin(), bodies.end(),
+                                               [&](const Body &b) { return b.newName == body.newName; });
+            if (duplicate)
+            {
+                ps2xSafeLog("[player] dropped line '%s': duplicate new name\n", line.c_str());
+                continue;
+            }
+            bodies.push_back(std::move(body));
+        }
+        else if (kind == "file")
+        {
+            FileLine file;
+            file.text = line;
+            fields >> file.newName;
+            file.malformed = !(fields >> file.fileName >> file.path >> file.size) || (fields >> extra);
+            fileLines.push_back(std::move(file));
+        }
+        else if (kind == "replace") // FEAT-SEL1: replace <folder> <file> <path> <size>
+        {
+            Replacement rep;
+            std::string path;
+            uint64_t size = 0;
+            const char *why = nullptr;
+            fields >> rep.folder;
+            if (!(fields >> rep.file >> path >> size) || (fields >> extra))
+            {
+                why = "malformed replace line";
+            }
+            else if (!validPath(rep.folder))
+            {
+                why = "unsafe folder";
+            }
+            else if (!validFileName(rep.file))
+            {
+                why = "unsafe file name";
+            }
+            else if (!validPath(path))
+            {
+                why = "unsafe path";
+            }
+            else if (std::any_of(replacements.begin(), replacements.end(), [&](const Replacement &r)
+                                 { return r.folder == rep.folder && r.file == rep.file; }))
+            {
+                why = "file listed twice";
+            }
+            else
+            {
+                why = readBodyFile(dir / path, size, rep.data);
+            }
+
+            if (why)
+            {
+                badFolders.insert(rep.folder);
+                ps2xSafeLog("[player] dropped replacements of '%s': %s (line '%s')\n",
+                            rep.folder.c_str(), why, line.c_str());
+                continue;
+            }
+            replacements.push_back(std::move(rep));
+        }
+        else
+        {
+            ps2xSafeLog("[player] dropped line '%s': unknown keyword\n", line.c_str());
+        }
+    }
+
+    for (const FileLine &file : fileLines)
+    {
+        const auto body = std::find_if(bodies.begin(), bodies.end(),
+                                       [&](const Body &b) { return b.newName == file.newName; });
+        if (body == bodies.end())
+        {
+            ps2xSafeLog("[player] dropped line '%s': no such body\n", file.text.c_str());
+            continue;
+        }
+        if (body->bad)
+        {
+            continue;
+        }
+
+        const char *why = nullptr;
+        std::shared_ptr<const std::vector<uint8_t>> data;
+        if (file.malformed)
+        {
+            why = "malformed file line";
+        }
+        else if (!validFileName(file.fileName))
+        {
+            why = "unsafe file name";
+        }
+        else if (!validPath(file.path))
+        {
+            why = "unsafe path";
+        }
+        else if (std::any_of(body->files.begin(), body->files.end(),
+                             [&](const auto &f) { return f.first == file.fileName; }))
+        {
+            why = "file listed twice";
+        }
+        else
+        {
+            why = readBodyFile(dir / file.path, file.size, data);
+        }
+
+        if (why)
+        {
+            body->bad = true;
+            ps2xSafeLog("[player] dropped body '%s': %s (line '%s')\n",
+                        body->newName.c_str(), why, file.text.c_str());
+            continue;
+        }
+        body->files.emplace_back(file.fileName, std::move(data));
+    }
+
+    for (Body &body : bodies)
+    {
+        if (body.bad)
+        {
+            continue;
+        }
+        if (body.files.empty())
+        {
+            ps2xSafeLog("[player] dropped body '%s': no files listed\n", body.newName.c_str());
+            continue;
+        }
+        ps2xSafeLog("[player] registered body '%s' for '%s' (base '%s', %zu files)\n",
+                    body.newName.c_str(), body.character.c_str(), body.base.c_str(), body.files.size());
+        s_bodies.push_back(std::move(body));
+    }
+
+    for (Replacement &rep : replacements) // FEAT-SEL1
+    {
+        if (badFolders.count(rep.folder) == 0)
+        {
+            s_replacements.push_back(std::move(rep));
+        }
+    }
+}
+
+const std::vector<Body> &registeredBodies()
+{
+    std::call_once(s_loadOnce, loadRegistry);
+    return s_bodies;
+}
+} // namespace
+
+void ps2xPlayerBodiesVisit(const std::function<void(const std::string &base, const std::string &newName,
+                                                    const Ps2xPlayerFiles &files)> &visit)
+{
+    for (const Body &body : registeredBodies())
+    {
+        visit(body.base, body.newName, body.files);
+    }
+}
+
+void ps2xPlayerBodyInstalled(const std::string &newName)
+{
+    std::lock_guard<std::mutex> lock(s_installedMutex);
+    s_installed.insert(newName);
+}
+
+// FEAT-SEL1
+void ps2xPlayerReplacementsVisit(const std::function<void(const std::string &folder, const std::string &file,
+                                                          const std::shared_ptr<const std::vector<uint8_t>> &data)> &visit)
+{
+    registeredBodies(); // reads players.txt once
+    const char *env = std::getenv("PS2X_SELECTROOM");
+    const bool roomOff = env && std::strcmp(env, "0") == 0;
+    for (const Replacement &rep : s_replacements)
+    {
+        // With the room off its menu files stay the disc's.
+        if (roomOff && rep.folder == "etc/charselect")
+        {
+            continue;
+        }
+        visit(rep.folder, rep.file, rep.data);
+    }
+}
+
+void ps2xReplacementApplied(const std::string &folder) // FEAT-SEL1
+{
+    std::lock_guard<std::mutex> lock(s_installedMutex);
+    s_replaced.insert(folder);
+}
+
+bool ps2xReplacementInstalled(const std::string &folder) // FEAT-SEL1
+{
+    std::lock_guard<std::mutex> lock(s_installedMutex);
+    return s_replaced.count(folder) != 0;
+}
+
+std::string ps2xPlayerBody(const std::string &base)
+{
+    const std::string set = ps2xGetVoiceSet();
+    for (const Body &body : registeredBodies())
+    {
+        if (body.base == base && (set == body.character || set.rfind(body.character + "_", 0) == 0))
+        {
+            return body.newName;
+        }
+    }
+    return std::string();
+}
+
+namespace
+{
+void bodyNameHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+{
+    uint32_t mainChar = 0;
+    std::memcpy(&mainChar, rdram + kBodyMainCharAddr, sizeof(mainChar));
+    if (ctx->pc != kBodyNameFnAddr || mainChar != 0u)
+    {
+        s_origBodyName(rdram, ctx, runtime);
+        return;
+    }
+
+    std::string name = ps2xPlayerBody("b_nrm");
+    if (!name.empty())
+    {
+        std::lock_guard<std::mutex> lock(s_installedMutex);
+        if (s_installed.count(name) == 0)
+        {
+            name.clear();
+        }
+    }
+
+    const std::string answer = name.empty() ? std::string("b_nrm") : name;
+    if (answer != s_lastAnswer)
+    {
+        s_lastAnswer = answer;
+        ps2xSafeLog("[player] body '%s' for set '%s'\n", answer.c_str(), ps2xGetVoiceSet().c_str());
+    }
+
+    if (name.empty())
+    {
+        s_origBodyName(rdram, ctx, runtime);
+        return;
+    }
+
+    char padded[kBodyNameBytes]{};
+    std::memcpy(padded, name.data(), name.size()); // validName keeps it below 32
+    std::memcpy(rdram + kBodyNameAddr, padded, sizeof(padded));
+    rdram[kBodyNameSetAddr] = 1u;
+    SET_GPR_S32(ctx, 2, static_cast<int32_t>(kBodyNameAddr));
+    ctx->pc = GPR_U32(ctx, 31);
+}
+
+// FEAT-ITM1: a word of the game's heap list; false when the pointer is outside it.
+bool readHeapWord(const uint8_t *rdram, uint32_t addr, uint32_t &out)
+{
+    if (addr < kHeapLow || addr > kHeapHigh - 3u)
+    {
+        return false;
+    }
+    std::memcpy(&out, rdram + addr, sizeof(out));
+    return true;
+}
+
+// FEAT-ITM1: read only. Logs when the largest free block reaches a new low by 64 KB or more.
+void logLargestFreeBlock(const uint8_t *rdram)
+{
+    uint32_t head = 0u, node = 0u;
+    std::memcpy(&head, rdram + kHeapPtrAddr, sizeof(head));
+    if (!readHeapWord(rdram, head, node))
+    {
+        return;
+    }
+    uint64_t largest = 0u;
+    for (uint32_t steps = 0u; node != head; ++steps)
+    {
+        uint32_t next = 0u, units = 0u;
+        // A walk that cannot be finished gives no figure.
+        if (steps >= kHeapMaxNodes || !readHeapWord(rdram, node, next) || !readHeapWord(rdram, node + 8u, units))
+        {
+            return;
+        }
+        largest = std::max(largest, static_cast<uint64_t>(units) * kHeapUnit);
+        node = next;
+    }
+    if (s_smallestLargestFree == UINT64_MAX || largest + 64u * 1024u <= s_smallestLargestFree)
+    {
+        s_smallestLargestFree = largest;
+        ps2xSafeLog("[item] memory: largest free block %llu KB\n", static_cast<unsigned long long>(largest / 1024u));
+    }
+}
+
+// FEAT-ITM1: puts the current character's jacket model name in place before the item maker looks it up.
+void setJacketName(uint8_t *rdram)
+{
+    uint8_t *at = rdram + kJacketNameAddr;
+    if (std::memcmp(at, kJacketBoy, sizeof(kJacketBoy)) != 0 &&
+        std::memcmp(at, kJacketSpike, sizeof(kJacketSpike)) != 0 &&
+        std::memcmp(at, kJacketJimmy, sizeof(kJacketJimmy)) != 0)
+    {
+        if (!s_jacketOddLogged)
+        {
+            s_jacketOddLogged = true;
+            ps2xSafeLog("[item] life jacket name is not as expected, left alone\n");
+        }
+        return;
+    }
+
+    const char *name = kJacketBoy;
+    const char *who = ps2xCurrentWho(rdram);
+    if (who && ps2xReplacementInstalled("static/character.pck.sz"))
+    {
+        if (std::strcmp(who, "spike") == 0 || std::strcmp(who, "spike_ae2") == 0)
+        {
+            name = kJacketSpike;
+        }
+        else if (std::strcmp(who, "jimmy") == 0)
+        {
+            name = kJacketJimmy;
+        }
+    }
+    std::memcpy(at, name, sizeof(kJacketBoy) - 1u);
+    if (name != s_lastJacket)
+    {
+        s_lastJacket = name;
+        ps2xSafeLog("[item] life jacket '%s'\n", name);
+    }
+}
+
+void itemMakeHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+{
+    if (ctx->pc == kItemMakeAddr && GPR_U32(ctx, 5) == kItemLifeJacket)
+    {
+        setJacketName(rdram);
+        logLargestFreeBlock(rdram);
+    }
+    s_origItemMake(rdram, ctx, runtime);
+}
+
+// FEAT-SAV1: rdram offset of a guest block, or false when it does not lie in main memory.
+bool saveRange(uint32_t addr, uint32_t size, uint32_t &out)
+{
+    out = addr & 0x1FFFFFFFu;
+    return out >= kHeapLow && out <= kHeapHigh && size <= kHeapHigh + 1u - out;
+}
+
+bool saveWord(const uint8_t *rdram, uint32_t addr, uint32_t &out)
+{
+    uint32_t at = 0u;
+    if (!saveRange(addr, 4u, at))
+    {
+        return false;
+    }
+    std::memcpy(&out, rdram + at, sizeof(out));
+    return true;
+}
+
+// Reflected CRC-32 without the final inversion, as the game stores it.
+uint32_t saveChecksum(const uint8_t *data, size_t size)
+{
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0; i < size; ++i)
+    {
+        crc ^= data[i];
+        for (int bit = 0; bit < 8; ++bit)
+        {
+            crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
+        }
+    }
+    return crc;
+}
+
+// Runs a hooked original until it is back at its caller (same loop as char_select.cpp).
+bool runOriginal(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, PS2Runtime::RecompiledFunction first,
+                 uint32_t entry)
+{
+    const uint32_t ra = GPR_U32(ctx, 31);
+    const uint32_t savedExecFn = g_currentExecutingFunction;
+    ctx->pc = entry;
+    g_currentExecutingFunction = entry;
+    first(rdram, ctx, runtime);
+    if (ctx->pc == entry)
+    {
+        ctx->pc = ra;
+    }
+    uint32_t steps = 0;
+    while (ctx->pc != ra && ctx->pc != 0u && !runtime->isStopRequested() && steps < 200000u)
+    {
+        const uint32_t pc = ctx->pc;
+        if (!runtime->hasFunction(pc))
+        {
+            break;
+        }
+        auto fn = runtime->lookupFunction(pc);
+        if (!fn)
+        {
+            break;
+        }
+        ++steps;
+        g_currentExecutingFunction = pc;
+        fn(rdram, ctx, runtime);
+    }
+    g_currentExecutingFunction = savedExecFn;
+    return ctx->pc == ra;
+}
+
+// Picture step of a named part of a layout; scratch stack below sp, the context is restored afterwards.
+void setPictureStep(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t layout, uint32_t name,
+                    float step)
+{
+    if (!runtime->hasFunction(kSaveFrameAddr))
+    {
+        return;
+    }
+    auto fn = runtime->lookupFunction(kSaveFrameAddr);
+    if (!fn)
+    {
+        return;
+    }
+    const R5900Context saved = *ctx;
+    const uint32_t sp = (GPR_U32(ctx, 29) - 0x200u) & ~0xFu;
+    SET_GPR_S32(ctx, 29, static_cast<int32_t>(sp));
+    SET_GPR_S32(ctx, 4, static_cast<int32_t>(layout));
+    SET_GPR_S32(ctx, 5, static_cast<int32_t>(name));
+    ctx->f[12] = step;
+    runOriginal(rdram, ctx, runtime, fn, kSaveFrameAddr);
+    *ctx = saved;
+}
+
+void savePackHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+{
+    if (ctx->pc != kSavePackAddr)
+    {
+        s_origSavePack(rdram, ctx, runtime);
+        return;
+    }
+    const uint32_t buffer = GPR_U32(ctx, 4);
+    const uint32_t data = GPR_U32(ctx, 5);
+    if (!runOriginal(rdram, ctx, runtime, s_origSavePack, kSavePackAddr))
+    {
+        ps2xSafeLog("[save] not tagged: pack did not return\n");
+        return;
+    }
+    uint32_t at = 0u, used = 0u, packed = 0u;
+    if (data == 0u || !saveRange(buffer, kSaveBytes, at))
+    {
+        return;
+    }
+    std::memcpy(&used, rdram + at + 8u, sizeof(used));
+    std::memcpy(&packed, rdram + at + 0xCu, sizeof(packed));
+    const char *who = ps2xCurrentWho(rdram);
+    if (used == 0u || packed > kSaveMaxPacked || !who)
+    {
+        return;
+    }
+    for (uint32_t i = 0; i < kSaveWhoCount; ++i)
+    {
+        if (std::strcmp(who, kSaveWho[i]) != 0)
+        {
+            continue;
+        }
+        const uint32_t tag[4] = {kSaveTagMagic, kSaveTagVersion, i + 1u, 0u};
+        std::memcpy(rdram + at + kSaveTagOffset, tag, sizeof(tag));
+        const uint32_t crc = saveChecksum(rdram + at + 4u, kSaveBytes - 4u);
+        std::memcpy(rdram + at, &crc, sizeof(crc));
+        ps2xSafeLog("[save] tagged '%s'\n", who);
+        return;
+    }
+}
+
+// Remembers the slot under the cursor and shows the face and jacket of its tag.
+void showRowCharacter(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t obj)
+{
+    s_rowSlot = -1;
+    s_rowWho.clear();
+
+    uint32_t slot = 0u, list = 0u, buffer = 0u, at = 0u;
+    if (!saveWord(rdram, obj + 0x70u, slot) || slot >= kSaveSlots || !saveWord(rdram, obj + 4u, list) ||
+        list == 0u || !saveWord(rdram, list + slot * 0x10u + 0x48u, buffer) || !saveRange(buffer, kSaveBytes, at))
+    {
+        return;
+    }
+    uint32_t magic = 0u, used = 0u, tag[3]{};
+    std::memcpy(&magic, rdram + at + 4u, sizeof(magic));
+    std::memcpy(&used, rdram + at + 8u, sizeof(used));
+    if (magic != kSaveMagic || used == 0u)
+    {
+        return;
+    }
+    s_rowSlot = static_cast<int>(slot);
+    std::memcpy(tag, rdram + at + kSaveTagOffset, sizeof(tag));
+    const uint32_t id = tag[2];
+    if (tag[0] != kSaveTagMagic || tag[1] != kSaveTagVersion || id == 0u || id > kSaveWhoCount)
+    {
+        return;
+    }
+    s_rowWho = kSaveWho[id - 1u];
+
+    // Steps: 2 = Spike, 3 = Jimmy. The others keep what the game set.
+    if (id < 3u || !ps2xReplacementInstalled("etc/memorycard/ui.pck.sz"))
+    {
+        return;
+    }
+    const float step = id == 5u ? 3.0f : 2.0f;
+    uint32_t face = 0u, jacket = 0u;
+    if (saveWord(rdram, obj + 0xCu, face) && face != 0u)
+    {
+        setPictureStep(rdram, ctx, runtime, face, kSaveFaceName, step);
+    }
+    if (saveWord(rdram, obj + 0x10u, jacket) && jacket != 0u)
+    {
+        setPictureStep(rdram, ctx, runtime, jacket, kSaveJacketName, step);
+    }
+}
+
+void saveRowHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+{
+    if (ctx->pc != kSaveRowAddr)
+    {
+        s_origSaveRow(rdram, ctx, runtime);
+        return;
+    }
+    const uint32_t obj = GPR_U32(ctx, 4);
+    if (runOriginal(rdram, ctx, runtime, s_origSaveRow, kSaveRowAddr))
+    {
+        showRowCharacter(rdram, ctx, runtime, obj);
+    }
+}
+
+void saveFinishHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+{
+    if (ctx->pc != kSaveFinishAddr)
+    {
+        s_origSaveFinish(rdram, ctx, runtime);
+        return;
+    }
+    // Read before the original closes the screen.
+    const uint32_t card = GPR_U32(ctx, 4);
+    uint32_t open = 0u, flagAddr = 0u, flagAt = 0u;
+    const bool loaded = card != 0u && saveWord(rdram, card + 0x10u, open) && open != 0u &&
+                        saveWord(rdram, card + 0x34u, flagAddr) && flagAddr != 0u &&
+                        saveRange(flagAddr, 1u, flagAt) && rdram[flagAt] != 0u;
+
+    const bool returned = runOriginal(rdram, ctx, runtime, s_origSaveFinish, kSaveFinishAddr);
+    if (returned && loaded)
+    {
+        uint32_t mc = 0u;
+        std::memcpy(&mc, rdram + kBodyMainCharAddr, sizeof(mc));
+        std::string who = s_rowWho;
+        if (who.empty() || (who == "yumi") != (mc == 1u))
+        {
+            who = mc == 1u ? "yumi" : "kei";
+        }
+        const bool applied = ps2xApplyWhoNow(rdram, who.c_str());
+        ps2xSafeLog("[save] loaded slot %d tag '%s' -> '%s'%s\n", s_rowSlot,
+                    s_rowWho.empty() ? "none" : s_rowWho.c_str(), who.c_str(), applied ? "" : " (not applied)");
+    }
+    else if (!returned)
+    {
+        ps2xSafeLog("[save] close did not return, character left as is\n");
+    }
+    s_rowSlot = -1;
+    s_rowWho.clear();
+}
+
+bool installSaveHook(PS2Runtime &rt, uint32_t addr, PS2Runtime::RecompiledFunction &orig,
+                     PS2Runtime::RecompiledFunction hook)
+{
+    orig = rt.hasFunction(addr) ? rt.lookupFunction(addr) : nullptr;
+    if (!orig || !rt.replaceFunction(addr, hook))
+    {
+        ps2xSafeLog("[save] not installed: hook 0x%x failed\n", addr);
+        return false;
+    }
+    return true;
+}
+
+void installSaveHooks(PS2Runtime &rt)
+{
+    const char *env = std::getenv("PS2X_SAVE_WHO");
+    if (env && std::strcmp(env, "0") == 0)
+    {
+        ps2xSafeLog("[save] off: PS2X_SAVE_WHO=0\n");
+        return;
+    }
+    const bool pack = installSaveHook(rt, kSavePackAddr, s_origSavePack, &savePackHook);
+    const bool row = installSaveHook(rt, kSaveRowAddr, s_origSaveRow, &saveRowHook);
+    const bool finish = installSaveHook(rt, kSaveFinishAddr, s_origSaveFinish, &saveFinishHook);
+    if (pack && row && finish)
+    {
+        ps2xSafeLog("[save] install ok\n");
+    }
+}
+} // namespace
+
+void ps2xPlayerRegistryInstall(PS2Runtime &rt)
+{
+    if (!registeredBodies().empty())
+    {
+        s_origBodyName = rt.hasFunction(kBodyNameFnAddr) ? rt.lookupFunction(kBodyNameFnAddr) : nullptr;
+        if (!s_origBodyName || !rt.replaceFunction(kBodyNameFnAddr, &bodyNameHook))
+        {
+            ps2xSafeLog("[player] not installed: hook 0x%x failed\n", kBodyNameFnAddr);
+        }
+        else
+        {
+            ps2xSafeLog("[player] install ok\n");
+        }
+    }
+
+    installSaveHooks(rt); // FEAT-SAV1
+
+    const char *env = std::getenv("PS2X_LIFE_ITEM"); // FEAT-ITM1
+    if (env && std::strcmp(env, "0") == 0)
+    {
+        ps2xSafeLog("[item] off: PS2X_LIFE_ITEM=0\n");
+        return;
+    }
+    s_origItemMake = rt.hasFunction(kItemMakeAddr) ? rt.lookupFunction(kItemMakeAddr) : nullptr;
+    if (!s_origItemMake || !rt.replaceFunction(kItemMakeAddr, &itemMakeHook))
+    {
+        ps2xSafeLog("[item] not installed: hook 0x%x failed\n", kItemMakeAddr);
+        return;
+    }
+    ps2xSafeLog("[item] install ok\n");
+}

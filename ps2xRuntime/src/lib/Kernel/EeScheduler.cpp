@@ -6,6 +6,7 @@ void ps2xSafeLog(const char *fmt, ...);
 void ps2xSpu2GuestVblank(); // FIX-AU4
 void ps2xCid1Vblank(); // FIX-AU5
 bool ps2xLevelHoldActive(); // FEAT-T110
+bool ps2xLoadScreenHoldGuest(); // FEAT-LS4 (dev/loading_screen.cpp): lock free, never true for more than 2.5 s
 namespace ps2x::iop
 {
     struct Sg2DiagSnapshot
@@ -2816,7 +2817,7 @@ void EeScheduler::processDueDeadlines()
         {
             if (scheduled.event.type == EeEventType::VBlankStart)
             {
-                if (!m_stopRequested.load(std::memory_order_acquire) && ::ps2xLevelHoldActive()) // FEAT-T110
+                if (!m_stopRequested.load(std::memory_order_acquire) && (::ps2xLevelHoldActive() || ::ps2xLoadScreenHoldGuest())) // FEAT-T110 // FEAT-LS4
                 {
                     ps2x::iop::Sg2DiagSnapshot sg2Before{};
                     ps2x::iop::getSg2DiagSnapshot(sg2Before);
@@ -2825,10 +2826,10 @@ void EeScheduler::processDueDeadlines()
                     uint64_t holdCycleRem = 0u;
                     constexpr uint64_t kMaxStepNs = 20000000ull;
                     constexpr uint64_t kSubStepEeCycles = (EeScheduler::kEeClockHz + 999ull) / 1000ull;
-                    while (!m_stopRequested.load(std::memory_order_acquire) && ::ps2xLevelHoldActive())
+                    while (!m_stopRequested.load(std::memory_order_acquire) && (::ps2xLevelHoldActive() || ::ps2xLoadScreenHoldGuest()))
                     {
                         std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                        if (m_stopRequested.load(std::memory_order_acquire) || !::ps2xLevelHoldActive())
+                        if (m_stopRequested.load(std::memory_order_acquire) || !(::ps2xLevelHoldActive() || ::ps2xLoadScreenHoldGuest()))
                             break;
                         const auto nowTp = std::chrono::steady_clock::now();
                         uint64_t dtNs = static_cast<uint64_t>(std::max<int64_t>(
@@ -2840,7 +2841,7 @@ void EeScheduler::processDueDeadlines()
                         const uint64_t eeCycles = num / 1000000000ull;
                         holdCycleRem = num % 1000000000ull;
                         uint64_t remaining = eeCycles;
-                        while (remaining > 0u && !m_stopRequested.load(std::memory_order_acquire) && ::ps2xLevelHoldActive())
+                        while (remaining > 0u && !m_stopRequested.load(std::memory_order_acquire) && (::ps2xLevelHoldActive() || ::ps2xLoadScreenHoldGuest()))
                         {
                             const uint64_t step = std::min(remaining, kSubStepEeCycles);
                             m_runtime.advanceIopEeCycles(step);

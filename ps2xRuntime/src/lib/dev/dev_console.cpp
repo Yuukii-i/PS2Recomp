@@ -55,7 +55,17 @@ extern std::atomic<uint64_t> g_nativeDrawFallbackReasons[5]; // NATIVE-DRAW1
 extern const char *const kNativeDrawFallbackNames[5];      // NATIVE-DRAW1
 std::atomic<uint32_t> g_devWarpSeq{0u};        // PROBE-RD78
 extern void ps2xCharSelectInstall(PS2Runtime &rt); // FEAT-CS1
+extern void ps2xPlayerRegistryInstall(PS2Runtime &rt); // FEAT-PM2
+extern void ps2xSelectRoomInstall(PS2Runtime &rt); // FEAT-SEL1
+bool ps2xApplyWhoNow(uint8_t *rdram, const char *name); // FEAT-SEL1
 bool ps2xRequestWho(const char *name);             // FEAT-CS1
+const char *ps2xCurrentWho(const uint8_t *rdram);  // FEAT-LS2
+// FEAT-LS2 (dev/loading_screen.cpp). FEAT-LS4: style 0 = cover (character change), 1 = bare (area load).
+extern void ps2xLoadScreenBegin(const char *hero, int style = 0, const char *from = nullptr, const char *to = nullptr);
+extern void ps2xLoadScreenStage(const char *stage); // FEAT-LS4: for the gap log
+extern void ps2xLoadScreenSceneStarted(); // FEAT-LS2
+extern void ps2xLoadScreenAreaRunning();  // FEAT-LS2
+extern void ps2xLoadScreenCancel();       // FEAT-LS2
 
 namespace
 {
@@ -201,6 +211,12 @@ constexpr int kWhoNone = -1;       // FEAT-WHO1: plain reload
 constexpr int kWhoNext = -2;       // FEAT-WHO1: resolved on the guest thread
 int s_pendingWho = kWhoNone;       // FEAT-WHO1: under s_reloadMutex
 
+// FEAT-SEL1: true when the entry asks for a voice set that is not the current one.
+bool whoNeedsVoiceSet(const WhoEntry &entry)
+{
+    return entry.voiceSet[0] != '\0' && ps2xGetVoiceSet() != entry.voiceSet;
+}
+
 std::atomic<bool> s_wherePending{false};      // DEV-TP1
 std::mutex s_tpMutex;                         // DEV-TP1
 PendingTp s_pendingTp;                        // DEV-TP1
@@ -286,6 +302,7 @@ char s_activeStage[32]{};                // FEAT-DF
 char s_activeSpawn[32]{};                // FEAT-DF
 
 constexpr uint32_t kSceneStartFn = 0x004DDFA4u;      // FEAT-RL1
+constexpr uint32_t kBriefingStartFn = 0x004E5E54u;   // FEAT-SEL4: the level briefing's scene start
 constexpr uint32_t kFlagTableFn = 0x00271764u;       // FEAT-RL1
 constexpr uint32_t kFlagReadFn = 0x003714A0u;        // FEAT-RL1
 constexpr uint32_t kContinueSceneFn = 0x0020C3F8u;   // FEAT-RL1
@@ -306,6 +323,7 @@ enum class ReloadState : uint8_t // FEAT-RL1: one value per guest call
 };
 
 PS2Runtime::RecompiledFunction s_origSceneStart = nullptr; // FEAT-RL1
+PS2Runtime::RecompiledFunction s_origBriefingStart = nullptr; // FEAT-SEL4
 ReloadState s_reloadState = ReloadState::Idle;             // FEAT-RL1
 SavedGuestRegs s_savedReloadRegs{};                        // FEAT-RL1
 uint32_t s_reloadAreaObj = 0u;                             // FEAT-RL1
@@ -332,7 +350,11 @@ constexpr uint32_t kGirlSamplesFlagAddr = 0x00697F8Cu;     // FEAT-WHO1
 std::string s_reloadWantSet;                               // FEAT-WHO1: chosen by `who`, not yet queued
 std::string s_reloadArmedSet;                              // FEAT-WHO1: applied when the queued scene starts
 std::string s_whoChainSet;                                 // FEAT-WHO1: set of the running chain
+std::string s_whoRoomSet; // FEAT-SEL1: picked in the character room, bank replaced at the next scene start
 WhoVoiceState s_whoState = WhoVoiceState::Idle;            // FEAT-WHO1
+// FEAT-SEL4: the scene start the running chain belongs to.
+uint32_t s_whoChainEntry = 0u;
+PS2Runtime::RecompiledFunction s_whoChainOrig = nullptr;
 SavedGuestRegs s_savedWhoRegs{};                           // FEAT-WHO1
 
 void copyZeroPadded32(char (&dst)[32], const std::string &src) // FEAT-DF
@@ -2007,7 +2029,7 @@ void devConsoleRunReload(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
             }
             const WhoEntry &entry = kWhoRoster[who];
             want = entry.mc;
-            if (entry.voiceSet[0] != '\0' && ps2xGetVoiceSet() != entry.voiceSet)
+            if (whoNeedsVoiceSet(entry)) // FEAT-SEL1
             {
                 s_reloadWantSet = entry.voiceSet;
             }
@@ -2017,6 +2039,7 @@ void devConsoleRunReload(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         char prefix[128]{};
         std::snprintf(prefix, sizeof(prefix), "[reload] start area='%s' mc=%u want=%u", areaName, mc, want);
         logReloadStatus(prefix, rdram, ctx, runtime);
+        ps2xLoadScreenBegin(who != kWhoNone ? kWhoRoster[who].name : ps2xCurrentWho(rdram), 0); // FEAT-LS2
 
         saveGuestRegs(s_savedReloadRegs, ctx);
         s_reloadAreaObj = area;
@@ -2100,6 +2123,7 @@ void devConsoleRunReload(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     if (obj == 0u || queued != 0u)
     {
         ps2xSafeLog("[reload] error: not queued, obj=0x%08x area+0x68=0x%08x\n", obj, queued);
+        ps2xLoadScreenCancel(); // FEAT-LS2
     }
     else
     {
@@ -2115,18 +2139,21 @@ void devConsoleRunReload(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
 }
 
 // FEAT-WHO1: start (first call, state Idle) or resume the voice bank replacement, then run the
-// original scene start exactly once.
-void devConsoleRunVoiceSwap(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+// original scene start exactly once. FEAT-SEL4: `entry` / `orig` count only when the chain starts.
+void devConsoleRunVoiceSwap(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t entry,
+                            PS2Runtime::RecompiledFunction orig)
 {
     if (s_whoState == WhoVoiceState::Idle)
     {
+        s_whoChainEntry = entry;
+        s_whoChainOrig = orig;
         ps2xSetVoiceSet(s_whoChainSet);
         const uint32_t mgr = READ32(kBankMgrPtrAddr);
         if (mgr == 0u || READ32(kBankAddArgAddr) == 0u)
         {
             ps2xSafeLog("[who] error: voice bank not replaced, mgr=0x%08x arg=0x%08x\n",
                         mgr, static_cast<uint32_t>(READ32(kBankAddArgAddr)));
-            s_origSceneStart(rdram, ctx, runtime);
+            s_whoChainOrig(rdram, ctx, runtime);
             return;
         }
 
@@ -2135,10 +2162,10 @@ void devConsoleRunVoiceSwap(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runti
         SET_GPR_S32(ctx, 29, static_cast<int32_t>(sp));
         SET_GPR_U32(ctx, 4, mgr);
         SET_GPR_U32(ctx, 5, kBankNameAddr);
-        SET_GPR_U32(ctx, 31, kSceneStartFn);
+        SET_GPR_U32(ctx, 31, s_whoChainEntry);
         ctx->pc = kBankRemoveFn;
         s_whoState = WhoVoiceState::CallingRemove;
-        if (!PS2_DCALL(kBankRemoveFn, kSceneStartFn))
+        if (!PS2_DCALL(kBankRemoveFn, s_whoChainEntry))
         {
             return;
         }
@@ -2152,10 +2179,10 @@ void devConsoleRunVoiceSwap(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runti
         SET_GPR_U32(ctx, 7, 0u);
         SET_GPR_U32(ctx, 8, 0u);
         SET_GPR_U32(ctx, 9, 0u);
-        SET_GPR_U32(ctx, 31, kSceneStartFn);
+        SET_GPR_U32(ctx, 31, s_whoChainEntry);
         ctx->pc = kBankAddFn;
         s_whoState = WhoVoiceState::CallingAdd;
-        if (!PS2_DCALL(kBankAddFn, kSceneStartFn))
+        if (!PS2_DCALL(kBankAddFn, s_whoChainEntry))
         {
             return;
         }
@@ -2167,10 +2194,10 @@ void devConsoleRunVoiceSwap(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runti
         {
             // The new bank overwrote the girl's samples: load them back.
             WRITE32(kGirlSamplesFlagAddr, 0u);
-            SET_GPR_U32(ctx, 31, kSceneStartFn);
+            SET_GPR_U32(ctx, 31, s_whoChainEntry);
             ctx->pc = kVoiceGirlFn;
             s_whoState = WhoVoiceState::CallingGirlSamples;
-            if (!PS2_DCALL(kVoiceGirlFn, kSceneStartFn))
+            if (!PS2_DCALL(kVoiceGirlFn, s_whoChainEntry))
             {
                 return;
             }
@@ -2183,18 +2210,30 @@ void devConsoleRunVoiceSwap(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runti
 
     s_whoState = WhoVoiceState::Idle;
     restoreGuestRegs(ctx, s_savedWhoRegs);
-    ps2xSafeLog("[who] voice bank replaced set='%s' mc=%u\n", s_whoChainSet.c_str(),
-                static_cast<unsigned>(READ32(kMainCharAddr)));
-    ctx->pc = kSceneStartFn;
-    s_origSceneStart(rdram, ctx, runtime);
+    ps2xSafeLog("[who] voice bank replaced set='%s' mc=%u at=%s\n", s_whoChainSet.c_str(),
+                static_cast<unsigned>(READ32(kMainCharAddr)),
+                s_whoChainEntry == kBriefingStartFn ? "briefing" : "level");
+    ctx->pc = s_whoChainEntry;
+    s_whoChainOrig(rdram, ctx, runtime);
+}
+
+// FEAT-LS4: every area load starts a scene. Ignored while the character change screen is up.
+void ps2xLoadScreenAreaStart(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+{
+    static char s_prevStage[32]{};
+    char stage[32]{};
+    readGuestName32(stage, GPR_U32(ctx, 4) + 0x10u, rdram, ctx, runtime);
+    ps2xLoadScreenStage(stage);
+    ps2xLoadScreenBegin(ps2xCurrentWho(rdram), 1, s_prevStage, stage);
+    std::memcpy(s_prevStage, stage, sizeof(s_prevStage));
 }
 
 // FEAT-RL1: the character word changes only when the queued scene starts (old area is gone).
 void devConsoleSceneStartWrapper(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
 {
-    if (s_whoState != WhoVoiceState::Idle && ctx->pc == kSceneStartFn) // FEAT-WHO1
+    if (s_whoState != WhoVoiceState::Idle && s_whoChainEntry == kSceneStartFn && ctx->pc == kSceneStartFn) // FEAT-WHO1
     {
-        devConsoleRunVoiceSwap(rdram, ctx, runtime);
+        devConsoleRunVoiceSwap(rdram, ctx, runtime, kSceneStartFn, s_origSceneStart);
         return;
     }
     const bool insideBody = ctx->pc > kSceneStartFn && ctx->pc < kAreaUpdateAddr;
@@ -2217,16 +2256,56 @@ void devConsoleSceneStartWrapper(uint8_t *rdram, R5900Context *ctx, PS2Runtime *
 
         s_reloadQueuedObj = 0u;
         s_reloadArmedMc = -1;
+        ps2xLoadScreenSceneStarted(); // FEAT-LS2
+
+        if (!s_reloadArmedSet.empty())
+        {
+            s_whoRoomSet.clear(); // FEAT-SEL1: the reload's own set wins
+        }
 
         if (!s_reloadArmedSet.empty() && s_whoState == WhoVoiceState::Idle) // FEAT-WHO1
         {
             s_whoChainSet = s_reloadArmedSet;
             s_reloadArmedSet.clear();
-            devConsoleRunVoiceSwap(rdram, ctx, runtime);
+            devConsoleRunVoiceSwap(rdram, ctx, runtime, kSceneStartFn, s_origSceneStart);
+            return;
+        }
+    }
+    if (!insideBody)
+    {
+        ps2xLoadScreenAreaStart(rdram, ctx, runtime); // FEAT-LS4
+        if (s_whoState == WhoVoiceState::Idle && !s_whoRoomSet.empty()) // FEAT-SEL1
+        {
+            s_whoChainSet = s_whoRoomSet;
+            s_whoRoomSet.clear();
+            devConsoleRunVoiceSwap(rdram, ctx, runtime, kSceneStartFn, s_origSceneStart);
             return;
         }
     }
     s_origSceneStart(rdram, ctx, runtime);
+}
+
+// FEAT-SEL4: the briefing speaks before the level's scene start, so a room pick swaps the bank here first.
+void devConsoleBriefingStartWrapper(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+{
+    if (ctx->pc == kBriefingStartFn)
+    {
+        if (s_whoState != WhoVoiceState::Idle && s_whoChainEntry == kBriefingStartFn)
+        {
+            devConsoleRunVoiceSwap(rdram, ctx, runtime, kBriefingStartFn, s_origBriefingStart);
+            return;
+        }
+        // With the bank manager not ready the set stays pending, for the level's scene start.
+        if (s_whoState == WhoVoiceState::Idle && !s_whoRoomSet.empty() && READ32(kBankMgrPtrAddr) != 0u &&
+            READ32(kBankAddArgAddr) != 0u)
+        {
+            s_whoChainSet = s_whoRoomSet;
+            s_whoRoomSet.clear();
+            devConsoleRunVoiceSwap(rdram, ctx, runtime, kBriefingStartFn, s_origBriefingStart);
+            return;
+        }
+    }
+    s_origBriefingStart(rdram, ctx, runtime);
 }
 
 void devConsoleAreaUpdateWrapper(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime) // FEAT-DF
@@ -2256,6 +2335,8 @@ void devConsoleAreaUpdateWrapper(uint8_t *rdram, R5900Context *ctx, PS2Runtime *
         s_origAreaUpdate(rdram, ctx, runtime);
         return;
     }
+
+    ps2xLoadScreenAreaRunning(); // FEAT-LS2: fresh call, the area is running (ignored unless a new scene started)
 
     // DEV-SPAWN1: while a spawn or warp is in progress, do not start another spawn or warp.
     if (s_warpState != WarpState::Idle || s_spawnState != SpawnState::Idle ||
@@ -2575,6 +2656,30 @@ bool ps2xRequestWho(const char *name) // FEAT-CS1: body of the `who` command
     return true;
 }
 
+// FEAT-SEL1: a roster entry without a reload, for the character room. Guest thread only.
+bool ps2xApplyWhoNow(uint8_t *rdram, const char *name)
+{
+    for (const WhoEntry &entry : kWhoRoster)
+    {
+        if (std::strcmp(name, entry.name) != 0)
+        {
+            continue;
+        }
+        if (whoNeedsVoiceSet(entry))
+        {
+            ps2xSetVoiceSet(entry.voiceSet); // the body lookup needs it at once
+            s_whoRoomSet = entry.voiceSet;
+        }
+        else
+        {
+            s_whoRoomSet.clear(); // an earlier pick that never reached a scene
+        }
+        std::memcpy(rdram + kMainCharAddr, &entry.mc, sizeof(entry.mc));
+        return true;
+    }
+    return false;
+}
+
 const char *ps2xCurrentWho(const uint8_t *rdram) // FEAT-CS1
 {
     uint32_t mc = 0u;
@@ -2618,7 +2723,15 @@ void ps2xDevConsoleInstall(PS2Runtime &rt) // FEAT-DF
         rt.replaceFunction(kSceneStartFn, &devConsoleSceneStartWrapper);
     }
 
+    s_origBriefingStart = rt.hasFunction(kBriefingStartFn) ? rt.lookupFunction(kBriefingStartFn) : nullptr; // FEAT-SEL4
+    if (!s_origBriefingStart || !rt.replaceFunction(kBriefingStartFn, &devConsoleBriefingStartWrapper))
+    {
+        ps2xSafeLog("[who] briefing hook 0x%x failed: the room's voice starts at the level\n", kBriefingStartFn);
+    }
+
     ps2xCharSelectInstall(rt); // FEAT-CS1
+    ps2xPlayerRegistryInstall(rt); // FEAT-PM2
+    ps2xSelectRoomInstall(rt); // FEAT-SEL1
 
     std::thread(commandThreadLoop, &rt).detach();
 }
