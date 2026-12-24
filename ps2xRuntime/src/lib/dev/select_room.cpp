@@ -18,6 +18,7 @@ extern void ps2xSafeLog(const char *fmt, ...);
 extern bool ps2xReplacementInstalled(const std::string &folder); // player_registry.cpp
 extern std::string ps2xGetVoiceSet();                            // IsoDisc.cpp
 extern bool ps2xApplyWhoNow(uint8_t *rdram, const char *name);  // dev_console.cpp
+extern bool ps2xUiPackActive();                                 // FEAT-SEL5: IsoDisc.cpp
 
 namespace
 {
@@ -76,6 +77,21 @@ constexpr uint32_t kNameBytes = 32u;
 constexpr uint32_t kSoundPlayAddr = 0x005B514Cu;
 constexpr uint32_t kSoundPlayRa = 0x0035B16Cu;
 constexpr const char *kLayoutNames[] = {"select_title2", "select_s_spec", "select_j_spec"};
+// FEAT-SEL5: the pause menu's "which voice?" window.
+constexpr const char *kVoiceLayoutName = "cs_voice";
+constexpr uint32_t kVoiceDirName = 0x006F3938u;
+constexpr uint32_t kVoiceFindArg = 0x006F3940u;
+constexpr uint32_t kPageStepAddr = 0x006F629Cu;
+constexpr uint32_t kSoundCancel = 0x006F1B60u;
+constexpr uint32_t kPartBytes = 0xB8u;
+constexpr uint32_t kSlotBytes = 0x18u;
+constexpr uint32_t kSpriteBytes = 0x84u;
+constexpr uint32_t kPageKeyBytes = 11u * 12u; // page tracks: 11 * {time, x, y}
+constexpr uint8_t kSpriteDrawFlag = 0x08u;
+constexpr float kPageEnd = 10.0f;
+constexpr float kBobWrap = 3.14f;
+constexpr float kBobAmpCursor = 0.010f;
+constexpr float kBobAmpOther = 0.005f;
 
 // Guest data.
 constexpr uint32_t kStateObj = 0x006477F0u;
@@ -162,6 +178,18 @@ uint32_t s_pair2 = 0u; // non-zero = the room is ours
 uint32_t s_panel = 0u, s_cardSpike = 0u, s_cardJimmy = 0u, s_layoutNames = 0u;
 // FEAT-SEL2: the game's panel and Kei's card while ours stay in their places after a final pick (0 = not swapped).
 uint32_t s_leftPanel = 0u, s_leftCard = 0u;
+
+// FEAT-SEL5: the voice window.
+struct VoiceWindow
+{
+    uint32_t group = 0u; // 0 = not available
+    bool open = false;
+    int cursor = 0;      // 0 PS1, 1 Ape Escape 2
+    int chosen = -1;     // the voice confirmed last in this room
+    float frame = 0.0f;  // page counter, 0..10
+    float bounce[2] = {}, phase[2] = {}, amp[2] = {};
+};
+VoiceWindow s_voice;
 int s_letterDepth = 0;
 int s_current = kKei;
 int s_picked = -1;
@@ -358,7 +386,8 @@ uint32_t allocZeroed(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uin
 }
 
 // A menu group showing one layout of the room's menu file, made the way the setup makes its own.
-uint32_t makeGroup(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t name, uint32_t ra)
+uint32_t makeGroup(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t name, uint32_t dirName,
+                   uint32_t findArg, uint32_t ra)
 {
     const uint32_t group = allocZeroed(rdram, ctx, runtime, kGroupBytes, ra);
     if (group == 0u)
@@ -368,8 +397,8 @@ uint32_t makeGroup(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint3
     GuestArgs args;
     args.a0 = mgr;
     args.a1 = name;
-    args.a2 = kMenuDirName;
-    args.a3 = kMenuFindArg;
+    args.a2 = dirName;
+    args.a3 = findArg;
     if (mgr != 0u)
         callGuest(rdram, ctx, runtime, kFindLayoutAddr, args, ra, &layout);
     if (layout == 0u)
@@ -406,7 +435,7 @@ uint32_t makeObject(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint
     const uint32_t obj = allocZeroed(rdram, ctx, runtime, bytes, ra);
     if (obj == 0u)
         return 0u;
-    const uint32_t group = makeGroup(rdram, ctx, runtime, name, ra);
+    const uint32_t group = makeGroup(rdram, ctx, runtime, name, kMenuDirName, kMenuFindArg, ra);
     if (group == 0u)
     {
         call1(rdram, ctx, runtime, kFreeAddr, obj, ra);
@@ -434,6 +463,12 @@ void destroyCards(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32
     destroyObject(rdram, ctx, runtime, s_panel, ra);
     destroyObject(rdram, ctx, runtime, s_cardSpike, ra);
     destroyObject(rdram, ctx, runtime, s_cardJimmy, ra);
+    if (s_voice.group != 0u) // FEAT-SEL5
+    {
+        call1(rdram, ctx, runtime, kGroupDestroyAddr, s_voice.group, ra);
+        call1(rdram, ctx, runtime, kFreeAddr, s_voice.group, ra);
+        s_voice.group = 0u;
+    }
     if (s_layoutNames != 0u)
         call1(rdram, ctx, runtime, kFreeAddr, s_layoutNames, ra);
     s_panel = s_cardSpike = s_cardJimmy = s_layoutNames = 0u;
@@ -488,6 +523,34 @@ void buildCards(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t
     ps2xSafeLog("[room] cards ok\n");
 }
 
+// FEAT-SEL5: built after the cards, so it is drawn in front of them.
+void buildVoiceWindow(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t ra)
+{
+    const char *env = std::getenv("PS2X_ROOM_VOICE");
+    const char *why = nullptr;
+    if (env && std::strcmp(env, "0") == 0)
+        why = "PS2X_ROOM_VOICE=0";
+    else if (!ps2xUiPackActive())
+        why = "the menu package is not active";
+    else
+    {
+        const uint32_t name = allocZeroed(rdram, ctx, runtime, kNameBytes, ra);
+        uint8_t *p = guestPtr(rdram, name, kNameBytes);
+        if (!p)
+            why = "no memory";
+        else
+        {
+            std::memcpy(p, kVoiceLayoutName, std::strlen(kVoiceLayoutName));
+            s_voice.group = makeGroup(rdram, ctx, runtime, name, kVoiceDirName, kVoiceFindArg, ra);
+            call1(rdram, ctx, runtime, kFreeAddr, name, ra);
+            if (s_voice.group == 0u)
+                why = "layout cs_voice or its memory is missing";
+        }
+    }
+    if (why)
+        ps2xSafeLog("[room] voice window off: %s\n", why);
+}
+
 void buildPair2(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t ra)
 {
     if (!ps2xReplacementInstalled("etc/charselect"))
@@ -531,6 +594,7 @@ void buildPair2(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t
     s_pair2 = pair;
     ps2xSafeLog("[room] setup ok\n");
     buildCards(rdram, ctx, runtime, ra); // FEAT-SEL2
+    buildVoiceWindow(rdram, ctx, runtime, ra); // FEAT-SEL5
 }
 
 void forgetRoom()
@@ -539,6 +603,7 @@ void forgetRoom()
     s_pair2 = 0u;
     s_panel = s_cardSpike = s_cardJimmy = s_layoutNames = 0u; // FEAT-SEL2
     s_leftPanel = s_leftCard = 0u;                             // the setup has written fresh pointers by now
+    s_voice = VoiceWindow{};                                   // FEAT-SEL5
     s_current = kKei;
     s_picked = -1;
     s_applied = false;
@@ -874,6 +939,201 @@ void drawPanels(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t
     }
 }
 
+// ---- FEAT-SEL5: voice window ----
+
+// Entry n of the page track at partOffset of a part; x and y are left alone when there is none.
+void readPageKey(uint8_t *rdram, uint32_t layout, int part, uint32_t partOffset, int n, float &x, float &y)
+{
+    if (part < 0)
+        return;
+    const uint32_t track =
+        rd<uint32_t>(rdram, layout + 0x10u + kPartBytes * static_cast<uint32_t>(part) + partOffset);
+    if (!guestPtr(rdram, track, kPageKeyBytes))
+        return;
+    x = rd<float>(rdram, track + 12u * n + 4u);
+    y = rd<float>(rdram, track + 12u * n + 8u);
+}
+
+void partName(uint8_t *rdram, uint32_t part, char (&name)[33])
+{
+    std::memset(name, 0, sizeof(name));
+    if (const uint8_t *p = guestPtr(rdram, part, 32u))
+        std::memcpy(name, p, 32u);
+}
+
+// The window's sprites, coloured and placed for this frame as the pause menu does it.
+void drawVoiceWindow(uint8_t *rdram)
+{
+    if (!(s_voice.frame > 0.0f))
+        return;
+    const uint32_t layout = rd<uint32_t>(rdram, s_voice.group);
+    const uint32_t slots = rd<uint32_t>(rdram, s_voice.group + 8u);
+    if (!guestPtr(rdram, layout, 0x10u) || slots == 0u)
+        return;
+    const uint32_t count = rd<uint8_t>(rdram, layout + 4u);
+
+    // The parts that carry the page tracks.
+    int windowPart = -1, contentPart = -1, bouncePart = -1;
+    char name[33];
+    for (uint32_t i = 0; i < count; ++i)
+    {
+        partName(rdram, layout + 0x10u + kPartBytes * i, name);
+        if (std::strcmp(name, "win00") == 0)
+            windowPart = static_cast<int>(i);
+        else if (std::strcmp(name, "title") == 0 || std::strcmp(name, "voice") == 0)
+            contentPart = static_cast<int>(i);
+        else if (std::strcmp(name, "face0") == 0 || std::strcmp(name, "word0") == 0)
+            bouncePart = static_cast<int>(i);
+    }
+
+    const int n = std::clamp(static_cast<int>(s_voice.frame), 0, 10);
+    float windowX = 0.0f, windowY = 0.0f, contentX = 0.0f, contentY = 0.0f;
+    readPageKey(rdram, layout, windowPart, 0x98u, n, windowX, windowY);
+    readPageKey(rdram, layout, contentPart, 0x98u, n, contentX, contentY);
+
+    for (uint32_t i = 0; i < count; ++i)
+    {
+        const uint32_t part = layout + 0x10u + kPartBytes * i;
+        const uint32_t slot = slots + kSlotBytes * i;
+        const uint32_t sprite = rd<uint32_t>(rdram, slot);
+        uint8_t *sp = guestPtr(rdram, sprite, kSpriteBytes);
+        if (!guestPtr(rdram, part, kPartBytes) || !guestPtr(rdram, slot, kSlotBytes) || !sp)
+            continue;
+        partName(rdram, part, name);
+
+        const bool hasCell = std::strlen(name) > 4 && name[4] >= '0' && name[4] <= '9';
+        const int cell = hasCell ? name[4] - '0' : -1;
+        const bool onCursor = cell == s_voice.cursor;
+        const bool back = std::strcmp(name, "back") == 0;
+        float r = 1.0f, g = 1.0f, b = 1.0f, a = 1.0f;
+        if (back)
+            r = 0.11f, g = 0.115f, b = 0.455f;
+        else if (hasCell && std::strncmp(name, "fill", 4) == 0)
+        {
+            if (onCursor)
+                r = 0.23f, g = 0.27f, b = 0.75f, a = 0.9f;
+            else
+                r = 0.11f, g = 0.11f, b = 0.4f, a = 0.8f;
+        }
+        else if (hasCell && std::strncmp(name, "edge", 4) == 0)
+        {
+            if (onCursor)
+                r = 1.0f, g = 0.84f, b = 0.08f;
+            else
+                a = 0.0f; // hidden: nothing is "in use" here
+        }
+
+        const bool windowSide = back || std::strncmp(name, "win", 3) == 0;
+        float x = rd<float>(rdram, part + 0x60u) + (windowSide ? windowX : contentX);
+        float y = rd<float>(rdram, part + 0x64u) + (windowSide ? windowY : contentY);
+        const bool isName = std::strncmp(name, "name", 4) == 0;
+        if (hasCell && cell < 2 &&
+            (isName || std::strncmp(name, "face", 4) == 0 || std::strncmp(name, "word", 4) == 0))
+        {
+            y -= s_voice.amp[cell] * std::fabs(std::sin(s_voice.phase[cell] + (isName ? 0.5f : 0.0f)));
+            float scaleX = 1.0f, scaleY = 1.0f;
+            const int step = std::clamp(static_cast<int>(s_voice.bounce[cell]), 0, 10);
+            readPageKey(rdram, layout, bouncePart, 0xA4u, step, scaleX, scaleY);
+            wr<float>(rdram, sprite + 0x38u, scaleX);
+            wr<float>(rdram, sprite + 0x3Cu, scaleY);
+        }
+        wr<float>(rdram, sprite + 0x10u, x);
+        wr<float>(rdram, sprite + 0x14u, y);
+
+        const uint8_t colour[4] = {static_cast<uint8_t>(r * 127.0f), static_cast<uint8_t>(g * 127.0f),
+                                   static_cast<uint8_t>(b * 127.0f), static_cast<uint8_t>(a * 128.0f)};
+        uint32_t word = 0u;
+        std::memcpy(&word, colour, sizeof(word));
+        for (uint32_t c = 0; c < 4u; ++c)
+        {
+            wr<uint8_t>(rdram, slot + 4u + c, colour[c]);
+            wr<uint32_t>(rdram, sprite + 0x74u + 4u * c, word);
+        }
+        wr<uint8_t>(rdram, slot + 0x14u, 1u);
+        if (a > 0.0f)
+            sp[4] |= kSpriteDrawFlag;
+    }
+}
+
+void stepCounter(float &value, bool up, float step)
+{
+    value = up ? std::min(value + step, kPageEnd) : std::max(value - step, 0.0f);
+}
+
+// One frame of the window: slide, bounce, bob and draw. Nothing to do while it is closed.
+void updateVoiceWindow(uint8_t *rdram)
+{
+    if (s_voice.group == 0u || (!s_voice.open && !(s_voice.frame > 0.0f)))
+        return;
+    float step = rd<float>(rdram, kPageStepAddr);
+    if (!(step >= 0.05f && step <= 2.0f))
+        step = 0.5f;
+    stepCounter(s_voice.frame, s_voice.open, step);
+    for (int i = 0; i < 2; ++i)
+    {
+        const bool onCursor = i == s_voice.cursor;
+        stepCounter(s_voice.bounce[i], onCursor && s_voice.frame >= kPageEnd, step);
+        if (s_voice.phase[i] >= kBobWrap)
+            s_voice.phase[i] -= kBobWrap;
+        else
+            s_voice.phase[i] += onCursor ? 0.07f : 0.025f;
+        const float target = onCursor ? kBobAmpCursor : kBobAmpOther;
+        s_voice.amp[i] += std::clamp(target - s_voice.amp[i], -0.0005f, 0.0005f);
+    }
+    drawVoiceWindow(rdram);
+}
+
+void openVoiceWindow(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t ra)
+{
+    call1(rdram, ctx, runtime, kSoundAddr, kSoundOk, ra);
+    s_voice.cursor = s_voice.chosen >= 0 ? s_voice.chosen : ps2xGetVoiceSet() == "spike_ae2" ? 1 : 0;
+    s_voice.open = true;
+    for (int i = 0; i < 2; ++i)
+    {
+        s_voice.bounce[i] = 0.0f;
+        s_voice.phase[i] = 0.8f * static_cast<float>(i);
+        s_voice.amp[i] = kBobAmpOther;
+    }
+    ps2xSafeLog("[room] voice window open\n");
+}
+
+void pickCurrent(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t ra)
+{
+    call1(rdram, ctx, runtime, kSoundAddr, kSoundOk, ra);
+    s_picked = s_current;
+    GuestArgs args;
+    args.a0 = kStateObj;
+    args.a1 = (s_current & 1) ? kPickSlot1State : kPickSlot0State;
+    callGuest(rdram, ctx, runtime, kSetStateAddr, args, ra);
+    ps2xSafeLog("[room] chose %s\n", kNames[s_current]);
+}
+
+void voiceWindowInput(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t code, uint32_t ra)
+{
+    if (code == 5u)
+    {
+        s_voice.chosen = s_voice.cursor;
+        s_voice.open = false;
+        ps2xSafeLog("[room] voice '%s'\n", s_voice.chosen == 1 ? "spike_ae2" : "spike");
+        pickCurrent(rdram, ctx, runtime, ra);
+    }
+    else if (code == 6u)
+    {
+        s_voice.open = false;
+        call1(rdram, ctx, runtime, kSoundAddr, kSoundCancel, ra);
+        ps2xSafeLog("[room] voice window cancel\n");
+    }
+    else if (code == 1u || code == 2u)
+    {
+        const int cursor = code == 1u ? 0 : 1;
+        if (cursor != s_voice.cursor)
+        {
+            s_voice.cursor = cursor;
+            call1(rdram, ctx, runtime, kSoundAddr, kSoundCursor, ra);
+        }
+    }
+}
+
 // One frame of our state. Every guest call in here restores the context.
 void lookState(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t cam, uint32_t ra)
 {
@@ -884,6 +1144,8 @@ void lookState(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t 
         const bool fromWaiting = s_picked < 0;
         s_current = s_picked >= 0 ? s_picked : static_cast<int>(kKei);
         s_picked = -1;
+        s_voice.open = false; // FEAT-SEL5
+        s_voice.frame = 0.0f;
         for (int who = 0; who < kWhoCount; ++who)
             playAnim(rdram, ctx, runtime, who, who == s_current ? 1u : 0u, ra);
         setCards(rdram, s_current);
@@ -891,6 +1153,7 @@ void lookState(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t 
     }
 
     drawPanels(rdram, ctx, runtime, ra);
+    updateVoiceWindow(rdram); // FEAT-SEL5
 
     const float t = s_turnT;
     View v;
@@ -921,19 +1184,24 @@ void lookState(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t 
     args.a0 = kPadObj;
     uint32_t code = 0u;
     callGuest(rdram, ctx, runtime, kPadAddr, args, ra, &code);
+    // FEAT-SEL5: while the window is open or sliding, no button reaches the room.
+    if (s_voice.open || s_voice.frame > 0.0f)
+    {
+        if (s_voice.open && s_voice.frame >= kPageEnd)
+            voiceWindowInput(rdram, ctx, runtime, code, ra);
+        return;
+    }
+
     // A turn that has stopped just short still takes buttons.
     if (s_turnT < 0.99f && s_turnV >= 0.001f)
         return;
 
     if (code == 5u)
     {
-        call1(rdram, ctx, runtime, kSoundAddr, kSoundOk, ra);
-        s_picked = s_current;
-        args = GuestArgs{};
-        args.a0 = kStateObj;
-        args.a1 = (s_current & 1) ? kPickSlot1State : kPickSlot0State;
-        callGuest(rdram, ctx, runtime, kSetStateAddr, args, ra);
-        ps2xSafeLog("[room] chose %s\n", kNames[s_current]);
+        if (s_current == kSpike && s_voice.group != 0u) // FEAT-SEL5
+            openVoiceWindow(rdram, ctx, runtime, ra);
+        else
+            pickCurrent(rdram, ctx, runtime, ra);
     }
     else if (code == 3u || code == 4u)
     {
@@ -1048,6 +1316,8 @@ void pickHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, PS2Runtime
     }
     const int who = slot == 0 ? (s_picked == kSpike ? kSpike : kKei) : (s_picked == kJimmy ? kJimmy : kYumi);
     const bool second = who >= kSpike;
+    updateVoiceWindow(rdram); // FEAT-SEL5: it may still be sliding out
+    const int voice = who == kSpike ? s_voice.chosen : -1; // -1: the window was not used
     if (second)
     {
         // At the counter values that start Kei's or Yumi's voice line: ask for his own, or step over them.
@@ -1057,7 +1327,9 @@ void pickHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, PS2Runtime
         if (count == 0x14u || count == secondLine)
         {
             if (ownLinesReady()) // FEAT-SEL3
-                s_lineSet = who == kJimmy ? 4u : ps2xGetVoiceSet() == "spike_ae2" ? 3u : 2u;
+                s_lineSet = who == kJimmy ? 4u
+                            : (voice >= 0 ? voice == 1 : ps2xGetVoiceSet() == "spike_ae2") ? 3u // FEAT-SEL5
+                                                                                            : 2u;
             else
                 wr<uint32_t>(rdram, counterAddr, count + 1u);
         }
@@ -1080,8 +1352,9 @@ void pickHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, PS2Runtime
         s_applied = true;
         if (second)
             leaveOurPanelAndCard(rdram, who);
-        const bool ok = ps2xApplyWhoNow(rdram, kNames[who]);
-        ps2xSafeLog("[room] final pick %s%s\n", kNames[who], ok ? "" : " (not in the roster)");
+        const char *name = voice == 1 ? "spike_ae2" : kNames[who]; // FEAT-SEL5
+        const bool ok = ps2xApplyWhoNow(rdram, name);
+        ps2xSafeLog("[room] final pick %s%s\n", name, ok ? "" : " (not in the roster)");
     }
 }
 
