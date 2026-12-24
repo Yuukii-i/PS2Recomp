@@ -6,6 +6,9 @@
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
+#include <atomic> // FEAT-WHO1
+#include <mutex>  // FEAT-WHO1
+#include <string> // FEAT-WHO1
 
 namespace
 {
@@ -97,6 +100,20 @@ namespace
     bool s_voiceLoaded = false;
     std::vector<VoiceEntry> s_voiceEntries;
 
+    // FEAT-WHO1: wanted voice set. Never take IsoDisc's mutex while holding s_voiceNameMutex.
+    std::mutex s_voiceNameMutex;
+    std::atomic<bool> s_voiceChanged{false};
+
+    // FEAT-WHO1: call only with s_voiceNameMutex held.
+    std::string &voiceWantedLocked()
+    {
+        static std::string s_wanted = []() -> std::string {
+            const char *env = std::getenv("PS2X_VOICE");
+            return (env && env[0] != '\0') ? env : "kei";
+        }();
+        return s_wanted;
+    }
+
     bool seekDisc(std::FILE *file, uint64_t offset)
     {
 #if defined(_WIN32)
@@ -162,15 +179,13 @@ namespace
     }
 
     // Moves the disc file position, so the caller must seek afterwards.
-    void loadVoiceSet(std::FILE *disc)
+    void loadVoiceSet(std::FILE *disc, const std::string &setName) // FEAT-WHO1
     {
-        const char *env = std::getenv("PS2X_VOICE");
-        if (!env || env[0] == '\0' || std::strcmp(env, "kei") == 0)
+        if (setName.empty() || setName == "kei")
         {
             return;
         }
 
-        const std::string setName = env;
         for (const char c : setName)
         {
             if (!std::isalnum(static_cast<unsigned char>(c)) && c != '_' && c != '-')
@@ -242,6 +257,20 @@ namespace
             }
         }
     }
+}
+
+// FEAT-WHO1: takes effect at the next disc read; no disc work here.
+void ps2xSetVoiceSet(const std::string &name)
+{
+    std::lock_guard<std::mutex> lock(s_voiceNameMutex);
+    voiceWantedLocked() = name.empty() ? std::string("kei") : name;
+    s_voiceChanged.store(true, std::memory_order_release);
+}
+
+std::string ps2xGetVoiceSet() // FEAT-WHO1
+{
+    std::lock_guard<std::mutex> lock(s_voiceNameMutex);
+    return voiceWantedLocked();
 }
 
 IsoDisc &IsoDisc::instance()
@@ -389,10 +418,17 @@ bool IsoDisc::readSectors(uint32_t lsn, uint32_t count, void *dst)
     }
 
     std::lock_guard<std::mutex> lock(m_mutex);
-    if (!s_voiceLoaded)
+    const bool voiceChanged = s_voiceChanged.exchange(false, std::memory_order_acq_rel); // FEAT-WHO1
+    if (!s_voiceLoaded || voiceChanged)
     {
         s_voiceLoaded = true;
-        loadVoiceSet(m_file);
+        s_voiceEntries.clear();
+        const std::string setName = ps2xGetVoiceSet();
+        if (voiceChanged && setName == "kei")
+        {
+            fprintf(stderr, "[voice] set 'kei': voice swap off\n");
+        }
+        loadVoiceSet(m_file, setName);
     }
     const int64_t offset = static_cast<int64_t>(lsn) * 2048;
 #if defined(_WIN32)

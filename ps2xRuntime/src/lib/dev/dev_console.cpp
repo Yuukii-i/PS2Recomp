@@ -29,6 +29,8 @@
 #include <windows.h> // DEV-BENCH1
 
 extern void ps2xSafeLog(const char *fmt, ...); // FEAT-DF
+extern void ps2xSetVoiceSet(const std::string &name); // FEAT-WHO1 (defined in IsoDisc.cpp)
+extern std::string ps2xGetVoiceSet();                 // FEAT-WHO1
 extern void ps2xFreeCamHoldPose(bool on, const float pos[3], const float fwd[3]); // DEV-BENCH1
 extern bool ps2xFreeCamGetGameCamera(float eye[3], float fwd[3]); // DEV-BENCH1
 extern std::atomic<int> g_mcPendingChoice;     // FEAT-DF (defined in RPC.cpp, FEAT-DE)
@@ -178,6 +180,25 @@ std::mutex s_reloadMutex;                            // FEAT-RL1
 ReloadChoice s_pendingReload = ReloadChoice::Keep;   // FEAT-RL1
 std::atomic<bool> s_reloadPending{false};            // FEAT-RL1
 
+// FEAT-WHO1: playable roster. An empty voiceSet leaves the voice set alone.
+struct WhoEntry
+{
+    const char *name;
+    uint32_t mc;
+    const char *voiceSet;
+};
+constexpr WhoEntry kWhoRoster[] = {
+    {"kei", 0u, "kei"},
+    {"yumi", 1u, ""},
+    {"spike", 0u, "spike_ps1"},
+    {"spike_ae2", 0u, "spike_ae2"},
+    {"jimmy", 0u, "jimmy"},
+};
+constexpr int kWhoCount = static_cast<int>(sizeof(kWhoRoster) / sizeof(kWhoRoster[0]));
+constexpr int kWhoNone = -1;       // FEAT-WHO1: plain reload
+constexpr int kWhoNext = -2;       // FEAT-WHO1: resolved on the guest thread
+int s_pendingWho = kWhoNone;       // FEAT-WHO1: under s_reloadMutex
+
 std::atomic<bool> s_wherePending{false};      // DEV-TP1
 std::mutex s_tpMutex;                         // DEV-TP1
 PendingTp s_pendingTp;                        // DEV-TP1
@@ -291,6 +312,26 @@ uint32_t s_reloadWantMc = 0u;                              // FEAT-RL1
 bool s_reloadChangeMc = false;                             // FEAT-RL1
 uint32_t s_reloadQueuedObj = 0u;                           // FEAT-RL1
 int s_reloadArmedMc = -1;                                  // FEAT-RL1
+
+enum class WhoVoiceState : uint8_t // FEAT-WHO1: bank replacement at scene start, one value per guest call
+{
+    Idle = 0,
+    CallingRemove = 1,
+    CallingAdd = 2,
+    CallingGirlSamples = 3
+};
+
+constexpr uint32_t kBankRemoveFn = 0x0035B9D4u;            // FEAT-WHO1
+constexpr uint32_t kBankAddFn = 0x0035B8C4u;               // FEAT-WHO1
+constexpr uint32_t kBankMgrPtrAddr = 0x00697D4Cu;          // FEAT-WHO1
+constexpr uint32_t kBankAddArgAddr = 0x00697F44u;          // FEAT-WHO1
+constexpr uint32_t kBankNameAddr = 0x00714290u;            // FEAT-WHO1: "pcvoice_boy"
+constexpr uint32_t kGirlSamplesFlagAddr = 0x00697F8Cu;     // FEAT-WHO1
+std::string s_reloadWantSet;                               // FEAT-WHO1: chosen by `who`, not yet queued
+std::string s_reloadArmedSet;                              // FEAT-WHO1: applied when the queued scene starts
+std::string s_whoChainSet;                                 // FEAT-WHO1: set of the running chain
+WhoVoiceState s_whoState = WhoVoiceState::Idle;            // FEAT-WHO1
+SavedGuestRegs s_savedWhoRegs{};                           // FEAT-WHO1
 
 void copyZeroPadded32(char (&dst)[32], const std::string &src) // FEAT-DF
 {
@@ -1043,6 +1084,39 @@ void executeCommandLine(PS2Runtime &rt, const std::string &rawLine) // FEAT-DF
         return;
     }
 
+    if (cmd == "who") // FEAT-WHO1
+    {
+        std::string arg;
+        int who = kWhoNone;
+        if (iss >> arg)
+        {
+            if (arg == "next")
+            {
+                who = kWhoNext;
+            }
+            for (int i = 0; i < kWhoCount; ++i)
+            {
+                if (arg == kWhoRoster[i].name)
+                {
+                    who = i;
+                }
+            }
+        }
+        if (who == kWhoNone)
+        {
+            ps2xSafeLog("[dev] unknown\n");
+            return;
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(s_reloadMutex);
+            s_pendingReload = ReloadChoice::Keep;
+            s_pendingWho = who;
+            s_reloadPending.store(true, std::memory_order_release);
+        }
+        return;
+    }
+
     if (cmd == "reload") // FEAT-RL1
     {
         ReloadChoice choice = ReloadChoice::Keep;
@@ -1071,6 +1145,7 @@ void executeCommandLine(PS2Runtime &rt, const std::string &rawLine) // FEAT-DF
         {
             std::lock_guard<std::mutex> lock(s_reloadMutex);
             s_pendingReload = choice;
+            s_pendingWho = kWhoNone; // FEAT-WHO1
             s_reloadPending.store(true, std::memory_order_release);
         }
         return;
@@ -1874,9 +1949,11 @@ void devConsoleRunReload(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     if (s_reloadState == ReloadState::Idle)
     {
         ReloadChoice choice = ReloadChoice::Keep;
+        int who = kWhoNone; // FEAT-WHO1
         {
             std::lock_guard<std::mutex> lock(s_reloadMutex);
             choice = s_pendingReload;
+            who = s_pendingWho; // FEAT-WHO1
             s_reloadPending.store(false, std::memory_order_release);
         }
 
@@ -1932,6 +2009,32 @@ void devConsoleRunReload(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
             want = mc ^ 1u;
         }
 
+        s_reloadWantSet.clear(); // FEAT-WHO1
+        if (who != kWhoNone)
+        {
+            if (who == kWhoNext)
+            {
+                const std::string curSet = ps2xGetVoiceSet();
+                int current = -1;
+                int fallback = 0; // kei
+                for (int i = 0; i < kWhoCount; ++i)
+                {
+                    if (current < 0 && kWhoRoster[i].mc == mc && (mc == 1u || curSet == kWhoRoster[i].voiceSet))
+                    {
+                        current = i;
+                    }
+                }
+                who = ((current >= 0 ? current : fallback) + 1) % kWhoCount;
+            }
+            const WhoEntry &entry = kWhoRoster[who];
+            want = entry.mc;
+            if (entry.voiceSet[0] != '\0' && ps2xGetVoiceSet() != entry.voiceSet)
+            {
+                s_reloadWantSet = entry.voiceSet;
+            }
+            ps2xSafeLog("[who] request '%s' mc=%u set='%s'\n", entry.name, entry.mc, entry.voiceSet);
+        }
+
         char prefix[128]{};
         std::snprintf(prefix, sizeof(prefix), "[reload] start area='%s' mc=%u want=%u", areaName, mc, want);
         logReloadStatus(prefix, rdram, ctx, runtime);
@@ -1942,6 +2045,7 @@ void devConsoleRunReload(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         s_reloadChangeMc = (want != mc);
         s_reloadQueuedObj = 0u;
         s_reloadArmedMc = -1;
+        s_reloadArmedSet.clear(); // FEAT-WHO1
         s_reloadSp = (GPR_U32(ctx, 29) - 0x180u) & ~0xFu;
         SET_GPR_S32(ctx, 29, static_cast<int32_t>(s_reloadSp));
         for (uint32_t i = 0u; i < 32u; ++i)
@@ -2023,6 +2127,7 @@ void devConsoleRunReload(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         WRITE32(s_reloadAreaObj + 0x68u, obj);
         s_reloadQueuedObj = obj;
         s_reloadArmedMc = s_reloadChangeMc ? static_cast<int>(s_reloadWantMc) : -1;
+        s_reloadArmedSet = s_reloadWantSet; // FEAT-WHO1
         ps2xSafeLog("[reload] queued spawn='%s' obj=0x%08x\n", spawnName, obj);
     }
 
@@ -2030,9 +2135,89 @@ void devConsoleRunReload(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     s_origAreaUpdate(rdram, ctx, runtime);
 }
 
+// FEAT-WHO1: start (first call, state Idle) or resume the voice bank replacement, then run the
+// original scene start exactly once.
+void devConsoleRunVoiceSwap(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+{
+    if (s_whoState == WhoVoiceState::Idle)
+    {
+        ps2xSetVoiceSet(s_whoChainSet);
+        const uint32_t mgr = READ32(kBankMgrPtrAddr);
+        if (mgr == 0u || READ32(kBankAddArgAddr) == 0u)
+        {
+            ps2xSafeLog("[who] error: voice bank not replaced, mgr=0x%08x arg=0x%08x\n",
+                        mgr, static_cast<uint32_t>(READ32(kBankAddArgAddr)));
+            s_origSceneStart(rdram, ctx, runtime);
+            return;
+        }
+
+        saveGuestRegs(s_savedWhoRegs, ctx);
+        const uint32_t sp = (GPR_U32(ctx, 29) - 0x180u) & ~0xFu;
+        SET_GPR_S32(ctx, 29, static_cast<int32_t>(sp));
+        SET_GPR_U32(ctx, 4, mgr);
+        SET_GPR_U32(ctx, 5, kBankNameAddr);
+        SET_GPR_U32(ctx, 31, kSceneStartFn);
+        ctx->pc = kBankRemoveFn;
+        s_whoState = WhoVoiceState::CallingRemove;
+        if (!PS2_DCALL(kBankRemoveFn, kSceneStartFn))
+        {
+            return;
+        }
+    }
+
+    if (s_whoState == WhoVoiceState::CallingRemove)
+    {
+        SET_GPR_U32(ctx, 4, READ32(kBankMgrPtrAddr));
+        SET_GPR_U32(ctx, 5, kBankNameAddr);
+        SET_GPR_U32(ctx, 6, READ32(kBankAddArgAddr));
+        SET_GPR_U32(ctx, 7, 0u);
+        SET_GPR_U32(ctx, 8, 0u);
+        SET_GPR_U32(ctx, 9, 0u);
+        SET_GPR_U32(ctx, 31, kSceneStartFn);
+        ctx->pc = kBankAddFn;
+        s_whoState = WhoVoiceState::CallingAdd;
+        if (!PS2_DCALL(kBankAddFn, kSceneStartFn))
+        {
+            return;
+        }
+    }
+
+    if (s_whoState == WhoVoiceState::CallingAdd)
+    {
+        if (READ32(kMainCharAddr) == 1u)
+        {
+            // The new bank overwrote the girl's samples: load them back.
+            WRITE32(kGirlSamplesFlagAddr, 0u);
+            SET_GPR_U32(ctx, 31, kSceneStartFn);
+            ctx->pc = kVoiceGirlFn;
+            s_whoState = WhoVoiceState::CallingGirlSamples;
+            if (!PS2_DCALL(kVoiceGirlFn, kSceneStartFn))
+            {
+                return;
+            }
+        }
+        else
+        {
+            WRITE32(kGirlSamplesFlagAddr, 1u);
+        }
+    }
+
+    s_whoState = WhoVoiceState::Idle;
+    restoreGuestRegs(ctx, s_savedWhoRegs);
+    ps2xSafeLog("[who] voice bank replaced set='%s' mc=%u\n", s_whoChainSet.c_str(),
+                static_cast<unsigned>(READ32(kMainCharAddr)));
+    ctx->pc = kSceneStartFn;
+    s_origSceneStart(rdram, ctx, runtime);
+}
+
 // FEAT-RL1: the character word changes only when the queued scene starts (old area is gone).
 void devConsoleSceneStartWrapper(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
 {
+    if (s_whoState != WhoVoiceState::Idle && ctx->pc == kSceneStartFn) // FEAT-WHO1
+    {
+        devConsoleRunVoiceSwap(rdram, ctx, runtime);
+        return;
+    }
     const bool insideBody = ctx->pc > kSceneStartFn && ctx->pc < kAreaUpdateAddr;
     if (!insideBody && s_reloadQueuedObj != 0u && GPR_U32(ctx, 4) == s_reloadQueuedObj)
     {
@@ -2053,6 +2238,14 @@ void devConsoleSceneStartWrapper(uint8_t *rdram, R5900Context *ctx, PS2Runtime *
 
         s_reloadQueuedObj = 0u;
         s_reloadArmedMc = -1;
+
+        if (!s_reloadArmedSet.empty() && s_whoState == WhoVoiceState::Idle) // FEAT-WHO1
+        {
+            s_whoChainSet = s_reloadArmedSet;
+            s_reloadArmedSet.clear();
+            devConsoleRunVoiceSwap(rdram, ctx, runtime);
+            return;
+        }
     }
     s_origSceneStart(rdram, ctx, runtime);
 }
