@@ -58,7 +58,9 @@ extern void ps2xCharSelectInstall(PS2Runtime &rt); // FEAT-CS1
 extern void ps2xPlayerRegistryInstall(PS2Runtime &rt); // FEAT-PM2
 bool ps2xRequestWho(const char *name);             // FEAT-CS1
 const char *ps2xCurrentWho(const uint8_t *rdram);  // FEAT-LS2
-extern void ps2xLoadScreenBegin(const char *hero, bool light = false); // FEAT-LS2 (dev/loading_screen.cpp)
+// FEAT-LS2 (dev/loading_screen.cpp). FEAT-LS4: style 0 = cover (character change), 1 = bare (area load).
+extern void ps2xLoadScreenBegin(const char *hero, int style = 0, const char *from = nullptr, const char *to = nullptr);
+extern void ps2xLoadScreenStage(const char *stage); // FEAT-LS4: for the gap log
 extern void ps2xLoadScreenSceneStarted(); // FEAT-LS2
 extern void ps2xLoadScreenAreaRunning();  // FEAT-LS2
 extern void ps2xLoadScreenCancel();       // FEAT-LS2
@@ -2023,7 +2025,7 @@ void devConsoleRunReload(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         char prefix[128]{};
         std::snprintf(prefix, sizeof(prefix), "[reload] start area='%s' mc=%u want=%u", areaName, mc, want);
         logReloadStatus(prefix, rdram, ctx, runtime);
-        ps2xLoadScreenBegin(who != kWhoNone ? kWhoRoster[who].name : ps2xCurrentWho(rdram), false); // FEAT-LS2
+        ps2xLoadScreenBegin(who != kWhoNone ? kWhoRoster[who].name : ps2xCurrentWho(rdram), 0); // FEAT-LS2
 
         saveGuestRegs(s_savedReloadRegs, ctx);
         s_reloadAreaObj = area;
@@ -2197,6 +2199,17 @@ void devConsoleRunVoiceSwap(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runti
     s_origSceneStart(rdram, ctx, runtime);
 }
 
+// FEAT-LS4: every area load starts a scene. Ignored while the character change screen is up.
+void ps2xLoadScreenAreaStart(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+{
+    static char s_prevStage[32]{};
+    char stage[32]{};
+    readGuestName32(stage, GPR_U32(ctx, 4) + 0x10u, rdram, ctx, runtime);
+    ps2xLoadScreenStage(stage);
+    ps2xLoadScreenBegin(ps2xCurrentWho(rdram), 1, s_prevStage, stage);
+    std::memcpy(s_prevStage, stage, sizeof(s_prevStage));
+}
+
 // FEAT-RL1: the character word changes only when the queued scene starts (old area is gone).
 void devConsoleSceneStartWrapper(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
 {
@@ -2234,6 +2247,10 @@ void devConsoleSceneStartWrapper(uint8_t *rdram, R5900Context *ctx, PS2Runtime *
             devConsoleRunVoiceSwap(rdram, ctx, runtime);
             return;
         }
+    }
+    if (!insideBody)
+    {
+        ps2xLoadScreenAreaStart(rdram, ctx, runtime); // FEAT-LS4
     }
     s_origSceneStart(rdram, ctx, runtime);
 }

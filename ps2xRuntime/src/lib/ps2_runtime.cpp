@@ -46,6 +46,7 @@ extern float ps2xLevelHoldOverlayAlpha(); // FEAT-T108
 extern bool ps2xLoadScreenActive();     // FEAT-LS2 (dev/loading_screen.cpp)
 extern int ps2xLoadScreenPresentKind(); // FEAT-LS2: 0 none, 1 cover alone, 2 redraw the game picture
 extern void ps2xLoadScreenNoteFrame();  // FEAT-LS2
+extern void ps2xLoadScreenGapClock(bool hasNewFrame); // FEAT-LS4
 extern "C" bool ps2_gt_enabled(); // PROBE-GT
 extern "C" void ps2_gt_count(int what, uint64_t n); // PROBE-GT
 extern "C" void ps2_gt_take_counts(uint64_t *out); // PROBE-GT
@@ -10101,6 +10102,7 @@ void PS2Runtime::run()
         const bool levelHoldNow = ps2xLevelHoldActive(); // FEAT-T104
         const float holdAlphaNow = ps2xLevelHoldOverlayAlpha(); // FEAT-T108
         // FEAT-LS2: keep the window moving under the loading screen while the game gives no new frame.
+        ps2xLoadScreenGapClock(hasNewFrame);         // FEAT-LS4: logs long pauses between game frames
         const bool loadOn = ps2xLoadScreenActive(); // one atomic read when there is no loading screen
         int loadPresent = 0;
         if (loadOn && !hasNewFrame && !pauseToggled && ps2xSdlActive() && m_debugUiInitialized && m_debugUiDrawCallback)

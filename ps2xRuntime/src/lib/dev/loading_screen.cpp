@@ -6,8 +6,16 @@
 //   own worker     picks the scene, reads mods/loading, inflates the frames needed next
 // State::mutex guards everything shared. The worker never holds it while reading or inflating.
 //
-// Switches: PS2X_LOADSCREEN=0 off, PS2X_LOADSCREEN_SCENE=chase|chased|solo, PS2X_LOADSCREEN_GADGET=<name>,
-// PS2X_LOADSCREEN_LIGHT=1 (black runners on a plain white background).
+// Two styles (FEAT-LS4):
+//   cover  character change: our own dark background over everything.
+//   bare   every area load: runners only, on the game's own black or white screen, and only while its full-screen
+//          fade is up, so the game's transitions play in full.
+// The guest can be held (EeScheduler waits at VBlankStart) so the runners stay for a minimum time. The hold ends
+// by the window thread's clock, or by its own deadline inside HoldGuest; neither needs a new game frame.
+//
+// Switches: PS2X_LOADSCREEN=0 off, PS2X_LOADSCREEN_AREAS=0 character change only,
+// PS2X_LOADSCREEN_SCENE=chase|chased|solo, PS2X_LOADSCREEN_GADGET=<name>,
+// PS2X_LOADSCREEN_LIGHT=1 (cover style: black runners on a plain white background).
 
 #include <algorithm>
 #include <atomic>
@@ -38,6 +46,7 @@ extern void ps2xSafeLog(const char *fmt, ...);
 // Raw deflate into a caller buffer: sinfl, compiled into raylib's rcore.c (the engine of DecompressData,
 // which would allocate 64 MB per call).
 extern "C" int sinflate(void *out, int cap, const void *in, int size);
+extern bool ps2xRdShownFade(int &alpha, int rgb[3]); // FEAT-LS4 (window thread)
 #if defined(PS2X_HAS_IMGUI)
 extern void ps2xSdlGetWindowPixelSize(int *w, int *h); // FEAT-LS3 (window thread)
 #endif
@@ -56,6 +65,13 @@ constexpr int kCooldown = 4;      // loading screens before a hero + gadget may 
 constexpr int kMaxTexture = 4096;
 constexpr size_t kOutSlack = 64;  // sinfl may write a little past the end
 constexpr size_t kInSlack = 16;
+// FEAT-LS4
+constexpr int kStyleCover = 0, kStyleBare = 1;
+constexpr double kBareFadeOutSec = 0.15;
+constexpr double kDoorShowSec = 1.0; // other loads: kMinShowSec
+constexpr auto kHoldMax = std::chrono::milliseconds(2500);
+constexpr int kFadeSeen = 0x78;
+constexpr double kGapLogMs = 300.0;
 // FEAT-LS3: the whole scene is small, in a box in the bottom right corner. "u" = one layout unit * kSize.
 constexpr float kSize = 0.5f;
 constexpr float kPixelsPerModelUnit = 8.6f; // at layout unit 1, before kSize
@@ -120,6 +136,7 @@ struct Scene
     uint32_t id = 0;
     std::vector<Picture> pics;
     std::vector<Runner> runners;
+    std::vector<std::string> anims; // FEAT-LS4: remembered for the cooldown once shown
     int texW = 0, texH = 0;
 };
 
@@ -133,8 +150,19 @@ struct State
 
     // Current loading screen.
     std::string hero;
-    bool light = false;
-    bool whiteBg = false;
+    int style = kStyleCover; // FEAT-LS4
+    bool whiteBg = false;    // PS2X_LOADSCREEN_LIGHT, cover style
+    std::string from, to;    // FEAT-LS4: bare style
+    bool door = false;
+    double minShowSec = 0.0;
+    bool sawFade = false;
+    bool brightFade = false; // black runners
+    bool holding = false;
+    bool holdUsed = false;   // one hold per load
+    Clock::time_point holdStart;
+    double heldMs = 0.0;
+    std::string stage;       // current stage, for the gap log
+    std::deque<std::vector<std::string>> history; // "hero_gadget" sets of the last kCooldown screens shown
     Clock::time_point begin, lastFrame, lastDraw;
     double guestSec = -1.0;
     bool sceneSeen = false;
@@ -152,6 +180,8 @@ struct State
 };
 
 std::atomic<bool> g_active{false};
+std::atomic<bool> g_hold{false};          // FEAT-LS4: read by the guest thread at every VBlankStart
+std::atomic<int64_t> g_holdDeadline{0};   // FEAT-LS4: Clock ticks, set before g_hold
 
 State &state()
 {
@@ -751,6 +781,7 @@ void workerMain()
             }
             serial = done = s.serial;
             hero = s.hero;
+            w.history = s.history; // FEAT-LS4
         }
 
         std::shared_ptr<Scene> scene;
@@ -777,14 +808,10 @@ void workerMain()
                 g_active.store(false); // no cover at all
                 continue;
             }
+            scene->anims = anims; // FEAT-LS4
             s.scene = scene;
         }
-        w.history.push_back(anims);
-        while (w.history.size() > static_cast<size_t>(kCooldown))
-        {
-            w.history.pop_front();
-        }
-        ps2xSafeLog("[load] begin scene=%s\n", label.c_str());
+        ps2xSafeLog("[load] begin scene=%s held_ms=0\n", label.c_str());
 
         for (;;)
         {
@@ -826,6 +853,7 @@ struct WorkerJoiner
         {
             std::lock_guard<std::mutex> lock(s.mutex);
             s.quit = true;
+            g_hold.store(false); // FEAT-LS4
         }
         s.cv.notify_all();
         if (s.worker.joinable())
@@ -839,13 +867,46 @@ struct WorkerJoiner
 // Window thread
 // ---------------------------------------------------------------------------------------------------------------
 
+// FEAT-LS4: guest hold. State::mutex is held in both.
+void startHoldLocked(State &s)
+{
+    if (s.holdUsed)
+    {
+        return;
+    }
+    s.holdUsed = s.holding = true;
+    s.holdStart = Clock::now();
+    g_holdDeadline.store((s.holdStart + kHoldMax).time_since_epoch().count());
+    g_hold.store(true);
+}
+
+void releaseHoldLocked(State &s)
+{
+    g_hold.store(false);
+    if (!s.holding)
+    {
+        return;
+    }
+    s.holding = false;
+    const Clock::time_point end = std::min<Clock::time_point>(Clock::now(), s.holdStart + kHoldMax);
+    s.heldMs = std::chrono::duration<double, std::milli>(end - s.holdStart).count();
+}
+
 // Ends the screen. State::mutex is held.
 void finishLocked(State &s, double t)
 {
-    if (s.scene)
+    releaseHoldLocked(s);
+    if (s.style == kStyleBare && s.shownAt < 0.0)
     {
-        ps2xSafeLog("[load] end ms=%.0f guest_ms=%.0f frames=%u worst_gap_ms=%.0f\n", t * 1000.0,
-                    s.guestSec < 0.0 ? -1.0 : s.guestSec * 1000.0, s.draws, s.worstGapMs);
+        const char *why = !s.scene    ? "pictures not loaded yet"
+                          : s.sawFade ? "pictures not ready while the fade was up"
+                                      : "no full-screen fade >= 0x78";
+        ps2xSafeLog("[load] bare from=%s to=%s nothing shown: %s\n", s.from.c_str(), s.to.c_str(), why);
+    }
+    else if (s.scene)
+    {
+        ps2xSafeLog("[load] end ms=%.0f guest_ms=%.0f frames=%u worst_gap_ms=%.0f held_ms=%.0f\n", t * 1000.0,
+                    s.guestSec < 0.0 ? -1.0 : s.guestSec * 1000.0, s.draws, s.worstGapMs, s.heldMs);
     }
     s.scene.reset(); // frees files and frames once the worker lets go
     g_active.store(false);
@@ -856,9 +917,18 @@ void finishLocked(State &s, double t)
 void tickLocked(State &s)
 {
     const double t = since(s, Clock::now());
+    const bool bare = s.style == kStyleBare;
     if (s.fadeStart < 0.0)
     {
-        const bool done = s.areaSeen && s.framesAfter >= kFramesAfterArea && t >= kMinShowSec;
+        // bare: the minimum counts from when the runners appeared; never shown ends at once.
+        const bool done = bare ? s.areaSeen && (s.shownAt < 0.0 || t - s.shownAt >= s.minShowSec)
+                               : s.areaSeen && s.framesAfter >= kFramesAfterArea && t >= kMinShowSec;
+        // cover: the area is running, keep the game waiting for the rest of the minimum time.
+        if (!bare && !done && s.areaSeen && s.framesAfter >= kFramesAfterArea && s.shownAt >= 0.0 && !s.cancel &&
+            !s.bad)
+        {
+            startHoldLocked(s);
+        }
         const bool timeout = t >= kGiveUpSec;
         if (!done && !timeout && !s.cancel && !s.bad)
         {
@@ -875,8 +945,13 @@ void tickLocked(State &s)
             return;
         }
         s.fadeStart = t;
+        // cover releases as its fade starts; bare keeps the game waiting until the runners are gone.
+        if (!bare || !done)
+        {
+            releaseHoldLocked(s);
+        }
     }
-    else if (t - s.fadeStart >= kFadeOutSec)
+    else if (t - s.fadeStart >= (bare ? kBareFadeOutSec : kFadeOutSec))
     {
         finishLocked(s, t);
     }
@@ -1012,8 +1087,8 @@ double clamp01(double v)
 // Interface (declared with extern where used)
 // ---------------------------------------------------------------------------------------------------------------
 
-// Game thread. light = true: for loads where the game's own screen is white (black runners, no background).
-void ps2xLoadScreenBegin(const char *hero, bool light)
+// Game thread. style: kStyleCover or kStyleBare; from / to: stage names (bare).
+void ps2xLoadScreenBegin(const char *hero, int style, const char *from, const char *to)
 {
 #if defined(PS2X_HAS_IMGUI)
     static const bool s_enabled = []() {
@@ -1024,7 +1099,11 @@ void ps2xLoadScreenBegin(const char *hero, bool light)
         const char *e = std::getenv("PS2X_LOADSCREEN_LIGHT");
         return e && e[0] == '1';
     }();
-    if (!s_enabled || g_active.load())
+    static const bool s_areas = []() {
+        const char *e = std::getenv("PS2X_LOADSCREEN_AREAS");
+        return !(e && e[0] == '0');
+    }();
+    if (!s_enabled || (style == kStyleBare && !s_areas))
     {
         return;
     }
@@ -1032,14 +1111,30 @@ void ps2xLoadScreenBegin(const char *hero, bool light)
     std::lock_guard<std::mutex> lock(s.mutex);
     if (g_active.load())
     {
-        return;
+        // A bare screen that never showed anything must not block the next load.
+        if (!(s.style == kStyleBare && s.shownAt < 0.0))
+        {
+            return;
+        }
+        finishLocked(s, since(s, Clock::now()));
     }
     s.hero = hero ? hero : "kei";
-    s.light = light || s_forceLight;
-    s.whiteBg = s_forceLight;
+    s.style = style;
+    s.whiteBg = style == kStyleCover && s_forceLight;
+    s.from = from ? from : "";
+    s.to = to ? to : "";
+    // A door: another room of the same place (same text before the last '_').
+    const size_t cutFrom = s.from.rfind('_'), cutTo = s.to.rfind('_');
+    s.door = cutFrom != std::string::npos && cutTo != std::string::npos && s.from != s.to &&
+             s.from.substr(0, cutFrom) == s.to.substr(0, cutTo);
+    s.minShowSec = s.door ? kDoorShowSec : kMinShowSec;
+    s.sawFade = s.brightFade = s.holding = s.holdUsed = false;
+    s.heldMs = 0.0;
+    g_hold.store(false);
     s.begin = s.lastFrame = s.lastDraw = Clock::now();
     s.guestSec = -1.0;
-    s.sceneSeen = s.areaSeen = s.cancel = s.bad = s.firstPictureLogged = false;
+    s.areaSeen = s.cancel = s.bad = s.firstPictureLogged = false;
+    s.sceneSeen = style == kStyleBare; // bare begins at the scene start itself
     s.framesAfter = 0;
     s.scene.reset();
     s.winW = s.winH = 0; // FEAT-LS3
@@ -1056,7 +1151,9 @@ void ps2xLoadScreenBegin(const char *hero, bool light)
     s.cv.notify_all();
 #else
     (void)hero;
-    (void)light;
+    (void)style;
+    (void)from;
+    (void)to;
 #endif
 }
 
@@ -1083,6 +1180,11 @@ void ps2xLoadScreenAreaRunning()
     {
         s.areaSeen = true;
         s.guestSec = since(s, Clock::now());
+        // FEAT-LS4: runners up: hold from the next VBlankStart, so the opening transition starts after them.
+        if (g_active.load() && s.style == kStyleBare && s.shownAt >= 0.0 && s.fadeStart < 0.0)
+        {
+            startHoldLocked(s);
+        }
     }
 }
 
@@ -1095,6 +1197,7 @@ void ps2xLoadScreenCancel()
     State &s = state();
     std::lock_guard<std::mutex> lock(s.mutex);
     s.cancel = true;
+    releaseHoldLocked(s); // FEAT-LS4
 }
 
 // Window thread.
@@ -1142,6 +1245,64 @@ void ps2xLoadScreenNoteFrame()
     }
 }
 
+// FEAT-LS4: guest thread. Lock free; false by itself once the deadline has passed.
+bool ps2xLoadScreenHoldGuest()
+{
+    if (!g_hold.load())
+    {
+        return false;
+    }
+    if (Clock::now().time_since_epoch().count() >= g_holdDeadline.load())
+    {
+        g_hold.store(false);
+        return false;
+    }
+    return true;
+}
+
+// FEAT-LS4: game scene start; only the name, for the gap log.
+void ps2xLoadScreenStage(const char *stage)
+{
+    State &s = state();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    s.stage = stage ? stage : "";
+}
+
+// FEAT-LS4: window thread, every loop. Logs pauses between game frames, to find the loads.
+void ps2xLoadScreenGapClock(bool hasNewFrame)
+{
+    static Clock::time_point s_last{};
+    static bool s_sampled = false;
+    static int s_alpha = 0;
+    static int s_rgb[3] = {0, 0, 0};
+    const Clock::time_point now = Clock::now();
+    const bool longPause = s_last != Clock::time_point{} &&
+                           std::chrono::duration<double, std::milli>(now - s_last).count() >= kGapLogMs;
+    if (longPause && !s_sampled)
+    {
+        s_sampled = true; // the picture on screen during the pause
+        ps2xRdShownFade(s_alpha, s_rgb);
+    }
+    if (!hasNewFrame)
+    {
+        return;
+    }
+    if (longPause)
+    {
+        std::string stage;
+        {
+            State &s = state();
+            std::lock_guard<std::mutex> lock(s.mutex);
+            stage = s.stage;
+        }
+        ps2xSafeLog("[load] gap ms=%.0f fade=%d rgb=%d,%d,%d stage=%s\n",
+                    std::chrono::duration<double, std::milli>(now - s_last).count(), s_alpha, s_rgb[0], s_rgb[1],
+                    s_rgb[2], stage.c_str());
+    }
+    s_last = now;
+    s_sampled = false;
+}
+
 // How to keep the window moving while the game gives no new frame:
 // 0 = nothing to do, 1 = present the cover alone, 2 = redraw the last game picture (light style, no background).
 int ps2xLoadScreenPresentKind()
@@ -1161,11 +1322,12 @@ int ps2xLoadScreenPresentKind()
     // While the game still delivers frames, they carry the cover; own presents in between would
     // show black behind a half transparent cover.
     const double idleMs = std::chrono::duration<double, std::milli>(now - s.lastFrame).count();
-    if (idleMs < (opaque ? 20.0 : 50.0))
+    // FEAT-LS4: a held game sends no frame, so there is nothing to wait for.
+    if (!s.holding && idleMs < (opaque ? 20.0 : 50.0))
     {
         return 0;
     }
-    return (s.light && !s.whiteBg) ? 2 : 1;
+    return s.style == kStyleBare ? 2 : 1;
 }
 
 // Inside an ImGui frame.
@@ -1199,33 +1361,70 @@ void ps2xLoadScreenDraw()
     }
     Scene &scene = *s.scene;
     const double t = since(s, now);
-    if (s.shownAt < 0.0)
+    // FEAT-LS4: bare runners live only on the game's full-screen fade.
+    bool fadeUp = true;
+    int fadeAlpha = 0, fadeRgb[3] = {0, 0, 0};
+    if (s.style == kStyleBare)
     {
-        s.shownAt = t;
+        fadeUp = ps2xRdShownFade(fadeAlpha, fadeRgb) && fadeAlpha >= kFadeSeen;
+        if (fadeUp)
+        {
+            s.sawFade = true;
+            s.brightFade = (299 * fadeRgb[0] + 587 * fadeRgb[1] + 114 * fadeRgb[2]) > 127500;
+        }
     }
-
+    if (s.style == kStyleBare && s.shownAt < 0.0 && !fadeUp)
+    {
+        return; // nothing to show, so nothing to upload
+    }
     prepareTexture(scene);
     for (Picture &p : scene.pics)
     {
         uploadPicture(p, t);
     }
+    if (s.shownAt < 0.0)
+    {
+        if (s.style == kStyleBare)
+        {
+            const bool ready = std::all_of(scene.runners.begin(), scene.runners.end(), [&](const Runner &r) {
+                return scene.pics[static_cast<size_t>(r.pic)].shownFrame >= 0;
+            });
+            if (!fadeUp || !ready || s.areaSeen || s.cancel)
+            {
+                return;
+            }
+            ps2xSafeLog("[load] bare from=%s to=%s door=%d fade=%d rgb=%d,%d,%d min=%.0f\n", s.from.c_str(),
+                        s.to.c_str(), s.door ? 1 : 0, fadeAlpha, fadeRgb[0], fadeRgb[1], fadeRgb[2],
+                        s.minShowSec * 1000.0);
+        }
+        s.shownAt = t;
+        s.history.push_back(scene.anims); // the cooldown counts screens that were shown
+        while (s.history.size() > static_cast<size_t>(kCooldown))
+        {
+            s.history.pop_front();
+        }
+    }
+    else if (!fadeUp && s.fadeStart < 0.0)
+    {
+        s.fadeStart = t; // the game shows its picture again: leave at once and let it run
+        releaseHoldLocked(s);
+    }
 
     double fade = clamp01((t - s.shownAt) / kFadeInSec);
     if (s.fadeStart >= 0.0)
     {
-        fade = clamp01((s.fadeStart - s.shownAt) / kFadeInSec) * (1.0 - clamp01((t - s.fadeStart) / kFadeOutSec));
+        const double outSec = s.style == kStyleBare ? kBareFadeOutSec : kFadeOutSec;
+        fade = clamp01((s.fadeStart - s.shownAt) / kFadeInSec) * (1.0 - clamp01((t - s.fadeStart) / outSec));
     }
     const auto alphaByte = [](double a) { return static_cast<int>(clamp01(a) * 255.0 + 0.5); };
 
     ImDrawList *dl = ImGui::GetForegroundDrawList();
-    if (!s.light)
+    if (s.style == kStyleCover) // bare has no background of its own
     {
-        dl->AddRectFilled(ImVec2(0.0f, 0.0f), ImVec2(winW, winH), IM_COL32(44, 42, 46, alphaByte(fade)));
+        const ImU32 bg = s.whiteBg ? IM_COL32(255, 255, 255, alphaByte(fade)) : IM_COL32(44, 42, 46, alphaByte(fade));
+        dl->AddRectFilled(ImVec2(0.0f, 0.0f), ImVec2(winW, winH), bg);
     }
-    else if (s.whiteBg)
-    {
-        dl->AddRectFilled(ImVec2(0.0f, 0.0f), ImVec2(winW, winH), IM_COL32(255, 255, 255, alphaByte(fade)));
-    }
+    const bool blackRunners = s.style == kStyleBare ? s.brightFade : s.whiteBg;
 
     const float unit = layoutUnit(winW, winH);
     const float u = unit * kSize; // FEAT-LS3
@@ -1240,7 +1439,7 @@ void ps2xLoadScreenDraw()
             if (!s.firstPictureLogged)
             {
                 s.firstPictureLogged = true;
-                ps2xSafeLog("[load] first picture ms=%.0f\n", t * 1000.0);
+                ps2xSafeLog("[load] first picture ms=%.0f held_ms=%.0f\n", t * 1000.0, s.heldMs);
             }
         }
     }
@@ -1261,7 +1460,7 @@ void ps2xLoadScreenDraw()
                 continue;
             }
             const int alpha = alphaByte(fade * clamp01((t - r.appearAt) / kFadeInSec));
-            const ImU32 colour = (s.light && layer == 1) ? IM_COL32(0, 0, 0, alpha) : IM_COL32(255, 255, 255, alpha);
+            const ImU32 colour = (blackRunners && layer == 1) ? IM_COL32(0, 0, 0, alpha) : IM_COL32(255, 255, 255, alpha);
             const float sway = r.sway * static_cast<float>(std::sin(6.283185307179586 * (t / 6.4 + r.q)));
             const float footX = boxLeft + (r.x + sway) * u;
             const float scale = kPixelsPerModelUnit * u / p.ppu;

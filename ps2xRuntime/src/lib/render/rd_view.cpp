@@ -3547,6 +3547,71 @@ static void t1CountUsedFades(const std::vector<Rd2DBatch> &batches, const std::v
     }
 }
 
+// FEAT-LS4: the strongest full-screen fade in the 2D list of the picture now shown (window thread).
+// alpha: 0..128, how much of the screen the fade decides; rgb: the colour it turns the screen into.
+extern std::atomic<bool> g_rdFrameIsClassic; // FEAT-LS4
+bool ps2xRdShownFade(int &alpha, int rgb[3])
+{
+    alpha = 0;
+    rgb[0] = rgb[1] = rgb[2] = 0;
+    // A classic frame does not come from this list, which then still holds an older picture.
+    if (!ps2xRdTakeoverOn() || g_rdFrameIsClassic.load(std::memory_order_acquire))
+        return false;
+    const std::vector<RdVert> &verts = g_rdGpu.local2dScratch;
+    for (const Rd2DBatch &b : g_rdGpu.local2dBatches)
+    {
+        // untextured, blended sprite covering the screen (same test as t1CountUsedFades)
+        if (b.count == 0u || (b.prim & 7ull) != 6ull || ((b.prim >> 4) & 1ull) != 0ull || ((b.prim >> 6) & 1ull) == 0ull)
+            continue;
+        const size_t endV = std::min<size_t>(verts.size(), static_cast<size_t>(b.first) + b.count);
+        if (b.first >= endV)
+            continue;
+        float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+        size_t strongest = b.first;
+        for (size_t vi = b.first; vi < endV; ++vi)
+        {
+            x0 = std::min(x0, static_cast<float>(verts[vi].pos[0]));
+            y0 = std::min(y0, static_cast<float>(verts[vi].pos[1]));
+            x1 = std::max(x1, static_cast<float>(verts[vi].pos[0]));
+            y1 = std::max(y1, static_cast<float>(verts[vi].pos[1]));
+            if (verts[vi].rgba[3] >= verts[strongest].rgba[3])
+                strongest = vi;
+        }
+        if ((x1 - x0) < 512.0f * 0.95f || (y1 - y0) < 448.0f * 0.95f)
+            continue;
+        // GS blend: ((A - B) * C >> 7) + D, A/B/D = source, destination or 0, C = source alpha, dest alpha or FIX.
+        const unsigned selA = static_cast<unsigned>(b.alpha & 3ull), selB = static_cast<unsigned>((b.alpha >> 2) & 3ull);
+        const unsigned selC = static_cast<unsigned>((b.alpha >> 4) & 3ull), selD = static_cast<unsigned>((b.alpha >> 6) & 3ull);
+        if (selC == 1u)
+            continue;
+        const float k = static_cast<float>(selC == 0u ? static_cast<unsigned>(verts[strongest].rgba[3])
+                                                      : static_cast<unsigned>((b.alpha >> 32) & 0xFFull)) / 128.0f;
+        float spread = 0.0f;
+        int out[3] = {0, 0, 0};
+        for (int c = 0; c < 3; ++c)
+        {
+            const float cs = static_cast<float>(verts[strongest].rgba[c]);
+            const auto over = [&](float cd) {
+                const auto pick = [&](unsigned sel) { return sel == 0u ? cs : sel == 1u ? cd : 0.0f; };
+                return std::clamp((pick(selA) - pick(selB)) * k + pick(selD), 0.0f, 255.0f);
+            };
+            const float onBlack = over(0.0f), onWhite = over(255.0f);
+            spread += std::fabs(onWhite - onBlack);
+            out[c] = static_cast<int>((onBlack + onWhite) * 0.5f + 0.5f);
+        }
+        const float cover = std::clamp(1.0f - spread / (3.0f * 255.0f), 0.0f, 1.0f);
+        const int a = static_cast<int>(cover * 128.0f + 0.5f);
+        if (a > 0 && a >= alpha)
+        {
+            alpha = a;
+            rgb[0] = out[0];
+            rgb[1] = out[1];
+            rgb[2] = out[2];
+        }
+    }
+    return alpha > 0;
+}
+
 static void t1LogCompAndHold(uint32_t present, bool new3d, bool new2d, int chosen2d, uint32_t coverFail, bool reuse, uint64_t g2dSeq, uint64_t used2dSeq, uint32_t used2dN, uint32_t usedFades, uint32_t usedFadeAlpha, uint32_t age2d) // PROBE-T1
 {
     static auto s_lastCompSec = std::chrono::steady_clock::now();
