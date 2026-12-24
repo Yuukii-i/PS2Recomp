@@ -6,6 +6,9 @@
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
+#include <atomic> // FEAT-WHO1
+#include <mutex>  // FEAT-WHO1
+#include <string> // FEAT-WHO1
 
 namespace
 {
@@ -97,6 +100,20 @@ namespace
     bool s_voiceLoaded = false;
     std::vector<VoiceEntry> s_voiceEntries;
 
+    // FEAT-WHO1: wanted voice set. Never take IsoDisc's mutex while holding s_voiceNameMutex.
+    std::mutex s_voiceNameMutex;
+    std::atomic<bool> s_voiceChanged{false};
+
+    // FEAT-WHO1: call only with s_voiceNameMutex held.
+    std::string &voiceWantedLocked()
+    {
+        static std::string s_wanted = []() -> std::string {
+            const char *env = std::getenv("PS2X_VOICE");
+            return (env && env[0] != '\0') ? env : "kei";
+        }();
+        return s_wanted;
+    }
+
     bool seekDisc(std::FILE *file, uint64_t offset)
     {
 #if defined(_WIN32)
@@ -162,15 +179,13 @@ namespace
     }
 
     // Moves the disc file position, so the caller must seek afterwards.
-    void loadVoiceSet(std::FILE *disc)
+    void loadVoiceSet(std::FILE *disc, const std::string &setName) // FEAT-WHO1
     {
-        const char *env = std::getenv("PS2X_VOICE");
-        if (!env || env[0] == '\0' || std::strcmp(env, "kei") == 0)
+        if (setName.empty() || setName == "kei")
         {
             return;
         }
 
-        const std::string setName = env;
         for (const char c : setName)
         {
             if (!std::isalnum(static_cast<unsigned char>(c)) && c != '_' && c != '-')
@@ -242,6 +257,144 @@ namespace
             }
         }
     }
+
+    // FEAT-CS1: extended menu file (mods/ui_select), served from memory past the end of the disc.
+    struct UiPack
+    {
+        uint64_t indexOffset = 0;
+        uint8_t indexBytes[8]{}; // new sector, new size (LE)
+        uint32_t firstLba = 0;
+        std::vector<uint8_t> data;
+    };
+
+    UiPack s_uiPack; // only touched with IsoDisc's mutex held
+    std::atomic<bool> s_uiPackActive{false};
+
+    // Returns nullptr on success, otherwise why the pack stays off. Moves the disc file position.
+    const char *readUiPack(std::FILE *disc, uint64_t totalSectors, UiPack &out)
+    {
+        const std::filesystem::path dir = std::filesystem::path("mods") / "ui_select";
+        std::ifstream list(dir / "ui.txt");
+        if (!list)
+        {
+            return "ui.txt not found";
+        }
+
+        std::string line;
+        bool found = false;
+        while (std::getline(list, line))
+        {
+            const size_t start = line.find_first_not_of(" \t\r");
+            if (start != std::string::npos && line[start] != '#')
+            {
+                found = true;
+                break;
+            }
+        }
+        if (!found)
+        {
+            return "ui.txt has no entry";
+        }
+
+        std::istringstream fields(line);
+        uint64_t indexOffset = 0;
+        uint32_t oldSector = 0, oldSize = 0, newSector = 0, newSize = 0, firstLba = 0;
+        std::string fileName, extra;
+        if (!(fields >> indexOffset >> oldSector >> oldSize >> newSector >> newSize >> firstLba >> fileName) ||
+            (fields >> extra))
+        {
+            return "malformed line";
+        }
+        if (fileName.find_first_of("/\\:") != std::string::npos || fileName.find("..") != std::string::npos)
+        {
+            return "unsafe file name";
+        }
+        if (newSize == 0 || newSize > 64u * 1024 * 1024)
+        {
+            return "size out of range";
+        }
+
+        std::ifstream in(dir / fileName, std::ios::binary | std::ios::ate);
+        if (!in)
+        {
+            return "cannot open the file";
+        }
+        if (static_cast<std::streamoff>(in.tellg()) != static_cast<std::streamoff>(newSize))
+        {
+            return "file length differs from listed size";
+        }
+        out.data.resize(newSize);
+        in.seekg(0, std::ios::beg);
+        if (!in.read(reinterpret_cast<char *>(out.data.data()), static_cast<std::streamsize>(newSize)))
+        {
+            return "cannot read the file";
+        }
+
+        uint8_t original[8]{};
+        if (!seekDisc(disc, indexOffset) || std::fread(original, 1, sizeof(original), disc) != sizeof(original))
+        {
+            std::clearerr(disc);
+            return "cannot read the index from disc";
+        }
+        uint32_t discSector = 0, discSize = 0;
+        std::memcpy(&discSector, original, 4);
+        std::memcpy(&discSize, original + 4, 4);
+        if (discSector != oldSector || discSize != oldSize)
+        {
+            return "disc index mismatch";
+        }
+        if (firstLba < totalSectors)
+        {
+            return "first sector lies inside the disc";
+        }
+
+        out.indexOffset = indexOffset;
+        std::memcpy(out.indexBytes, &newSector, 4);
+        std::memcpy(out.indexBytes + 4, &newSize, 4);
+        out.firstLba = firstLba;
+        return nullptr;
+    }
+
+    void loadUiPack(std::FILE *disc, uint64_t totalSectors)
+    {
+        s_uiPackActive.store(false, std::memory_order_release);
+        s_uiPack = UiPack{};
+
+        const char *env = std::getenv("PS2X_CHARSELECT");
+        if (env && std::strcmp(env, "0") == 0)
+        {
+            return;
+        }
+
+        UiPack pack;
+        if (const char *why = readUiPack(disc, totalSectors, pack))
+        {
+            fprintf(stderr, "[uipack] off: %s\n", why);
+            return;
+        }
+        s_uiPack = std::move(pack);
+        s_uiPackActive.store(true, std::memory_order_release);
+        fprintf(stderr, "[uipack] active\n");
+    }
+}
+
+bool ps2xUiPackActive() // FEAT-CS1
+{
+    return s_uiPackActive.load(std::memory_order_acquire);
+}
+
+// FEAT-WHO1: takes effect at the next disc read; no disc work here.
+void ps2xSetVoiceSet(const std::string &name)
+{
+    std::lock_guard<std::mutex> lock(s_voiceNameMutex);
+    voiceWantedLocked() = name.empty() ? std::string("kei") : name;
+    s_voiceChanged.store(true, std::memory_order_release);
+}
+
+std::string ps2xGetVoiceSet() // FEAT-WHO1
+{
+    std::lock_guard<std::mutex> lock(s_voiceNameMutex);
+    return voiceWantedLocked();
 }
 
 IsoDisc &IsoDisc::instance()
@@ -268,6 +421,8 @@ void IsoDisc::close()
     m_totalSectors = 0;
     m_rootLsn = 0;
     m_rootSize = 0;
+    s_uiPackActive.store(false, std::memory_order_release); // FEAT-CS1
+    s_uiPack = UiPack{};
 }
 
 bool IsoDisc::open(const std::string &hintPath)
@@ -368,6 +523,7 @@ bool IsoDisc::open(const std::string &hintPath)
             m_rootLsn, m_rootSize);
     fprintf(stderr, "[IsoDisc] Root directory listing:\n");
     dumpDirectory(m_rootLsn, m_rootSize, "  ");
+    loadUiPack(m_file, m_totalSectors); // FEAT-CS1
     fflush(stderr);
 
     return true;
@@ -389,10 +545,30 @@ bool IsoDisc::readSectors(uint32_t lsn, uint32_t count, void *dst)
     }
 
     std::lock_guard<std::mutex> lock(m_mutex);
-    if (!s_voiceLoaded)
+
+    // FEAT-CS1: reads inside the extended menu file never touch the disc.
+    if (s_uiPackActive.load(std::memory_order_relaxed) && lsn >= s_uiPack.firstLba &&
+        lsn - s_uiPack.firstLba < (s_uiPack.data.size() + 2047) / 2048)
+    {
+        const size_t want = static_cast<size_t>(count) * 2048;
+        const size_t from = static_cast<size_t>(lsn - s_uiPack.firstLba) * 2048;
+        const size_t have = from < s_uiPack.data.size() ? std::min(want, s_uiPack.data.size() - from) : 0;
+        std::memset(dst, 0, want);
+        std::memcpy(dst, s_uiPack.data.data() + from, have);
+        return true;
+    }
+
+    const bool voiceChanged = s_voiceChanged.exchange(false, std::memory_order_acq_rel); // FEAT-WHO1
+    if (!s_voiceLoaded || voiceChanged)
     {
         s_voiceLoaded = true;
-        loadVoiceSet(m_file);
+        s_voiceEntries.clear();
+        const std::string setName = ps2xGetVoiceSet();
+        if (voiceChanged && setName == "kei")
+        {
+            fprintf(stderr, "[voice] set 'kei': voice swap off\n");
+        }
+        loadVoiceSet(m_file, setName);
     }
     const int64_t offset = static_cast<int64_t>(lsn) * 2048;
 #if defined(_WIN32)
@@ -416,6 +592,17 @@ bool IsoDisc::readSectors(uint32_t lsn, uint32_t count, void *dst)
     if (!s_voiceEntries.empty())
     {
         applyVoiceOverlay(static_cast<uint64_t>(offset), bytesToRead, static_cast<uint8_t *>(dst));
+    }
+    if (s_uiPackActive.load(std::memory_order_relaxed)) // FEAT-CS1: point the index at the new file
+    {
+        const uint64_t readStart = static_cast<uint64_t>(offset);
+        const uint64_t begin = std::max(readStart, s_uiPack.indexOffset);
+        const uint64_t end = std::min<uint64_t>(readStart + bytesToRead, s_uiPack.indexOffset + 8);
+        if (begin < end)
+        {
+            std::memcpy(static_cast<uint8_t *>(dst) + (begin - readStart),
+                        s_uiPack.indexBytes + (begin - s_uiPack.indexOffset), static_cast<size_t>(end - begin));
+        }
     }
     return true;
 }
