@@ -121,6 +121,18 @@ thread_local int s_pendingEventsDepth = 0;
 } // namespace // PERF-SA
 extern "C" void ps2xFlushLog(); // PERF-LG
 thread_local uint32_t g_au9SchedulerEntry = 0u; // FIX-AU9
+static const bool s_diDefer = []() { const char *e = std::getenv("PS2X_DI_DEFER"); return !(e && e[0] == '0'); }(); // FIX-DI1
+static thread_local bool s_diRun = false; // FIX-DI1: one EIE-off run, shared by checkpointDue and run()
+static thread_local uint64_t s_diRunStart = 0; // FIX-DI1
+static bool diValveOpen(uint64_t eeCycle) noexcept // FIX-DI1: starts the run if none; stays closed until EIE is seen on
+{ // FIX-DI1
+    if (!s_diRun) // FIX-DI1
+    { // FIX-DI1
+        s_diRun = true; // FIX-DI1
+        s_diRunStart = eeCycle; // FIX-DI1
+    } // FIX-DI1
+    return eeCycle - s_diRunStart <= 4900000ull; // FIX-DI1
+} // FIX-DI1
 #ifdef _WIN32 // PROBE-EX
 extern "C" __declspec(dllimport) unsigned short __stdcall RtlCaptureStackBackTrace(unsigned long, unsigned long, void **, unsigned long *);
 #endif
@@ -584,9 +596,43 @@ void EeScheduler::run()
     probe_ae::recordMainGuestThread();
     m_running.store(true, std::memory_order_release);
 
+    // True while the running guest thread has interrupts off: no events, handlers or thread switch then. // FIX-DI1
+    auto diHeld = [this]() noexcept -> bool // FIX-DI1
+    { // FIX-DI1
+        if (!s_diDefer || m_currentThreadId == 0 || m_stopRequested.load(std::memory_order_acquire)) // FIX-DI1
+        { // FIX-DI1
+            return false; // FIX-DI1
+        } // FIX-DI1
+        GuestThread *thread = currentThread(); // FIX-DI1
+        if (thread == nullptr) // FIX-DI1
+        { // FIX-DI1
+            return false; // FIX-DI1
+        } // FIX-DI1
+        const R5900Context &ctx = thread->activeContext(); // FIX-DI1
+        if ((ctx.cop0_status & 0x10000u) != 0u) // FIX-DI1
+        { // FIX-DI1
+            s_diRun = false; // FIX-DI1
+            return false; // FIX-DI1
+        } // FIX-DI1
+        if (ctx.pc == 0u || thread->resumeCompletion || !diValveOpen(m_eeCycle)) // FIX-DI1
+        { // FIX-DI1
+            return false; // FIX-DI1
+        } // FIX-DI1
+        static std::atomic<uint64_t> s_diHeldTotal{0}; // FIX-DI1
+        const uint64_t n = s_diHeldTotal.fetch_add(1u, std::memory_order_relaxed) + 1u; // FIX-DI1
+        if (n <= 10u || (n % 1000u) == 0u) // FIX-DI1
+        { // FIX-DI1
+            ps2xSafeLog("[di] held in dispatcher n=%llu pc=0x%x\n", static_cast<unsigned long long>(n), ctx.pc); // FIX-DI1
+        } // FIX-DI1
+        return true; // FIX-DI1
+    }; // FIX-DI1
+
     while (!m_stopRequested.load(std::memory_order_acquire))
     {
-        processPendingEvents();
+        if (!diHeld()) // FIX-DI1
+        { // FIX-DI1
+            processPendingEvents();
+        } // FIX-DI1
         if (m_stopRequested.load(std::memory_order_acquire))
         {
             break;
@@ -690,7 +736,7 @@ void EeScheduler::run()
             continue;
         }
 
-        if (!m_pendingInvocations.empty() && running->invocations.empty())
+        if (!m_pendingInvocations.empty() && running->invocations.empty() && !diHeld()) // FIX-DI1
         {
             GuestInvocation invocation = std::move(m_pendingInvocations.front());
             m_pendingInvocations.pop_front();
@@ -817,6 +863,11 @@ void EeScheduler::run()
             throw;
         }
 
+        if (diHeld()) // FIX-DI1
+        { // FIX-DI1
+            accountCycles(kGuestDispatchCycles); // FIX-DI1: the dispatch checkpoint above counts none, so the valve could never expire
+            continue; // FIX-DI1
+        } // FIX-DI1
         processPendingEvents();
         if (m_rescheduleRequested && m_currentThreadId != 0)
         {
@@ -938,6 +989,44 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
                     } // FIX-AU9
                 } // FIX-AU9
             } // FIX-AU9
+
+            // No thread switch or interrupt handler while the guest has interrupts off (DI: EIE clear). // FIX-DI1
+            if (s_diDefer && (due || s_diRun) && sched.m_currentThreadId != 0) // FIX-DI1
+            { // FIX-DI1
+                const GuestThread *running = (tls.cachedOwner == &sched && // FIX-DI1
+                                              tls.cachedThreadId == sched.m_currentThreadId && // FIX-DI1
+                                              tls.cachedGen == s_threadMapGen) // FIX-DI1
+                                                 ? tls.cachedThread // FIX-DI1
+                                                 : sched.currentThread(); // FIX-DI1
+                if (running != nullptr && (running->activeContext().cop0_status & 0x10000u) != 0u) // FIX-DI1
+                { // FIX-DI1
+                    s_diRun = false; // FIX-DI1
+                } // FIX-DI1
+                else if (running != nullptr && due && !sched.m_stopRequested.load(std::memory_order_acquire)) // FIX-DI1
+                { // FIX-DI1
+                    if (diValveOpen(sched.m_eeCycle)) // FIX-DI1
+                    { // FIX-DI1
+                        static std::atomic<uint64_t> s_diDeferTotal{0}; // FIX-DI1
+                        static std::atomic<uint64_t> s_diDeferAlloc{0}; // FIX-DI1
+                        const uint32_t fn = g_currentExecutingFunction; // FIX-DI1
+                        const bool inAlloc = (fn >= 0x00101584u && fn < 0x00102A00u) || // FIX-DI1
+                                             (pc >= 0x00101584u && pc < 0x00102A00u); // FIX-DI1
+                        const uint64_t total = s_diDeferTotal.fetch_add(1u, std::memory_order_relaxed) + 1u; // FIX-DI1
+                        const uint64_t alloc = s_diDeferAlloc.fetch_add(inAlloc ? 1u : 0u, std::memory_order_relaxed) + (inAlloc ? 1u : 0u); // FIX-DI1
+                        if (total <= 10u || (total % 1000u) == 0u) // FIX-DI1
+                        { // FIX-DI1
+                            ps2xSafeLog("[di] deferred total=%llu alloc=%llu pc=0x%x fn=0x%x\n", // FIX-DI1
+                                        static_cast<unsigned long long>(total), static_cast<unsigned long long>(alloc), pc, fn); // FIX-DI1
+                        } // FIX-DI1
+                        return false; // FIX-DI1
+                    } // FIX-DI1
+                    static std::atomic<uint32_t> s_diGaveUpCount{0}; // FIX-DI1
+                    if (s_diGaveUpCount.fetch_add(1u, std::memory_order_relaxed) < 20u) // FIX-DI1
+                    { // FIX-DI1
+                        ps2xSafeLog("[di] gave up pc=0x%x\n", pc); // FIX-DI1
+                    } // FIX-DI1
+                } // FIX-DI1
+            } // FIX-DI1
 
             static thread_local uint64_t s_au9ConsecutiveDeferrals = 0; // FIX-AU9
             if (due) [[unlikely]] // FIX-AU9
