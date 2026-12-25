@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -48,6 +49,16 @@ constexpr uint32_t kHeapLow = 0x00100000u;
 constexpr uint32_t kHeapHigh = 0x01FFFFFFu;
 constexpr uint32_t kHeapMaxNodes = 20000u;
 constexpr uint64_t kHeapUnit = 128u;
+
+// FEAT-MOR1: "point a file slot at a folder" and the slot's layout.
+constexpr uint32_t kSlotRequestAddr = 0x00255284u;
+constexpr uint32_t kSlotStateOffset = 0x00u;
+constexpr uint32_t kSlotDirOffset = 0x20u;
+constexpr uint32_t kSlotNameOffset = 0x30u;
+constexpr uint32_t kSlotNameBytes = 32u;
+constexpr uint32_t kSlotLoading = 2u;
+constexpr uint32_t kSlotLoaded = 3u;
+constexpr char kSlotPlayerDir[] = "/player";
 
 // FEAT-SAV1: save slot buffers, the save screen's row and close functions, and the picture step call.
 constexpr uint32_t kSavePackAddr = 0x005319A8u;
@@ -110,6 +121,9 @@ PS2Runtime::RecompiledFunction s_origItemMake = nullptr;
 const char *s_lastJacket = nullptr;
 bool s_jacketOddLogged = false;
 uint64_t s_smallestLargestFree = UINT64_MAX;
+
+// FEAT-MOR1: guest thread only.
+PS2Runtime::RecompiledFunction s_origSlotRequest = nullptr;
 
 // FEAT-SAV1: guest thread only.
 PS2Runtime::RecompiledFunction s_origSavePack = nullptr;
@@ -757,6 +771,55 @@ bool saveWord(const uint8_t *rdram, uint32_t addr, uint32_t &out)
     return true;
 }
 
+// FEAT-MOR1: the chosen character whose own files lie in this folder, empty when the folder is the shared one.
+std::string ownerOfFolder(const std::string &folder)
+{
+    std::string owner;
+    for (const OwnFile &own : s_ownFiles)
+    {
+        if (own.folder == folder && own.character.size() > owner.size() && ps2xVoiceSetIs(own.character))
+        {
+            owner = own.character;
+        }
+    }
+    return owner;
+}
+
+// FEAT-MOR1: the game keeps a file slot's files when asked for the folder name it already holds, although `own`
+// lines give each character other files under that name. Forgetting the name makes the game release and reload.
+void slotRequestHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+{
+    if (ctx->pc == kSlotRequestAddr)
+    {
+        uint32_t slot = 0u, state = 0u, dir = 0u;
+        uint32_t slotAt = 0u, dirAt = 0u, wantedAt = 0u;
+        if (saveWord(rdram, GPR_U32(ctx, 4), slot) && saveRange(slot, kSlotNameOffset + kSlotNameBytes, slotAt) &&
+            saveWord(rdram, slot + kSlotStateOffset, state) && saveWord(rdram, slot + kSlotDirOffset, dir) &&
+            saveRange(dir, sizeof(kSlotPlayerDir), dirAt) &&
+            std::memcmp(rdram + dirAt, kSlotPlayerDir, sizeof(kSlotPlayerDir)) == 0 &&
+            saveRange(GPR_U32(ctx, 5), kSlotNameBytes, wantedAt) && rdram[wantedAt] != 0u)
+        {
+            const char *wanted = reinterpret_cast<const char *>(rdram + wantedAt);
+            const std::string name(wanted, std::find(wanted, wanted + kSlotNameBytes, '\0'));
+            const std::string owner = ownerOfFolder("player/" + name);
+            // Slot address -> owner of its last request. Guest thread only.
+            static std::map<uint32_t, std::string> lastOwner;
+            const auto last = lastOwner.find(slot);
+            uint8_t *held = rdram + slotAt + kSlotNameOffset;
+            if ((state == kSlotLoading || state == kSlotLoaded) &&
+                std::memcmp(held, wanted, kSlotNameBytes) == 0 && last != lastOwner.end() && last->second != owner)
+            {
+                ps2xSafeLog("[player] morph '%s' reloaded: files of '%s' -> '%s'\n", name.c_str(),
+                            last->second.empty() ? "shared" : last->second.c_str(),
+                            owner.empty() ? "shared" : owner.c_str());
+                std::memset(held, 0, kSlotNameBytes);
+            }
+            lastOwner[slot] = owner;
+        }
+    }
+    s_origSlotRequest(rdram, ctx, runtime);
+}
+
 // Reflected CRC-32 without the final inversion, as the game stores it.
 uint32_t saveChecksum(const uint8_t *data, size_t size)
 {
@@ -993,6 +1056,23 @@ void installSaveHooks(PS2Runtime &rt)
         ps2xSafeLog("[save] install ok\n");
     }
 }
+
+void installMorphOwnerHook(PS2Runtime &rt) // FEAT-MOR1
+{
+    const char *env = std::getenv("PS2X_MORPH_OWNER");
+    if (env && std::strcmp(env, "0") == 0)
+    {
+        ps2xSafeLog("[player] morph owner check off: PS2X_MORPH_OWNER=0\n");
+        return;
+    }
+    s_origSlotRequest = rt.hasFunction(kSlotRequestAddr) ? rt.lookupFunction(kSlotRequestAddr) : nullptr;
+    if (!s_origSlotRequest || !rt.replaceFunction(kSlotRequestAddr, &slotRequestHook))
+    {
+        ps2xSafeLog("[player] morph owner check not installed\n");
+        return;
+    }
+    ps2xSafeLog("[player] morph owner check ok\n");
+}
 } // namespace
 
 void ps2xPlayerRegistryInstall(PS2Runtime &rt)
@@ -1011,6 +1091,10 @@ void ps2xPlayerRegistryInstall(PS2Runtime &rt)
     }
 
     installSaveHooks(rt); // FEAT-SAV1
+    if (!s_ownFiles.empty()) // FEAT-MOR1: registeredBodies() above has read players.txt
+    {
+        installMorphOwnerHook(rt);
+    }
 
     const char *env = std::getenv("PS2X_LIFE_ITEM"); // FEAT-ITM1
     if (env && std::strcmp(env, "0") == 0)
