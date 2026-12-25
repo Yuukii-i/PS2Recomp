@@ -64,7 +64,7 @@ constexpr uint32_t kSaveTagMagic = 0x57334541u; // "AE3W"
 constexpr uint32_t kSaveTagVersion = 1u;
 constexpr uint32_t kSaveSlots = 6u;
 // Ids are stored in saves: id = index + 1, never renumber.
-constexpr const char *kSaveWho[] = {"kei", "yumi", "spike", "spike_ae2", "jimmy"};
+constexpr const char *kSaveWho[] = {"kei", "yumi", "spike", "spike_ae2", "jimmy", "helga"}; // FEAT-HEL1
 constexpr uint32_t kSaveWhoCount = static_cast<uint32_t>(sizeof(kSaveWho) / sizeof(kSaveWho[0]));
 
 struct Body
@@ -84,7 +84,17 @@ struct Replacement
     std::shared_ptr<const std::vector<uint8_t>> data;
 };
 
+// FEAT-HEL3: a game file with these contents only while its character is chosen.
+struct OwnFile
+{
+    std::string character;
+    std::string folder;
+    std::string file;
+    std::shared_ptr<const std::vector<uint8_t>> data;
+};
+
 std::once_flag s_loadOnce;
+std::vector<OwnFile> s_ownFiles;         // FEAT-HEL3: read only after s_loadOnce
 std::vector<Replacement> s_replacements; // FEAT-SEL1: read only after s_loadOnce
 std::set<std::string> s_replaced;        // FEAT-SEL1: folders with a replaced file, under s_installedMutex
 std::vector<Body> s_bodies; // read only after s_loadOnce
@@ -386,6 +396,51 @@ void loadRegistry()
             }
             replacements.push_back(std::move(rep));
         }
+        else if (kind == "own") // FEAT-HEL3: own <character> <folder> <file> <path> <size>
+        {
+            OwnFile own;
+            std::string path;
+            uint64_t size = 0;
+            const char *why = nullptr;
+            fields >> own.character;
+            if (!(fields >> own.folder >> own.file >> path >> size) || (fields >> extra))
+            {
+                why = "malformed own line";
+            }
+            else if (!validName(own.character))
+            {
+                why = "bad character name";
+            }
+            else if (!validPath(own.folder))
+            {
+                why = "unsafe folder";
+            }
+            else if (!validFileName(own.file))
+            {
+                why = "unsafe file name";
+            }
+            else if (!validPath(path))
+            {
+                why = "unsafe path";
+            }
+            else if (std::any_of(s_ownFiles.begin(), s_ownFiles.end(), [&](const OwnFile &o)
+                                 { return o.character == own.character && o.folder == own.folder && o.file == own.file; }))
+            {
+                why = "file listed twice";
+            }
+            else
+            {
+                why = readBodyFile(dir / path, size, own.data);
+            }
+
+            if (why)
+            {
+                ps2xSafeLog("[player] dropped own file of '%s': %s (line '%s')\n",
+                            own.character.c_str(), why, line.c_str());
+                continue;
+            }
+            s_ownFiles.push_back(std::move(own));
+        }
         else
         {
             ps2xSafeLog("[player] dropped line '%s': unknown keyword\n", line.c_str());
@@ -524,12 +579,29 @@ bool ps2xReplacementInstalled(const std::string &folder) // FEAT-SEL1
     return s_replaced.count(folder) != 0;
 }
 
-std::string ps2xPlayerBody(const std::string &base)
+// FEAT-HEL3
+void ps2xPlayerOwnFilesVisit(const std::function<void(const std::string &character, const std::string &folder,
+                                                      const std::string &file,
+                                                      const std::shared_ptr<const std::vector<uint8_t>> &data)> &visit)
+{
+    registeredBodies(); // reads players.txt once
+    for (const OwnFile &own : s_ownFiles)
+    {
+        visit(own.character, own.folder, own.file, own.data);
+    }
+}
+
+bool ps2xVoiceSetIs(const std::string &character) // FEAT-HEL3: is this character the chosen one
 {
     const std::string set = ps2xGetVoiceSet();
+    return set == character || set.rfind(character + "_", 0) == 0;
+}
+
+std::string ps2xPlayerBody(const std::string &base)
+{
     for (const Body &body : registeredBodies())
     {
-        if (body.base == base && (set == body.character || set.rfind(body.character + "_", 0) == 0))
+        if (body.base == base && ps2xVoiceSetIs(body.character))
         {
             return body.newName;
         }
@@ -543,13 +615,14 @@ void bodyNameHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
 {
     uint32_t mainChar = 0;
     std::memcpy(&mainChar, rdram + kBodyMainCharAddr, sizeof(mainChar));
-    if (ctx->pc != kBodyNameFnAddr || mainChar != 0u)
+    if (ctx->pc != kBodyNameFnAddr || mainChar > 1u)
     {
         s_origBodyName(rdram, ctx, runtime);
         return;
     }
 
-    std::string name = ps2xPlayerBody("b_nrm");
+    const char *base = mainChar == 1u ? "g_nrm" : "b_nrm"; // FEAT-HEL1
+    std::string name = ps2xPlayerBody(base);
     if (!name.empty())
     {
         std::lock_guard<std::mutex> lock(s_installedMutex);
@@ -559,7 +632,7 @@ void bodyNameHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         }
     }
 
-    const std::string answer = name.empty() ? std::string("b_nrm") : name;
+    const std::string answer = name.empty() ? std::string(base) : name;
     if (answer != s_lastAnswer)
     {
         s_lastAnswer = answer;
@@ -826,7 +899,7 @@ void showRowCharacter(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, ui
     s_rowWho = kSaveWho[id - 1u];
 
     // Steps: 2 = Spike, 3 = Jimmy. The others keep what the game set.
-    if (id < 3u || !ps2xReplacementInstalled("etc/memorycard/ui.pck.sz"))
+    if (id < 3u || id == 6u || !ps2xReplacementInstalled("etc/memorycard/ui.pck.sz")) // FEAT-HEL1: 6 = Helga
     {
         return;
     }
@@ -876,7 +949,7 @@ void saveFinishHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         uint32_t mc = 0u;
         std::memcpy(&mc, rdram + kBodyMainCharAddr, sizeof(mc));
         std::string who = s_rowWho;
-        if (who.empty() || (who == "yumi") != (mc == 1u))
+        if (who.empty() || (who == "yumi" || who == "helga") != (mc == 1u)) // FEAT-HEL1
         {
             who = mc == 1u ? "yumi" : "kei";
         }

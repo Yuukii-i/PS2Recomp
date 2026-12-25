@@ -205,16 +205,23 @@ constexpr WhoEntry kWhoRoster[] = {
     {"spike", 0u, "spike_ps1"},
     {"spike_ae2", 0u, "spike_ae2"},
     {"jimmy", 0u, "jimmy"},
+    {"helga", 1u, "helga"}, // FEAT-HEL1
 };
 constexpr int kWhoCount = static_cast<int>(sizeof(kWhoRoster) / sizeof(kWhoRoster[0]));
 constexpr int kWhoNone = -1;       // FEAT-WHO1: plain reload
 constexpr int kWhoNext = -2;       // FEAT-WHO1: resolved on the guest thread
 int s_pendingWho = kWhoNone;       // FEAT-WHO1: under s_reloadMutex
 
-// FEAT-SEL1: true when the entry asks for a voice set that is not the current one.
-bool whoNeedsVoiceSet(const WhoEntry &entry)
+// FEAT-SEL1: the voice set to switch to for the entry, empty = none.
+// FEAT-HEL1: an entry without a set must not keep `helga`, or Yumi would stay Helga.
+std::string whoVoiceSetToSwitch(const WhoEntry &entry)
 {
-    return entry.voiceSet[0] != '\0' && ps2xGetVoiceSet() != entry.voiceSet;
+    const std::string current = ps2xGetVoiceSet();
+    if (entry.voiceSet[0] != '\0')
+    {
+        return current != entry.voiceSet ? std::string(entry.voiceSet) : std::string();
+    }
+    return current == "helga" ? std::string("kei") : std::string();
 }
 
 std::atomic<bool> s_wherePending{false};      // DEV-TP1
@@ -2020,7 +2027,11 @@ void devConsoleRunReload(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
                 int fallback = 0; // kei
                 for (int i = 0; i < kWhoCount; ++i)
                 {
-                    if (current < 0 && kWhoRoster[i].mc == mc && (mc == 1u || curSet == kWhoRoster[i].voiceSet))
+                    // FEAT-HEL1: of the girls, set `helga` is Helga and any other set is Yumi.
+                    const bool setMatches =
+                        mc == 1u ? (curSet == "helga") == (std::strcmp(kWhoRoster[i].voiceSet, "helga") == 0)
+                                 : curSet == kWhoRoster[i].voiceSet;
+                    if (current < 0 && kWhoRoster[i].mc == mc && setMatches)
                     {
                         current = i;
                     }
@@ -2029,10 +2040,7 @@ void devConsoleRunReload(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
             }
             const WhoEntry &entry = kWhoRoster[who];
             want = entry.mc;
-            if (whoNeedsVoiceSet(entry)) // FEAT-SEL1
-            {
-                s_reloadWantSet = entry.voiceSet;
-            }
+            s_reloadWantSet = whoVoiceSetToSwitch(entry); // FEAT-SEL1, FEAT-HEL1
             ps2xSafeLog("[who] request '%s' mc=%u set='%s'\n", entry.name, entry.mc, entry.voiceSet);
         }
 
@@ -2665,10 +2673,11 @@ bool ps2xApplyWhoNow(uint8_t *rdram, const char *name)
         {
             continue;
         }
-        if (whoNeedsVoiceSet(entry))
+        const std::string set = whoVoiceSetToSwitch(entry); // FEAT-HEL1
+        if (!set.empty())
         {
-            ps2xSetVoiceSet(entry.voiceSet); // the body lookup needs it at once
-            s_whoRoomSet = entry.voiceSet;
+            ps2xSetVoiceSet(set); // the body lookup needs it at once
+            s_whoRoomSet = set;
         }
         else
         {
@@ -2684,11 +2693,11 @@ const char *ps2xCurrentWho(const uint8_t *rdram) // FEAT-CS1
 {
     uint32_t mc = 0u;
     std::memcpy(&mc, rdram + kMainCharAddr, sizeof(mc));
+    const std::string set = ps2xGetVoiceSet();
     if (mc == 1u)
     {
-        return "yumi";
+        return set == "helga" ? "helga" : "yumi"; // FEAT-HEL1
     }
-    const std::string set = ps2xGetVoiceSet();
     if (set == "spike_ps1")
     {
         return "spike";
