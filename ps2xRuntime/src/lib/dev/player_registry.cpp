@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -49,6 +50,16 @@ constexpr uint32_t kHeapHigh = 0x01FFFFFFu;
 constexpr uint32_t kHeapMaxNodes = 20000u;
 constexpr uint64_t kHeapUnit = 128u;
 
+// FEAT-MOR1: "point a file slot at a folder" and the slot's layout.
+constexpr uint32_t kSlotRequestAddr = 0x00255284u;
+constexpr uint32_t kSlotStateOffset = 0x00u;
+constexpr uint32_t kSlotDirOffset = 0x20u;
+constexpr uint32_t kSlotNameOffset = 0x30u;
+constexpr uint32_t kSlotNameBytes = 32u;
+constexpr uint32_t kSlotLoading = 2u;
+constexpr uint32_t kSlotLoaded = 3u;
+constexpr char kSlotPlayerDir[] = "/player";
+
 // FEAT-SAV1: save slot buffers, the save screen's row and close functions, and the picture step call.
 constexpr uint32_t kSavePackAddr = 0x005319A8u;
 constexpr uint32_t kSaveRowAddr = 0x00530544u;
@@ -64,7 +75,7 @@ constexpr uint32_t kSaveTagMagic = 0x57334541u; // "AE3W"
 constexpr uint32_t kSaveTagVersion = 1u;
 constexpr uint32_t kSaveSlots = 6u;
 // Ids are stored in saves: id = index + 1, never renumber.
-constexpr const char *kSaveWho[] = {"kei", "yumi", "spike", "spike_ae2", "jimmy"};
+constexpr const char *kSaveWho[] = {"kei", "yumi", "spike", "spike_ae2", "jimmy", "helga"}; // FEAT-HEL1
 constexpr uint32_t kSaveWhoCount = static_cast<uint32_t>(sizeof(kSaveWho) / sizeof(kSaveWho[0]));
 
 struct Body
@@ -84,7 +95,17 @@ struct Replacement
     std::shared_ptr<const std::vector<uint8_t>> data;
 };
 
+// FEAT-HEL3: a game file with these contents only while its character is chosen.
+struct OwnFile
+{
+    std::string character;
+    std::string folder;
+    std::string file;
+    std::shared_ptr<const std::vector<uint8_t>> data;
+};
+
 std::once_flag s_loadOnce;
+std::vector<OwnFile> s_ownFiles;         // FEAT-HEL3: read only after s_loadOnce
 std::vector<Replacement> s_replacements; // FEAT-SEL1: read only after s_loadOnce
 std::set<std::string> s_replaced;        // FEAT-SEL1: folders with a replaced file, under s_installedMutex
 std::vector<Body> s_bodies; // read only after s_loadOnce
@@ -100,6 +121,9 @@ PS2Runtime::RecompiledFunction s_origItemMake = nullptr;
 const char *s_lastJacket = nullptr;
 bool s_jacketOddLogged = false;
 uint64_t s_smallestLargestFree = UINT64_MAX;
+
+// FEAT-MOR1: guest thread only.
+PS2Runtime::RecompiledFunction s_origSlotRequest = nullptr;
 
 // FEAT-SAV1: guest thread only.
 PS2Runtime::RecompiledFunction s_origSavePack = nullptr;
@@ -386,6 +410,51 @@ void loadRegistry()
             }
             replacements.push_back(std::move(rep));
         }
+        else if (kind == "own") // FEAT-HEL3: own <character> <folder> <file> <path> <size>
+        {
+            OwnFile own;
+            std::string path;
+            uint64_t size = 0;
+            const char *why = nullptr;
+            fields >> own.character;
+            if (!(fields >> own.folder >> own.file >> path >> size) || (fields >> extra))
+            {
+                why = "malformed own line";
+            }
+            else if (!validName(own.character))
+            {
+                why = "bad character name";
+            }
+            else if (!validPath(own.folder))
+            {
+                why = "unsafe folder";
+            }
+            else if (!validFileName(own.file))
+            {
+                why = "unsafe file name";
+            }
+            else if (!validPath(path))
+            {
+                why = "unsafe path";
+            }
+            else if (std::any_of(s_ownFiles.begin(), s_ownFiles.end(), [&](const OwnFile &o)
+                                 { return o.character == own.character && o.folder == own.folder && o.file == own.file; }))
+            {
+                why = "file listed twice";
+            }
+            else
+            {
+                why = readBodyFile(dir / path, size, own.data);
+            }
+
+            if (why)
+            {
+                ps2xSafeLog("[player] dropped own file of '%s': %s (line '%s')\n",
+                            own.character.c_str(), why, line.c_str());
+                continue;
+            }
+            s_ownFiles.push_back(std::move(own));
+        }
         else
         {
             ps2xSafeLog("[player] dropped line '%s': unknown keyword\n", line.c_str());
@@ -524,12 +593,29 @@ bool ps2xReplacementInstalled(const std::string &folder) // FEAT-SEL1
     return s_replaced.count(folder) != 0;
 }
 
-std::string ps2xPlayerBody(const std::string &base)
+// FEAT-HEL3
+void ps2xPlayerOwnFilesVisit(const std::function<void(const std::string &character, const std::string &folder,
+                                                      const std::string &file,
+                                                      const std::shared_ptr<const std::vector<uint8_t>> &data)> &visit)
+{
+    registeredBodies(); // reads players.txt once
+    for (const OwnFile &own : s_ownFiles)
+    {
+        visit(own.character, own.folder, own.file, own.data);
+    }
+}
+
+bool ps2xVoiceSetIs(const std::string &character) // FEAT-HEL3: is this character the chosen one
 {
     const std::string set = ps2xGetVoiceSet();
+    return set == character || set.rfind(character + "_", 0) == 0;
+}
+
+std::string ps2xPlayerBody(const std::string &base)
+{
     for (const Body &body : registeredBodies())
     {
-        if (body.base == base && (set == body.character || set.rfind(body.character + "_", 0) == 0))
+        if (body.base == base && ps2xVoiceSetIs(body.character))
         {
             return body.newName;
         }
@@ -543,13 +629,14 @@ void bodyNameHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
 {
     uint32_t mainChar = 0;
     std::memcpy(&mainChar, rdram + kBodyMainCharAddr, sizeof(mainChar));
-    if (ctx->pc != kBodyNameFnAddr || mainChar != 0u)
+    if (ctx->pc != kBodyNameFnAddr || mainChar > 1u)
     {
         s_origBodyName(rdram, ctx, runtime);
         return;
     }
 
-    std::string name = ps2xPlayerBody("b_nrm");
+    const char *base = mainChar == 1u ? "g_nrm" : "b_nrm"; // FEAT-HEL1
+    std::string name = ps2xPlayerBody(base);
     if (!name.empty())
     {
         std::lock_guard<std::mutex> lock(s_installedMutex);
@@ -559,7 +646,7 @@ void bodyNameHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         }
     }
 
-    const std::string answer = name.empty() ? std::string("b_nrm") : name;
+    const std::string answer = name.empty() ? std::string(base) : name;
     if (answer != s_lastAnswer)
     {
         s_lastAnswer = answer;
@@ -682,6 +769,55 @@ bool saveWord(const uint8_t *rdram, uint32_t addr, uint32_t &out)
     }
     std::memcpy(&out, rdram + at, sizeof(out));
     return true;
+}
+
+// FEAT-MOR1: the chosen character whose own files lie in this folder, empty when the folder is the shared one.
+std::string ownerOfFolder(const std::string &folder)
+{
+    std::string owner;
+    for (const OwnFile &own : s_ownFiles)
+    {
+        if (own.folder == folder && own.character.size() > owner.size() && ps2xVoiceSetIs(own.character))
+        {
+            owner = own.character;
+        }
+    }
+    return owner;
+}
+
+// FEAT-MOR1: the game keeps a file slot's files when asked for the folder name it already holds, although `own`
+// lines give each character other files under that name. Forgetting the name makes the game release and reload.
+void slotRequestHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+{
+    if (ctx->pc == kSlotRequestAddr)
+    {
+        uint32_t slot = 0u, state = 0u, dir = 0u;
+        uint32_t slotAt = 0u, dirAt = 0u, wantedAt = 0u;
+        if (saveWord(rdram, GPR_U32(ctx, 4), slot) && saveRange(slot, kSlotNameOffset + kSlotNameBytes, slotAt) &&
+            saveWord(rdram, slot + kSlotStateOffset, state) && saveWord(rdram, slot + kSlotDirOffset, dir) &&
+            saveRange(dir, sizeof(kSlotPlayerDir), dirAt) &&
+            std::memcmp(rdram + dirAt, kSlotPlayerDir, sizeof(kSlotPlayerDir)) == 0 &&
+            saveRange(GPR_U32(ctx, 5), kSlotNameBytes, wantedAt) && rdram[wantedAt] != 0u)
+        {
+            const char *wanted = reinterpret_cast<const char *>(rdram + wantedAt);
+            const std::string name(wanted, std::find(wanted, wanted + kSlotNameBytes, '\0'));
+            const std::string owner = ownerOfFolder("player/" + name);
+            // Slot address -> owner of its last request. Guest thread only.
+            static std::map<uint32_t, std::string> lastOwner;
+            const auto last = lastOwner.find(slot);
+            uint8_t *held = rdram + slotAt + kSlotNameOffset;
+            if ((state == kSlotLoading || state == kSlotLoaded) &&
+                std::memcmp(held, wanted, kSlotNameBytes) == 0 && last != lastOwner.end() && last->second != owner)
+            {
+                ps2xSafeLog("[player] morph '%s' reloaded: files of '%s' -> '%s'\n", name.c_str(),
+                            last->second.empty() ? "shared" : last->second.c_str(),
+                            owner.empty() ? "shared" : owner.c_str());
+                std::memset(held, 0, kSlotNameBytes);
+            }
+            lastOwner[slot] = owner;
+        }
+    }
+    s_origSlotRequest(rdram, ctx, runtime);
 }
 
 // Reflected CRC-32 without the final inversion, as the game stores it.
@@ -826,7 +962,7 @@ void showRowCharacter(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, ui
     s_rowWho = kSaveWho[id - 1u];
 
     // Steps: 2 = Spike, 3 = Jimmy. The others keep what the game set.
-    if (id < 3u || !ps2xReplacementInstalled("etc/memorycard/ui.pck.sz"))
+    if (id < 3u || id == 6u || !ps2xReplacementInstalled("etc/memorycard/ui.pck.sz")) // FEAT-HEL1: 6 = Helga
     {
         return;
     }
@@ -876,7 +1012,7 @@ void saveFinishHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         uint32_t mc = 0u;
         std::memcpy(&mc, rdram + kBodyMainCharAddr, sizeof(mc));
         std::string who = s_rowWho;
-        if (who.empty() || (who == "yumi") != (mc == 1u))
+        if (who.empty() || (who == "yumi" || who == "helga") != (mc == 1u)) // FEAT-HEL1
         {
             who = mc == 1u ? "yumi" : "kei";
         }
@@ -920,6 +1056,23 @@ void installSaveHooks(PS2Runtime &rt)
         ps2xSafeLog("[save] install ok\n");
     }
 }
+
+void installMorphOwnerHook(PS2Runtime &rt) // FEAT-MOR1
+{
+    const char *env = std::getenv("PS2X_MORPH_OWNER");
+    if (env && std::strcmp(env, "0") == 0)
+    {
+        ps2xSafeLog("[player] morph owner check off: PS2X_MORPH_OWNER=0\n");
+        return;
+    }
+    s_origSlotRequest = rt.hasFunction(kSlotRequestAddr) ? rt.lookupFunction(kSlotRequestAddr) : nullptr;
+    if (!s_origSlotRequest || !rt.replaceFunction(kSlotRequestAddr, &slotRequestHook))
+    {
+        ps2xSafeLog("[player] morph owner check not installed\n");
+        return;
+    }
+    ps2xSafeLog("[player] morph owner check ok\n");
+}
 } // namespace
 
 void ps2xPlayerRegistryInstall(PS2Runtime &rt)
@@ -938,6 +1091,10 @@ void ps2xPlayerRegistryInstall(PS2Runtime &rt)
     }
 
     installSaveHooks(rt); // FEAT-SAV1
+    if (!s_ownFiles.empty()) // FEAT-MOR1: registeredBodies() above has read players.txt
+    {
+        installMorphOwnerHook(rt);
+    }
 
     const char *env = std::getenv("PS2X_LIFE_ITEM"); // FEAT-ITM1
     if (env && std::strcmp(env, "0") == 0)

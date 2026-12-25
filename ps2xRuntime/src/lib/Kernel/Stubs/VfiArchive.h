@@ -26,6 +26,11 @@ extern void ps2xPlayerReplacementsVisit(
     const std::function<void(const std::string &folder, const std::string &file,
                              const std::shared_ptr<const std::vector<uint8_t>> &data)> &visit);
 extern void ps2xReplacementApplied(const std::string &folder);
+// FEAT-HEL3: dev/player_registry.cpp
+extern void ps2xPlayerOwnFilesVisit(
+    const std::function<void(const std::string &character, const std::string &folder, const std::string &file,
+                             const std::shared_ptr<const std::vector<uint8_t>> &data)> &visit);
+extern bool ps2xVoiceSetIs(const std::string &character);
 
 namespace ps2x::vfi
 {
@@ -555,6 +560,7 @@ namespace ps2x::vfi
 
             addPlayerBodies(); // FEAT-PM2
             addReplacements(); // FEAT-SEL1
+            addOwnFiles();     // FEAT-HEL3
 
             // Self-test if requested by PS2X_VFI_SELFTEST=1
             runSelfTest();
@@ -606,14 +612,14 @@ namespace ps2x::vfi
             {
                 if (f.dirRelOff == dir->relOff)
                 {
-                    children.push_back({f.name, false, f.startSector, f.fileSize});
+                    children.push_back({f.name, false, f.startSector, chosen(f).fileSize}); // FEAT-HEL3
                 }
             }
             for (const auto &f : m_hostFiles) // FEAT-PM2
             {
                 if (f.dirRelOff == dir->relOff)
                 {
-                    children.push_back({f.name, false, f.startSector, f.fileSize});
+                    children.push_back({f.name, false, f.startSector, chosen(f).fileSize}); // FEAT-HEL3
                 }
             }
             return children;
@@ -631,7 +637,7 @@ namespace ps2x::vfi
             auto it = m_filesByPath.find(norm);
             if (it != m_filesByPath.end())
             {
-                return &it->second;
+                return &chosen(it->first, it->second); // FEAT-HEL3
             }
 
             // Fallback 1: if path was uncompressed, check if norm + ".sz" exists
@@ -641,8 +647,10 @@ namespace ps2x::vfi
                 auto itSz = m_filesByPath.find(szPath);
                 if (itSz != m_filesByPath.end())
                 {
+                    const VfiEntry &szEntry = chosen(itSz->first, itSz->second); // FEAT-HEL3
+                    const std::string entryKey = contentKey(norm, szEntry);      // FEAT-HEL3
                     std::lock_guard<std::mutex> lock(m_decompressMutex);
-                    auto cachedIt = m_decompressedEntries.find(norm);
+                    auto cachedIt = m_decompressedEntries.find(entryKey);
                     if (cachedIt != m_decompressedEntries.end())
                     {
                         return &cachedIt->second;
@@ -650,37 +658,37 @@ namespace ps2x::vfi
 
                     // Read 4-byte uncompressed size header from start sector of itSz
                     std::vector<uint8_t> secBuf(2048);
-                    const auto &szHost = itSz->second.hostData; // FEAT-PM2
+                    const auto &szHost = szEntry.hostData; // FEAT-PM2
                     if (szHost && szHost->size() >= 4)
                     {
                         std::memcpy(secBuf.data(), szHost->data(), 4);
                     }
-                    else if (szHost || !IsoDisc::instance().readSectors(itSz->second.isoLsn, 1, secBuf.data()))
+                    else if (szHost || !IsoDisc::instance().readSectors(szEntry.isoLsn, 1, secBuf.data()))
                     {
                         std::fprintf(stderr, "[VFI] ERROR: Failed to read sector for .sz header of <%s>\n", szPath.c_str());
                         std::fflush(stderr);
-                        return &itSz->second;
+                        return &szEntry;
                     }
 
                     uint32_t uncompSize = *reinterpret_cast<const uint32_t *>(secBuf.data());
-                    VfiEntry decompEntry = itSz->second;
+                    VfiEntry decompEntry = szEntry;
                     decompEntry.fullPath = norm;
                     if (decompEntry.name.size() > 3 && decompEntry.name.rfind(".sz") == decompEntry.name.size() - 3)
                     {
                         decompEntry.name = decompEntry.name.substr(0, decompEntry.name.size() - 3);
                     }
-                    decompEntry.rawFileSize = itSz->second.fileSize;
+                    decompEntry.rawFileSize = szEntry.fileSize;
                     decompEntry.fileSize = uncompSize;
                     decompEntry.isDecompressedSz = true;
 
                     std::fprintf(stderr, "[VFI] .sz fallback: requested <%s> served <%s> (%llu bytes compressed)\n",
-                                 path.c_str(), itSz->second.fullPath.c_str(),
-                                 static_cast<unsigned long long>(itSz->second.fileSize));
+                                 path.c_str(), szEntry.fullPath.c_str(),
+                                 static_cast<unsigned long long>(szEntry.fileSize));
                     std::fprintf(stderr, "[VFI] .sz transparent decompression prepared: <%s> uncompressedSize=%u bytes (compressed=%llu bytes)\n",
-                                 norm.c_str(), uncompSize, static_cast<unsigned long long>(itSz->second.fileSize));
+                                 norm.c_str(), uncompSize, static_cast<unsigned long long>(szEntry.fileSize));
                     std::fflush(stderr);
 
-                    auto inserted = m_decompressedEntries.emplace(norm, std::move(decompEntry));
+                    auto inserted = m_decompressedEntries.emplace(entryKey, std::move(decompEntry));
                     return &inserted.first->second;
                 }
             }
@@ -691,7 +699,7 @@ namespace ps2x::vfi
                 auto itNoSz = m_filesByPath.find(norm.substr(0, norm.size() - 3));
                 if (itNoSz != m_filesByPath.end())
                 {
-                    return &itNoSz->second;
+                    return &chosen(itNoSz->first, itNoSz->second); // FEAT-HEL3
                 }
             }
 
@@ -701,7 +709,7 @@ namespace ps2x::vfi
                 std::string nName = normalizeGamePath(f.name.c_str());
                 if (nName == norm)
                 {
-                    return &f;
+                    return &chosen(f); // FEAT-HEL3
                 }
                 if (!requestedWithSz && nName == (norm + ".sz"))
                 {
@@ -726,7 +734,8 @@ namespace ps2x::vfi
             if (entry.isDecompressedSz)
             {
                 std::lock_guard<std::mutex> lock(m_decompressMutex);
-                auto it = m_decompressedCache.find(entry.fullPath);
+                const std::string cacheKey = contentKey(entry.fullPath, entry); // FEAT-HEL3
+                auto it = m_decompressedCache.find(cacheKey);
                 if (it == m_decompressedCache.end())
                 {
                     uint64_t compSize = entry.rawFileSize;
@@ -771,7 +780,7 @@ namespace ps2x::vfi
                                  entry.fullPath.c_str(), expectedUncomp, reinterpret_cast<const char *>(uncompBuf.data()));
                     std::fflush(stderr);
 
-                    auto ins = m_decompressedCache.emplace(entry.fullPath, std::move(uncompBuf));
+                    auto ins = m_decompressedCache.emplace(cacheKey, std::move(uncompBuf));
                     it = ins.first;
                 }
 
@@ -928,6 +937,68 @@ namespace ps2x::vfi
             });
         }
 
+        // FEAT-HEL3: per-character contents of existing files, kept apart from the shared entries.
+        // Filled once here and never changed afterwards, so entry addresses stay valid.
+        void addOwnFiles()
+        {
+            ps2xPlayerOwnFilesVisit([&](const std::string &character, const std::string &folder,
+                                        const std::string &file, const auto &data)
+            {
+                const std::string path = normalizeGamePath(("debug/us/" + folder + "/" + file).c_str());
+                const auto it = m_filesByPath.find(path);
+                if (it == m_filesByPath.end())
+                {
+                    ps2xSafeLog("[player] skipped own file '%s': no such file\n", path.c_str());
+                    return;
+                }
+                VfiEntry entry = it->second;
+                entry.hostData = data;
+                entry.fileSize = data->size();
+                m_ownFiles[path].entries.emplace_back(character, std::move(entry));
+                ps2xSafeLog("[player] own file '%s' for '%s' ready\n", path.c_str(), character.c_str());
+            });
+        }
+
+        // FEAT-HEL3: the chosen character's entry for this path, else the shared one.
+        const VfiEntry &chosen(const std::string &path, const VfiEntry &shared)
+        {
+            if (m_ownFiles.empty()) return shared;
+            const auto it = m_ownFiles.find(path);
+            if (it == m_ownFiles.end()) return shared;
+
+            const std::pair<std::string, VfiEntry> *best = nullptr;
+            for (const auto &own : it->second.entries)
+            {
+                // The longest name wins: "spike_ae2" over "spike".
+                if (ps2xVoiceSetIs(own.first) && (!best || own.first.size() > best->first.size()))
+                {
+                    best = &own;
+                }
+            }
+
+            std::lock_guard<std::mutex> lock(m_ownMutex);
+            const std::string who = best ? best->first : std::string();
+            if (who != it->second.last)
+            {
+                it->second.last = who;
+                if (best) ps2xSafeLog("[player] own file '%s' used for '%s'\n", path.c_str(), who.c_str());
+            }
+            return best ? best->second : shared;
+        }
+
+        const VfiEntry &chosen(const VfiEntry &shared)
+        {
+            if (m_ownFiles.empty()) return shared;
+            return chosen(normalizeGamePath(shared.fullPath.c_str()), shared);
+        }
+
+        // FEAT-HEL3: cache key that keeps different host contents of one path apart.
+        static std::string contentKey(const std::string &path, const VfiEntry &entry)
+        {
+            if (!entry.hostData) return path;
+            return path + '#' + std::to_string(reinterpret_cast<uintptr_t>(entry.hostData.get()));
+        }
+
         void runSelfTest()
         {
             const char *env = std::getenv("PS2X_VFI_SELFTEST");
@@ -997,6 +1068,13 @@ namespace ps2x::vfi
         std::vector<VfiEntry> m_files;
         std::vector<VfiEntry> m_hostFiles; // FEAT-PM2: kept apart from the disc's files
         std::unordered_map<std::string, VfiEntry> m_filesByPath;
+        struct OwnFiles // FEAT-HEL3
+        {
+            std::vector<std::pair<std::string, VfiEntry>> entries; // character, its entry
+            std::string last;                                      // who the last lookup answered for
+        };
+        std::unordered_map<std::string, OwnFiles> m_ownFiles; // by path
+        std::mutex m_ownMutex;
         std::mutex m_decompressMutex;
         std::unordered_map<std::string, std::vector<uint8_t>> m_decompressedCache;
         std::unordered_map<std::string, VfiEntry> m_decompressedEntries;

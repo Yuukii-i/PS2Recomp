@@ -253,7 +253,13 @@ struct Worker
         {
             boy = "jimmy";
         }
-        const std::string names[2] = {boy, "yumi"};
+        std::string girl = "yumi";
+        std::error_code girlEc;
+        if (hero == "helga" && std::filesystem::exists("mods/loading/helga_none.lsp", girlEc)) // FEAT-HEL1
+        {
+            girl = "helga";
+        }
+        const std::string names[2] = {boy, girl};
 
         int forcedType = -1;
         if (const char *e = std::getenv("PS2X_LOADSCREEN_SCENE"))
@@ -602,6 +608,10 @@ std::shared_ptr<Scene> buildScene(Worker &w, const std::string &hero, uint32_t i
         if (!std::filesystem::exists(fxPath, fxEc) && (who == "spike" || who == "jimmy"))
         {
             fxPath = "mods/loading/kei_" + gadget + "_fx.lsp";
+        }
+        if (!std::filesystem::exists(fxPath, fxEc) && who == "helga") // FEAT-HEL1
+        {
+            fxPath = "mods/loading/yumi_" + gadget + "_fx.lsp";
         }
         Picture fx;
         bool hasFx = false;
