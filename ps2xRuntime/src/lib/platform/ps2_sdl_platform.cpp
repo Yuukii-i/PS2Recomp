@@ -96,6 +96,7 @@ VkResult ps2xFsrVkAcquire(VkDevice, VkSwapchainKHR, uint64_t, VkSemaphore, VkFen
 VkResult ps2xFsrVkPresent(VkQueue, const VkPresentInfoKHR *);
 void ps2xFsrVkSetPacing(bool ok, float refreshHz);
 std::atomic<bool> g_ps2xF1Pressed{false}; // FIX-WS3
+static std::atomic<bool> s_imguiPanelOpen{false}; // FIX-INP2
 extern int g_ps2xWsMode; // FIX-WS2
 extern bool g_an1;           // PROBE-AN1b
 extern void ps2xAn1Poll(bool f9, bool f10); // PROBE-AN1b
@@ -1824,7 +1825,29 @@ namespace // FIX-RDG4Q
         while (SDL_PollEvent(&ev))
         {
 #if defined(PS2X_HAS_IMGUI) // DBG1
-            if (g_sdl.imguiInitialized)
+            bool forImGui = g_sdl.imguiInitialized; // FIX-INP2
+            if (!s_imguiPanelOpen.load()) // FIX-INP2: closed panel queues no input; window/focus/device events still pass
+            {
+                switch (ev.type) // FIX-INP2
+                {
+                case SDL_EVENT_KEY_DOWN:            // FIX-INP2
+                case SDL_EVENT_KEY_UP:              // FIX-INP2
+                case SDL_EVENT_TEXT_INPUT:          // FIX-INP2
+                case SDL_EVENT_TEXT_EDITING:        // FIX-INP2
+                case SDL_EVENT_MOUSE_MOTION:        // FIX-INP2
+                case SDL_EVENT_MOUSE_BUTTON_DOWN:   // FIX-INP2
+                case SDL_EVENT_MOUSE_BUTTON_UP:     // FIX-INP2
+                case SDL_EVENT_MOUSE_WHEEL:         // FIX-INP2
+                case SDL_EVENT_GAMEPAD_AXIS_MOTION: // FIX-INP2
+                case SDL_EVENT_GAMEPAD_BUTTON_DOWN: // FIX-INP2
+                case SDL_EVENT_GAMEPAD_BUTTON_UP:   // FIX-INP2
+                    forImGui = false;               // FIX-INP2
+                    break;                          // FIX-INP2
+                default:                            // FIX-INP2
+                    break;                          // FIX-INP2
+                }
+            }
+            if (forImGui) // FIX-INP2
             {
                 ImGui_ImplSDL3_ProcessEvent(&ev);
             }
@@ -3352,14 +3375,32 @@ void ps2xSdlImGuiShutdown()
     g_sdl.imguiDrawPending = false;
 }
 
+// ImGui's WantCapture flags keep their last value while no frames run, so they only count while the panel is open. // FIX-INP2
+void ps2xSdlImGuiSetPanelOpen(bool open) // FIX-INP2: call on the thread that runs ImGui frames
+{
+    if (s_imguiPanelOpen.exchange(open) == open) // FIX-INP2
+        return; // FIX-INP2
+    if (open && g_sdl.imguiInitialized && ImGui::GetCurrentContext()) // FIX-INP2
+    {
+        ImGuiIO &io = ImGui::GetIO(); // FIX-INP2
+        io.ClearEventsQueue(); // FIX-INP2: drop what was queued while closed
+        io.ClearInputKeys();   // FIX-INP2
+        io.ClearInputMouse();  // FIX-INP2
+    }
+    ps2xSafeLog("[input] settings panel %s\n", open ? "open" : "closed"); // FIX-INP2
+}
 bool ps2xSdlImGuiWantsKeyboard()
 {
+    if (!s_imguiPanelOpen.load()) // FIX-INP2
+        return false;
     if (!g_sdl.imguiInitialized || !ImGui::GetCurrentContext())
         return false;
     return ImGui::GetIO().WantCaptureKeyboard;
 }
 bool ps2xSdlImGuiWantsMouse() // FEAT-FREECAM
 {
+    if (!s_imguiPanelOpen.load()) // FIX-INP2
+        return false;
     if (!g_sdl.imguiInitialized || !ImGui::GetCurrentContext())
         return false;
     return ImGui::GetIO().WantCaptureMouse;
@@ -3369,6 +3410,7 @@ bool ps2xSdlImGuiInit() { return false; }
 void ps2xSdlImGuiNewFrame() {}
 void ps2xSdlImGuiEndFrame() {}
 void ps2xSdlImGuiShutdown() {}
+void ps2xSdlImGuiSetPanelOpen(bool) {} // FIX-INP2
 bool ps2xSdlImGuiWantsKeyboard() { return false; }
 bool ps2xSdlImGuiWantsMouse() { return false; } // FEAT-FREECAM
 #endif // DBG1
