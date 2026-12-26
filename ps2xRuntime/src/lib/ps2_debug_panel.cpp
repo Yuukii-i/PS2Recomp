@@ -29,6 +29,7 @@ extern bool ps2xSdlImGuiInit();
 extern void ps2xSdlImGuiNewFrame();
 extern void ps2xSdlImGuiEndFrame();
 extern void ps2xSdlImGuiShutdown();
+extern void ps2xSdlImGuiSetPanelOpen(bool open); // FIX-INP2
 extern bool ps2xSdlKeyPressedEdge(int sdlScancode);
 extern std::atomic<bool> g_ps2xF1Pressed; // FIX-WS3
 extern bool ps2xLoadScreenActive(); // FEAT-LS2
@@ -3208,6 +3209,8 @@ void PS2DebugPanel::initialize()
         if (!s_hideApplied)
         {
             s_hideApplied = true;
+            const char *openEnv = std::getenv("PS2X_PANEL_OPEN"); // FIX-INP2: start closed unless asked
+            m_visible = openEnv && (openEnv[0] == '1' || std::strcmp(openEnv, "true") == 0); // FIX-INP2
             const char *hideEnv = std::getenv("PS2X_PANEL_HIDE");
             if (hideEnv && std::strcmp(hideEnv, "1") == 0)
             {
@@ -3256,6 +3259,10 @@ void PS2DebugPanel::draw(PS2Runtime &runtime)
     if (ps2xSdlActive() ? g_ps2xF1Pressed.exchange(false) : IsKeyPressed(KEY_F1)) // FIX-WS3
     {
         toggleVisible();
+    }
+    if (ps2xSdlActive()) // FIX-INP2: before the early return, so a closed panel releases input
+    {
+        ps2xSdlImGuiSetPanelOpen(m_visible); // FIX-INP2
     }
 
     const bool perfOn = ps2xSdlActive() && ps2xPerfHudEnabled(); // FEAT-PERFHUD
@@ -3319,6 +3326,10 @@ void PS2DebugPanel::draw(PS2Runtime &runtime)
         }
     }
     ImGui::End();
+    if (ps2xSdlActive()) // FIX-INP2: the window's X button can clear m_visible
+    {
+        ps2xSdlImGuiSetPanelOpen(m_visible); // FIX-INP2
+    }
     } // end if (m_visible)
 
     if (perfOn) // FEAT-PERFHUD
