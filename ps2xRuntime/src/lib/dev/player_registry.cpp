@@ -5,6 +5,7 @@
 #include "ps2_dcall.h" // FEAT-SAV1: g_currentExecutingFunction
 
 #include <algorithm>
+#include <cmath> // GAD2
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -194,7 +195,43 @@ std::string chosenLook()
     return look == "ae3" ? std::string() : look;
 }
 
+// FEAT-GAD1: the chosen gadget look, empty for none. Independent of the UI look.
+std::string chosenGadgets()
+{
+    const char *env = std::getenv("PS2X_GADGET_SET");
+    const std::string set = env ? env : "";
+    return set == "ae3" ? std::string() : set;
+}
+
+// FEAT-HEL3: reads and checks the fields after `own`. Returns nullptr on success, otherwise why the line is refused.
+const char *readOwnLine(std::istringstream &fields, const std::filesystem::path &dir, OwnFile &own,
+                        const std::function<bool(const OwnFile &)> &listed) // FEAT-GAD1: shared with applySetLines
+{
+    std::string path, extra;
+    uint64_t size = 0;
+    fields >> own.character;
+    if (!(fields >> own.folder >> own.file >> path >> size) || (fields >> extra))
+        return "malformed own line";
+    if (!validName(own.character))
+        return "bad character name";
+    if (!validPath(own.folder))
+        return "unsafe folder";
+    if (!validFileName(own.file))
+        return "unsafe file name";
+    if (!validPath(path))
+        return "unsafe path";
+    if (listed(own))
+        return "file listed twice";
+    return readBodyFile(dir / path, size, own.data);
+}
+
+bool sameOwnTarget(const OwnFile &a, const OwnFile &b) // FEAT-GAD1
+{
+    return a.character == b.character && a.folder == b.folder && a.file == b.file;
+}
+
 // FEAT-UIS1: an active `set` line: the plain line after the look's name, and the whole text for the log.
+// FEAT-GAD1: active `gadgets` lines are kept the same way.
 struct SetLine
 {
     std::string inner, text;
@@ -206,6 +243,7 @@ size_t applySetLines(const std::filesystem::path &dir, const std::vector<SetLine
                      std::vector<Replacement> &replacements, const std::set<std::string> &badFolders)
 {
     std::set<std::pair<std::string, std::string>> usedFiles, usedReplacements;
+    std::set<std::pair<std::string, std::string>> usedOwn; // FEAT-GAD1: {character/folder, file}
     size_t used = 0;
     for (const SetLine &line : lines)
     {
@@ -213,7 +251,28 @@ size_t applySetLines(const std::filesystem::path &dir, const std::vector<SetLine
         std::string kind, owner, fileName, path, extra;
         uint64_t size = 0;
         std::shared_ptr<const std::vector<uint8_t>> data;
-        fields >> kind >> owner;
+        fields >> kind;
+        if (kind == "own") // FEAT-GAD1: replaces the plain entry of the same target, or adds one
+        {
+            OwnFile own;
+            const char *why = readOwnLine(fields, dir, own, [&](const OwnFile &o)
+                                          { return usedOwn.count({o.character + "/" + o.folder, o.file}) != 0; });
+            if (why)
+            {
+                ps2xSafeLog("[player] dropped line '%s': %s\n", line.text.c_str(), why);
+                continue;
+            }
+            usedOwn.insert({own.character + "/" + own.folder, own.file});
+            const auto old = std::find_if(s_ownFiles.begin(), s_ownFiles.end(),
+                                          [&](const OwnFile &o) { return sameOwnTarget(o, own); });
+            if (old != s_ownFiles.end())
+                old->data = std::move(own.data);
+            else
+                s_ownFiles.push_back(std::move(own));
+            ++used;
+            continue;
+        }
+        fields >> owner;
         const bool whole = static_cast<bool>(fields >> fileName >> path >> size) && !(fields >> extra);
         const std::pair<std::string, std::string> target(owner, fileName);
         const char *why = nullptr;
@@ -301,12 +360,17 @@ void loadRegistry()
 
     const std::filesystem::path dir = std::filesystem::path("mods") / "players";
     const std::string look = chosenLook(); // FEAT-UIS1
+    const std::string gadgets = chosenGadgets(); // FEAT-GAD1
     std::ifstream list(dir / "players.txt");
     if (!list)
     {
         if (!look.empty())
         {
             ps2xSafeLog("[player] look '%s': 0 files\n", look.c_str());
+        }
+        if (!gadgets.empty()) // FEAT-GAD1
+        {
+            ps2xSafeLog("[player] gadgets '%s': no players.txt, game's own gadgets\n", gadgets.c_str());
         }
         return;
     }
@@ -323,6 +387,7 @@ void loadRegistry()
     std::vector<Replacement> replacements; // FEAT-SEL1
     std::set<std::string> badFolders;      // FEAT-SEL1
     std::vector<SetLine> setLines;         // FEAT-UIS1: those of the chosen look
+    std::vector<SetLine> gadgetLines;      // FEAT-GAD1: those of the chosen gadget look
 
     std::string line;
     while (std::getline(list, line))
@@ -336,14 +401,15 @@ void loadRegistry()
         std::istringstream fields(line);
         std::string kind, extra;
         fields >> kind;
-        if (kind == "set") // FEAT-UIS1: set <name> <file or replace line>
+        if (kind == "set" || kind == "gadgets") // FEAT-UIS1 / FEAT-GAD1: <kind> <name> <file, replace or own line>
         {
+            const std::string &chosen = kind == "set" ? look : gadgets;
             std::string name, inner;
             fields >> name;
-            if (validName(look) && name == look)
+            if (validName(chosen) && name == chosen)
             {
                 std::getline(fields, inner);
-                setLines.push_back(SetLine{std::move(inner), line});
+                (kind == "set" ? setLines : gadgetLines).push_back(SetLine{std::move(inner), line});
             }
         }
         else if (kind == "body")
@@ -422,39 +488,9 @@ void loadRegistry()
         else if (kind == "own") // FEAT-HEL3: own <character> <folder> <file> <path> <size>
         {
             OwnFile own;
-            std::string path;
-            uint64_t size = 0;
-            const char *why = nullptr;
-            fields >> own.character;
-            if (!(fields >> own.folder >> own.file >> path >> size) || (fields >> extra))
-            {
-                why = "malformed own line";
-            }
-            else if (!validName(own.character))
-            {
-                why = "bad character name";
-            }
-            else if (!validPath(own.folder))
-            {
-                why = "unsafe folder";
-            }
-            else if (!validFileName(own.file))
-            {
-                why = "unsafe file name";
-            }
-            else if (!validPath(path))
-            {
-                why = "unsafe path";
-            }
-            else if (std::any_of(s_ownFiles.begin(), s_ownFiles.end(), [&](const OwnFile &o)
-                                 { return o.character == own.character && o.folder == own.folder && o.file == own.file; }))
-            {
-                why = "file listed twice";
-            }
-            else
-            {
-                why = readBodyFile(dir / path, size, own.data);
-            }
+            const char *why = readOwnLine(fields, dir, own, [&](const OwnFile &entry) // FEAT-GAD1
+                                          { return std::any_of(s_ownFiles.begin(), s_ownFiles.end(), [&](const OwnFile &o)
+                                                               { return sameOwnTarget(o, entry); }); });
 
             if (why)
             {
@@ -523,6 +559,16 @@ void loadRegistry()
     if (!look.empty())
     {
         ps2xSafeLog("[player] look '%s': %zu files\n", look.c_str(), lookFiles);
+    }
+
+    // FEAT-GAD1: after the `set` lines, so a `gadgets` line wins for the same target.
+    const size_t gadgetFiles = applySetLines(dir, gadgetLines, bodies, replacements, badFolders);
+    if (!gadgets.empty())
+    {
+        if (gadgetLines.empty())
+            ps2xSafeLog("[player] gadgets '%s': no lines for it, game's own gadgets\n", gadgets.c_str());
+        else
+            ps2xSafeLog("[player] gadgets '%s': %zu files\n", gadgets.c_str(), gadgetFiles);
     }
 
     for (Body &body : bodies)
@@ -1171,6 +1217,162 @@ void installEffectFindHook(PS2Runtime &rt) // FX3
     }
     ps2xSafeLog("[player] own effects install ok\n");
 }
+
+// GAD2/GAD3: the PS1 flyer is one piece, so the held size (0.2) makes it tiny. Only the function that places it sees
+// size 1.0; the game's own value is put back afterwards.
+constexpr uint32_t kFlyerPlaceAddr = 0x00333F84u;
+constexpr uint32_t kFlyerSizeOffset = 0x9Cu;
+constexpr uint32_t kFlyerVecOffset = 0xB0u;
+PS2Runtime::RecompiledFunction s_origFlyerPlace = nullptr;
+
+struct FlyerSizeRestore // puts the size back exactly once, however the original is left
+{
+    uint8_t *sizeAt;
+    uint8_t *vecAt;
+    float size;
+    ~FlyerSizeRestore()
+    {
+        const float vec[4] = {size, 1.95f * size, size, 0.0f};
+        std::memcpy(sizeAt, &size, sizeof(size));
+        std::memcpy(vecAt, vec, sizeof(vec));
+    }
+};
+
+// GAD3: the model holds two shapes, the held flyer on the propeller joint P (9 or 14) and the spinning blades on its
+// parent Q (7 or 10). One is shown, the other shrunk to nothing. Every value written is absolute.
+void showFlyerLook(uint8_t *rdram, uint32_t self, float t)
+{
+    uint32_t owner = 0u, model = 0u, skel = 0u, joints = 0u, dirtyAt = 0u;
+    if (!saveWord(rdram, self + 4u, owner) || owner == 0u || !saveWord(rdram, owner, model) || model == 0u ||
+        !saveWord(rdram, model + 0xFCu, skel) || skel == 0u || !saveWord(rdram, skel + 0x68u, joints) ||
+        joints == 0u || !saveRange(skel + 8u, 4u, dirtyAt))
+    {
+        return;
+    }
+    struct Propeller
+    {
+        uint32_t joint;
+        uint32_t parent;
+        float rest;
+    };
+    constexpr float kGone = 0.002f;     // scale of the hidden shape
+    constexpr float kParentHeight = 4.0f; // rest height of Q
+    for (const Propeller &prop : {Propeller{9u, 7u, 0.87f}, Propeller{14u, 10u, 0.75f}})
+    {
+        uint32_t at = 0u, parentAt = 0u;
+        if (!saveRange(joints + prop.joint * 64u, 64u, at) || !saveRange(joints + prop.parent * 64u, 64u, parentAt))
+        {
+            continue;
+        }
+        float mat[16];
+        std::memcpy(mat, rdram + at, sizeof(mat));
+        const float row0 = std::sqrt(mat[0] * mat[0] + mat[1] * mat[1] + mat[2] * mat[2]);
+        const float row1 = std::sqrt(mat[4] * mat[4] + mat[5] * mat[5] + mat[6] * mat[6]);
+        // Written so that a NaN fails the test.
+        if (!(std::fabs(row0 - 0.7f) < 0.01f && std::fabs(row1 - 1.0f) < 0.01f && std::fabs(mat[12]) < 0.05f &&
+              std::fabs(mat[14]) < 0.05f))
+        {
+            continue;
+        }
+        const bool spinning = t > 0.25f;
+        float own[16] = {kGone, 0.0f, 0.0f, 0.0f, 0.0f, kGone, 0.0f, 0.0f,
+                         0.0f, 0.0f, kGone, 0.0f, 0.0f, prop.rest, 0.0f, 1.0f};
+        float parent[16] = {kGone, 0.0f, 0.0f, 0.0f, 0.0f, kGone, 0.0f, 0.0f,
+                            0.0f, 0.0f, kGone, 0.0f, 0.0f, kParentHeight, 0.0f, 1.0f};
+        if (spinning)
+        {
+            uint32_t spinAt = 0u;
+            float spin = 0.0f;
+            if (saveRange(self + 0x90u, 4u, spinAt))
+            {
+                std::memcpy(&spin, rdram + spinAt, sizeof(spin));
+            }
+            const float angle = std::isfinite(spin) ? 2.5f * spin : 0.0f;
+            const float c = std::cos(angle), s = std::sin(angle);
+            const float turn[12] = {c, 0.0f, s, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, -s, 0.0f, c, 0.0f};
+            std::memcpy(parent, turn, sizeof(turn));
+        }
+        else
+        {
+            // Q shrinks everything below it, so P is enlarged by the same amount and stays as it was.
+            for (uint32_t i = 0u; i < 12u; ++i)
+            {
+                own[i] = (i % 4u == 3u) ? 0.0f : mat[i] / kGone;
+            }
+            own[13] = prop.rest / kGone;
+        }
+        std::memcpy(rdram + at, own, sizeof(own));
+        std::memcpy(rdram + parentAt, parent, sizeof(parent));
+        const uint32_t zero = 0u; // as 0x0023CF80: joint positions are worked out again when next needed
+        std::memcpy(rdram + dirtyAt, &zero, sizeof(zero));
+        static bool logged[2] = {false, false}; // guest thread only
+        if (!logged[spinning])
+        {
+            logged[spinning] = true;
+            ps2xSafeLog("[player] flyer look: %s, joint %u/%u\n", spinning ? "spinning" : "held", prop.joint,
+                        prop.parent);
+        }
+        return;
+    }
+    static bool missed = false; // guest thread only
+    if (!missed)
+    {
+        missed = true;
+        ps2xSafeLog("[player] flyer look: no propeller joint fits, left as is\n");
+    }
+}
+
+void flyerPlaceHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+{
+    const uint32_t self = GPR_U32(ctx, 4);
+    uint32_t sizeAt = 0u, vecAt = 0u;
+    float size = 0.0f;
+    if (ctx->pc != kFlyerPlaceAddr || !saveRange(self + kFlyerSizeOffset, 4u, sizeAt) ||
+        !saveRange(self + kFlyerVecOffset, 16u, vecAt))
+    {
+        s_origFlyerPlace(rdram, ctx, runtime);
+        return;
+    }
+    std::memcpy(&size, rdram + sizeAt, sizeof(size));
+    if (!std::isfinite(size))
+    {
+        s_origFlyerPlace(rdram, ctx, runtime);
+        return;
+    }
+    static bool logged = false; // guest thread only
+    if (!logged)
+    {
+        logged = true;
+        ps2xSafeLog("[player] flyer size: first run, size %.2f\n", size);
+    }
+    const float drawn = 1.0f; // GAD3: full size, held or in flight
+    std::memcpy(rdram + sizeAt, &drawn, sizeof(drawn));
+    bool finished = false;
+    {
+        const FlyerSizeRestore restore{rdram + sizeAt, rdram + vecAt, size};
+        // Runs until the original is back at its caller, so the put-back cannot come before its callees are done.
+        finished = runOriginal(rdram, ctx, runtime, s_origFlyerPlace, kFlyerPlaceAddr);
+    }
+    if (finished)
+    {
+        showFlyerLook(rdram, self, size); // GAD3
+    }
+}
+
+void installFlyerSizeHook(PS2Runtime &rt) // GAD2
+{
+    if (chosenGadgets() != "ae1")
+    {
+        return;
+    }
+    s_origFlyerPlace = rt.hasFunction(kFlyerPlaceAddr) ? rt.lookupFunction(kFlyerPlaceAddr) : nullptr;
+    if (!s_origFlyerPlace || !rt.replaceFunction(kFlyerPlaceAddr, &flyerPlaceHook))
+    {
+        ps2xSafeLog("[player] flyer size: not installed, hook 0x%x failed\n", kFlyerPlaceAddr);
+        return;
+    }
+    ps2xSafeLog("[player] flyer size: ae1 ok\n");
+}
 } // namespace
 
 void ps2xPlayerRegistryInstall(PS2Runtime &rt)
@@ -1190,6 +1392,7 @@ void ps2xPlayerRegistryInstall(PS2Runtime &rt)
 
     installSaveHooks(rt); // FEAT-SAV1
     installEffectFindHook(rt); // FX3
+    installFlyerSizeHook(rt); // GAD2
     if (!s_ownFiles.empty()) // FEAT-MOR1: registeredBodies() above has read players.txt
     {
         installMorphOwnerHook(rt);
