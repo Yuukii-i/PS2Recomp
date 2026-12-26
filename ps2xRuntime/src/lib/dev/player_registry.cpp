@@ -1373,6 +1373,227 @@ void installFlyerSizeHook(PS2Runtime &rt) // GAD2
     }
     ps2xSafeLog("[player] flyer size: ae1 ok\n");
 }
+
+// SWM1: PS1 faster swimming while jump is held. 0x5A26D8 is the swim steering, under water and at the surface; only
+// under water are the two calls it makes changed: the per-frame acceleration and the speed limit it gives 0x3455A4
+// (both times 32/21, the PS1 strengths) and the choice of swim loop in 0x5A3260. A jump press also ends the dive (0x5A1F00), which is held off while the stick moves.
+constexpr uint32_t kSwimSteerAddr = 0x005A26D8u;
+constexpr uint32_t kSwimSpeedAddr = 0x003455A4u;
+constexpr uint32_t kSwimSoundAddr = 0x005A3260u;
+constexpr uint32_t kSwimPadHeldAddr = 0x006496F8u;
+constexpr uint32_t kSwimJumpMask = 0x6000u; // R1 | R2, the pair tested by the game's button query 9
+constexpr uint32_t kSwimFastSoundOffset = 0x3Fu;
+constexpr uint32_t kSwimSoundStateOffset = 0x44u;
+constexpr uint32_t kSwimRiseAddr = 0x005A1F00u;
+constexpr uint32_t kSwimDiveFirst = 0x005A1D14u; // the dive state, 0x5A1D14 up to 0x5A1F00
+constexpr uint32_t kSwimDiveEnd = 0x005A1F00u;
+constexpr uint32_t kSwimRisingOffset = 0x40u;
+constexpr uint32_t kSwimActorOffset = 0x20u;
+constexpr uint32_t kSwimStickOffset = 0x840u;  // in the actor, written by the dive state: 8 moved, 2 at rest
+constexpr uint32_t kSwimPressOffset = 0x82Cu;  // in the actor, set to 4 by a jump press and counted down
+constexpr uint32_t kSwimStickMoved = 8u;
+constexpr float kSwimAccel = 4.2f; // f12 of the dive's 0x3455A4 call, which tells it apart; f13 is the speed limit
+constexpr uint32_t kSwimVelocityOffset = 0x210u; // in the actor, three floats
+constexpr int kSwimSettledFrames = 60;
+PS2Runtime::RecompiledFunction s_origSwimSteer = nullptr;
+PS2Runtime::RecompiledFunction s_origSwimSpeed = nullptr;
+PS2Runtime::RecompiledFunction s_origSwimSound = nullptr;
+PS2Runtime::RecompiledFunction s_origSwimRise = nullptr;
+bool s_swimInside = false;   // guest thread only, as are the three below
+bool s_swimBoosting = false; // this run of 0x5A26D8 raised the speed
+bool s_swimMoving = false;   // this run of 0x5A26D8 accelerated
+int s_swimBoostedFrames = 0; // consecutive
+int s_swimNormalFrames = 0;  // consecutive
+uint32_t s_swimLastSelf = 0u;
+bool s_swimLastBoosting = false;
+
+struct SwimInsideScope // clears the mark however the original is left
+{
+    const bool was = s_swimInside;
+    SwimInsideScope()
+    {
+        s_swimInside = true;
+        s_swimBoosting = false;
+    }
+    ~SwimInsideScope()
+    {
+        s_swimInside = was;
+    }
+};
+
+struct SwimByteRestore // puts the sound choice byte back, when one was changed
+{
+    uint8_t *at;
+    uint8_t value;
+    ~SwimByteRestore()
+    {
+        if (at)
+        {
+            *at = value;
+        }
+    }
+};
+
+void swimSteerHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+{
+    if (ctx->pc != kSwimSteerAddr)
+    {
+        s_origSwimSteer(rdram, ctx, runtime);
+        return;
+    }
+    uint32_t diveAt = 0u;
+    if (!saveRange(GPR_U32(ctx, 4) + kSwimFastSoundOffset, 1u, diveAt) || rdram[diveAt] == 0u) // at the surface
+    {
+        s_swimInside = false;
+        s_swimBoosting = false;
+        s_swimBoostedFrames = 0;
+        s_swimNormalFrames = 0;
+        s_origSwimSteer(rdram, ctx, runtime);
+        return;
+    }
+    const SwimInsideScope inside;
+    s_swimMoving = false;
+    runOriginal(rdram, ctx, runtime, s_origSwimSteer, kSwimSteerAddr);
+    if (!s_swimMoving) // stick at rest
+    {
+        s_swimBoostedFrames = 0;
+        s_swimNormalFrames = 0;
+    }
+}
+
+// Evidence for the log: the speed the actor really has after many frames in a row, once per kind and run.
+void logSwimSpeed(const uint8_t *rdram, uint32_t actor, bool boosted)
+{
+    int &frames = boosted ? s_swimBoostedFrames : s_swimNormalFrames;
+    (boosted ? s_swimNormalFrames : s_swimBoostedFrames) = 0;
+    static bool logged[2] = {false, false}; // guest thread only
+    uint32_t at = 0u;
+    if (logged[boosted] || ++frames < kSwimSettledFrames || !saveRange(actor + kSwimVelocityOffset, 12u, at))
+    {
+        return;
+    }
+    float v[3];
+    std::memcpy(v, rdram + at, sizeof(v));
+    const float speed = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+    if (std::isfinite(speed))
+    {
+        logged[boosted] = true;
+        ps2xSafeLog("[player] fast swim: %s %.1f\n", boosted ? "speed held" : "normal", speed);
+    }
+}
+
+void swimSpeedHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime) // also used by all walking code
+{
+    if (!s_swimInside || ctx->pc != kSwimSpeedAddr || !(std::fabs(ctx->f[12] - kSwimAccel) <= 0.01f))
+    {
+        s_origSwimSpeed(rdram, ctx, runtime);
+        return;
+    }
+    const uint32_t actor = GPR_U32(ctx, 4);
+    uint32_t held = 0u;
+    std::memcpy(&held, rdram + kSwimPadHeldAddr, sizeof(held));
+    const bool boost = (held & kSwimJumpMask) != 0u;
+    if (boost)
+    {
+        // 0x3455A4 adds the step to the velocity and then cuts its length to f13: both have to grow.
+        ctx->f[12] *= 32.0f / 21.0f;
+        ctx->f[13] *= 32.0f / 21.0f;
+        s_swimBoosting = true;
+        static bool logged = false; // guest thread only
+        if (!logged)
+        {
+            logged = true;
+            ps2xSafeLog("[player] fast swim: first boost, step %.2f limit %.1f\n", ctx->f[12], ctx->f[13]);
+        }
+    }
+    s_swimMoving = true;
+    runOriginal(rdram, ctx, runtime, s_origSwimSpeed, kSwimSpeedAddr);
+    logSwimSpeed(rdram, actor, boost);
+}
+void swimSoundHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+{
+    const uint32_t self = GPR_U32(ctx, 4);
+    uint32_t fastAt = 0u, stateAt = 0u;
+    if (!s_swimInside || ctx->pc != kSwimSoundAddr || (GPR_U32(ctx, 5) & 0xFFu) == 0u ||
+        !saveRange(self + kSwimFastSoundOffset, 1u, fastAt) || !saveRange(self + kSwimSoundStateOffset, 4u, stateAt))
+    {
+        s_swimLastSelf = 0u;
+        s_swimLastBoosting = false;
+        s_origSwimSound(rdram, ctx, runtime);
+        return;
+    }
+    const bool last = self == s_swimLastSelf && s_swimLastBoosting;
+    if (s_swimBoosting != last)
+    {
+        // The game skips the start while the state is unchanged. Its start call (0x349C1C -> 0x347F6C) stops the
+        // sound still in that slot, so the two loops do not overlap.
+        const uint32_t none = 0u;
+        std::memcpy(rdram + stateAt, &none, sizeof(none));
+    }
+    s_swimLastSelf = self;
+    s_swimLastBoosting = s_swimBoosting;
+    SwimByteRestore restore{nullptr, rdram[fastAt]};
+    if (s_swimBoosting && chosenGadgets() == "ae1")
+    {
+        restore.at = rdram + fastAt;
+        rdram[fastAt] = 0u;
+    }
+    runOriginal(rdram, ctx, runtime, s_origSwimSound, kSwimSoundAddr);
+}
+
+// A jump press ends the dive; while the stick moves it only boosts. At rest the game's own check runs, so it rises.
+void swimRiseHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+{
+    const uint32_t self = GPR_U32(ctx, 4);
+    const uint32_t ra = GPR_U32(ctx, 31);
+    uint32_t diveAt = 0u, risingAt = 0u, actor = 0u, stick = 0u, pressAt = 0u;
+    if (ctx->pc != kSwimRiseAddr || ra < kSwimDiveFirst || ra >= kSwimDiveEnd ||
+        !saveRange(self + kSwimFastSoundOffset, 1u, diveAt) || rdram[diveAt] == 0u ||
+        !saveRange(self + kSwimRisingOffset, 1u, risingAt) || rdram[risingAt] != 0u ||
+        !saveWord(rdram, self + kSwimActorOffset, actor) || !saveWord(rdram, actor + kSwimStickOffset, stick) ||
+        stick != kSwimStickMoved || !saveRange(actor + kSwimPressOffset, 4u, pressAt))
+    {
+        s_origSwimRise(rdram, ctx, runtime);
+        return;
+    }
+    // Dropped, so that letting go of the stick in the next frames does not make this press end the dive after all.
+    const uint32_t none = 0u;
+    std::memcpy(rdram + pressAt, &none, sizeof(none));
+    SET_GPR_S32(ctx, 2, 0);
+    ctx->pc = ra;
+}
+
+void installFastSwimHooks(PS2Runtime &rt) // SWM1
+{
+    const char *env = std::getenv("PS2X_FAST_SWIM");
+    const std::string set = env ? env : "";
+    if (set == "0" || (set != "1" && chosenGadgets() != "ae1"))
+    {
+        return;
+    }
+    const bool steer = installSaveHook(rt, kSwimSteerAddr, s_origSwimSteer, &swimSteerHook);
+    const bool speed = steer && installSaveHook(rt, kSwimSpeedAddr, s_origSwimSpeed, &swimSpeedHook);
+    const bool sound = speed && installSaveHook(rt, kSwimSoundAddr, s_origSwimSound, &swimSoundHook);
+    const bool rise = sound && installSaveHook(rt, kSwimRiseAddr, s_origSwimRise, &swimRiseHook);
+    if (!rise)
+    {
+        if (sound)
+        {
+            rt.replaceFunction(kSwimSoundAddr, s_origSwimSound);
+        }
+        if (speed)
+        {
+            rt.replaceFunction(kSwimSpeedAddr, s_origSwimSpeed);
+        }
+        if (steer)
+        {
+            rt.replaceFunction(kSwimSteerAddr, s_origSwimSteer);
+        }
+        ps2xSafeLog("[player] fast swim: not installed, hook failed\n");
+        return;
+    }
+    ps2xSafeLog("[player] fast swim: install ok\n");
+}
 } // namespace
 
 void ps2xPlayerRegistryInstall(PS2Runtime &rt)
@@ -1393,6 +1614,7 @@ void ps2xPlayerRegistryInstall(PS2Runtime &rt)
     installSaveHooks(rt); // FEAT-SAV1
     installEffectFindHook(rt); // FX3
     installFlyerSizeHook(rt); // GAD2
+    installFastSwimHooks(rt); // SWM1
     if (!s_ownFiles.empty()) // FEAT-MOR1: registeredBodies() above has read players.txt
     {
         installMorphOwnerHook(rt);
