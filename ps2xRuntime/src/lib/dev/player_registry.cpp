@@ -60,6 +60,12 @@ constexpr uint32_t kSlotLoading = 2u;
 constexpr uint32_t kSlotLoaded = 3u;
 constexpr char kSlotPlayerDir[] = "/player";
 
+// FX3: "find a loaded effect by name" and the shared effect names a character's own set may repeat.
+constexpr uint32_t kEffectFindAddr = 0x0015FDB0u;
+constexpr uint32_t kEffectNameBytes = 32u;
+constexpr uint32_t kEffectMaxNodes = 4096u;
+constexpr char kSharedEffectPrefix[] = "fx_pl_com_";
+
 // FEAT-SAV1: save slot buffers, the save screen's row and close functions, and the picture step call.
 constexpr uint32_t kSavePackAddr = 0x005319A8u;
 constexpr uint32_t kSaveRowAddr = 0x00530544u;
@@ -124,6 +130,9 @@ uint64_t s_smallestLargestFree = UINT64_MAX;
 
 // FEAT-MOR1: guest thread only.
 PS2Runtime::RecompiledFunction s_origSlotRequest = nullptr;
+
+// FX3: guest thread only.
+PS2Runtime::RecompiledFunction s_origEffectFind = nullptr;
 
 // FEAT-SAV1: guest thread only.
 PS2Runtime::RecompiledFunction s_origSavePack = nullptr;
@@ -1073,6 +1082,95 @@ void installMorphOwnerHook(PS2Runtime &rt) // FEAT-MOR1
     }
     ps2xSafeLog("[player] morph owner check ok\n");
 }
+
+// FX3: the game returns the first effect of a name. A character's folder loads after the shared set, so for the
+// shared names search backwards and return the last one. false = leave the lookup to the game.
+bool findLastEffect(const uint8_t *rdram, uint32_t owner, uint32_t nameAddr, uint32_t &result)
+{
+    uint32_t nameAt = 0u;
+    if (!saveRange(nameAddr, kEffectNameBytes, nameAt) ||
+        std::memcmp(rdram + nameAt, kSharedEffectPrefix, sizeof(kSharedEffectPrefix) - 1u) != 0)
+    {
+        return false;
+    }
+    uint32_t manager = 0u, head = 0u, node = 0u;
+    if (!saveWord(rdram, owner, manager) || manager == 0u || !saveWord(rdram, manager + 8u, head) || head == 0u ||
+        !saveWord(rdram, head + 4u, node))
+    {
+        return false;
+    }
+    result = 0u;
+    bool earlier = false; // another effect of this name lies before the one returned
+    for (uint32_t i = 0u; node != head; ++i)
+    {
+        uint32_t effect = 0u;
+        if (i >= kEffectMaxNodes || node == 0u || !saveWord(rdram, node + 8u, effect))
+        {
+            return false;
+        }
+        uint32_t effectAt = 0u;
+        if (effect != 0u)
+        {
+            if (!saveRange(effect, kEffectNameBytes, effectAt))
+            {
+                return false;
+            }
+            if (std::memcmp(rdram + effectAt, rdram + nameAt, kEffectNameBytes) == 0)
+            {
+                if (result != 0u)
+                {
+                    earlier = true;
+                    break;
+                }
+                result = effect;
+            }
+        }
+        if (!saveWord(rdram, node + 4u, node))
+        {
+            return false;
+        }
+    }
+    if (earlier)
+    {
+        static std::set<std::string> logged; // guest thread only
+        const char *text = reinterpret_cast<const char *>(rdram + nameAt);
+        const std::string name(text, std::find(text, text + kEffectNameBytes, '\0'));
+        if (logged.insert(name).second)
+        {
+            ps2xSafeLog("[player] own effect '%s'\n", name.c_str());
+        }
+    }
+    return true;
+}
+
+void effectFindHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+{
+    uint32_t effect = 0u;
+    if (ctx->pc != kEffectFindAddr || !findLastEffect(rdram, GPR_U32(ctx, 4), GPR_U32(ctx, 5), effect))
+    {
+        s_origEffectFind(rdram, ctx, runtime);
+        return;
+    }
+    SET_GPR_S32(ctx, 2, static_cast<int32_t>(effect));
+    ctx->pc = GPR_U32(ctx, 31);
+}
+
+void installEffectFindHook(PS2Runtime &rt) // FX3
+{
+    const char *env = std::getenv("PS2X_OWN_EFFECTS");
+    if (env && std::strcmp(env, "0") == 0)
+    {
+        ps2xSafeLog("[player] own effects off: PS2X_OWN_EFFECTS=0\n");
+        return;
+    }
+    s_origEffectFind = rt.hasFunction(kEffectFindAddr) ? rt.lookupFunction(kEffectFindAddr) : nullptr;
+    if (!s_origEffectFind || !rt.replaceFunction(kEffectFindAddr, &effectFindHook))
+    {
+        ps2xSafeLog("[player] own effects not installed: hook 0x%x failed\n", kEffectFindAddr);
+        return;
+    }
+    ps2xSafeLog("[player] own effects install ok\n");
+}
 } // namespace
 
 void ps2xPlayerRegistryInstall(PS2Runtime &rt)
@@ -1091,6 +1189,7 @@ void ps2xPlayerRegistryInstall(PS2Runtime &rt)
     }
 
     installSaveHooks(rt); // FEAT-SAV1
+    installEffectFindHook(rt); // FX3
     if (!s_ownFiles.empty()) // FEAT-MOR1: registeredBodies() above has read players.txt
     {
         installMorphOwnerHook(rt);
